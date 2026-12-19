@@ -1446,17 +1446,20 @@ fn _http_reply[http_code, payload]
     top = 'HTTP/1.1 `http_code` `why``nl`Content-Type: application/json`nl`Content-Length: `n``nl`Connection: keep-alive`nl``nl`'
     return concat[sys.bytes[top], sys.bytes[payload]]
 
---- a frame as a response, or the error it is
+--- a frame as a response (a failure is answered by `_refusal`, as a
+--- number's is)
 fn _framed[f]
-    if not f.ok
-        return _http_reply[400, encode[map[error = f.reason]]]
     return _http_reply[200, frame_json[f]]
 
---- a number as a response, or the error it is
+--- a number as a response (a failure never reaches here: a call handed
+--- one is that failure, its body never run, so each verb's answer is
+--- checked where it is made and a refusal answered by `_refusal`)
 fn _numbered[n]
-    if not n.ok
-        return _http_reply[400, encode[map[error = n.reason]]]
     return _http_reply[200, '`n`']
+
+--- a refusal as a response: 400, and why, as `{"error": …}`
+fn _refusal[why]
+    return _http_reply[400, encode[map[error = why]]]
 
 --- the body's records as a frame
 fn _body_frame[payload]
@@ -1486,54 +1489,99 @@ fn _http_answer[root, r]
     log_path = join[names, '/']
     dir = '`root`/`log_path`'
     if verb eq 'head'
-        return _numbered[head[dir]]
+        answered_head = head[dir]
+        if not answered_head.ok
+            return _refusal[answered_head.reason]
+        return _numbered[answered_head]
     if verb eq 'since'
-        return _framed[since[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]]
+        answered_since = since[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]
+        if not answered_since.ok
+            return _refusal[answered_since.reason]
+        return _framed[answered_since]
     if verb eq 'scan'
-        return _framed[scan[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]]
+        answered_scan = scan[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]
+        if not answered_scan.ok
+            return _refusal[answered_scan.reason]
+        return _framed[answered_scan]
     if verb eq 'latest'
-        return _framed[latest[dir, _param_int[q, 'upto', -1], _params[q, 'columns'], _param[q, 'lo'], _param[q, 'hi'], _params[q, 'equal']]]
+        answered_latest = latest[dir, _param_int[q, 'upto', -1], _params[q, 'columns'], _param[q, 'lo'], _param[q, 'hi'], _params[q, 'equal']]
+        if not answered_latest.ok
+            return _refusal[answered_latest.reason]
+        return _framed[answered_latest]
     if verb eq 'lookup'
-        return _framed[lookup[dir, _params[q, 'on'], _params[q, 'equal'], _params[q, 'columns']]]
+        answered_lookup = lookup[dir, _params[q, 'on'], _params[q, 'equal'], _params[q, 'columns']]
+        if not answered_lookup.ok
+            return _refusal[answered_lookup.reason]
+        return _framed[answered_lookup]
     if verb eq 'search'
-        return _framed[search[dir, _param[q, 'column'], _params[q, 'words'], _param_int[q, 'k', 10], _param_int[q, 'snippet', 0]]]
+        answered_search = search[dir, _param[q, 'column'], _params[q, 'words'], _param_int[q, 'k', 10], _param_int[q, 'snippet', 0]]
+        if not answered_search.ok
+            return _refusal[answered_search.reason]
+        return _framed[answered_search]
     if verb eq 'nearest'
         numbers = []
         for piece in _params[q, 'vector']
             numbers = push[numbers, float[piece]]
-        return _framed[nearest[dir, _param[q, 'column'], numbers, _param_int[q, 'k', 10]]]
+        answered_nearest = nearest[dir, _param[q, 'column'], numbers, _param_int[q, 'k', 10]]
+        if not answered_nearest.ok
+            return _refusal[answered_nearest.reason]
+        return _framed[answered_nearest]
     if verb eq 'summary'
-        return _framed[summary[dir, _params[q, 'by'], _params[q, 'of'], _params[q, 'how'], _params[q, 'on'], _params[q, 'ops'], _params[q, 'equal'], _param[q, 'lo'], _param[q, 'hi'], _param_int[q, 'upto', -1]]]
+        answered_summary = summary[dir, _params[q, 'by'], _params[q, 'of'], _params[q, 'how'], _params[q, 'on'], _params[q, 'ops'], _params[q, 'equal'], _param[q, 'lo'], _param[q, 'hi'], _param_int[q, 'upto', -1]]
+        if not answered_summary.ok
+            return _refusal[answered_summary.reason]
+        return _framed[answered_summary]
     if verb eq 'batches'
-        return _framed[batches[dir]]
+        answered_batches = batches[dir]
+        if not answered_batches.ok
+            return _refusal[answered_batches.reason]
+        return _framed[answered_batches]
     if verb eq 'metrics'
-        return _framed[metrics[dir]]
+        answered_metrics = metrics[dir]
+        if not answered_metrics.ok
+            return _refusal[answered_metrics.reason]
+        return _framed[answered_metrics]
     if meth ne 'POST'
         return _http_reply[404, encode[map[error = 'no such verb: `verb`']]]
     if verb eq 'put' or verb eq 'batch'
         rows = _body_frame[payload]
         if not rows.ok
-            return _http_reply[400, encode[map[error = rows.reason]]]
+            return _refusal[rows.reason]
         if verb eq 'put'
-            return _numbered[put[dir, rows, by = _params[q, 'by'], time = _param[q, 'time']]]
-        return _numbered[batch[dir, rows, by = _params[q, 'by'], time = _param[q, 'time']]]
+            answered_put = put[dir, rows, by = _params[q, 'by'], time = _param[q, 'time']]
+            if not answered_put.ok
+                return _refusal[answered_put.reason]
+            return _numbered[answered_put]
+        answered_batch = batch[dir, rows, by = _params[q, 'by'], time = _param[q, 'time']]
+        if not answered_batch.ok
+            return _refusal[answered_batch.reason]
+        return _numbered[answered_batch]
     if verb eq 'commit'
         rows = _body_frame[payload]
         if not rows.ok
-            return _http_reply[400, encode[map[error = rows.reason]]]
-        return _numbered[commit[dir, rows, seen = _param_int[q, 'seen', -1], columns = _params[q, 'columns'], equal = _params[q, 'equal']]]
+            return _refusal[rows.reason]
+        answered_commit = commit[dir, rows, seen = _param_int[q, 'seen', -1], columns = _params[q, 'columns'], equal = _params[q, 'equal']]
+        if not answered_commit.ok
+            return _refusal[answered_commit.reason]
+        return _numbered[answered_commit]
     if verb eq 'prior'
         rows = _body_frame[payload]
         if not rows.ok
-            return _http_reply[400, encode[map[error = rows.reason]]]
-        return _framed[prior[dir, rows, _params[q, 'columns'], _param_int[q, 'upto', -1]]]
+            return _refusal[rows.reason]
+        answered_prior = prior[dir, rows, _params[q, 'columns'], _param_int[q, 'upto', -1]]
+        if not answered_prior.ok
+            return _refusal[answered_prior.reason]
+        return _framed[answered_prior]
     if verb eq 'merge'
         made = merge[dir]
         if not made.ok
-            return _http_reply[400, encode[map[error = made.reason]]]
+            return _refusal[made.reason]
         return _http_reply[200, encode[map[segment = made]]]
     if verb eq 'sync'
-        return _numbered[sync[dir]]
+        answered_sync = sync[dir]
+        if not answered_sync.ok
+            return _refusal[answered_sync.reason]
+        return _numbered[answered_sync]
     return _http_reply[404, encode[map[error = 'no such verb: `verb`']]]
 
 --- `door[root, port, host = '127.0.0.1', rounds = 0]`: the HTTP door —
@@ -1756,6 +1804,17 @@ test the_http_door_answers_the_verbs[]
     assert[_http_body[root, 'POST', '/fresh/batch', 'x=1&by=id', posted] eq '0' and _http_body[root, 'GET', '/fresh/head', '', ''] eq '0']
     assert[_param['a=1&b=x%20y', 'b'] eq 'x y' and _param['a=1', 'c'] eq '' and _params['cols=a,b', 'cols'] eq ['a', 'b'] and _param_int['k=7', 'k', 10] eq 7 and _param_int['k=z', 'k', 10] eq 10]
     assert[_joined['on', ['a', 'b']] eq '&on=a%2Cb' and _joined['on', []] eq '' and _one['lo', 'x y'] eq '&lo=x%20y']
+    --- a refused verb is answered, 400 and why: a lookup of a column no
+    --- file holds, a log that is not there, and a commit's conflict (each
+    --- had been answered by nothing, and the client waited until its own
+    --- time ran out — ten minutes)
+    assert[_http_status[root, 'GET', '/orders/lookup', 'on=nosuch&equal=1', ''] eq 400]
+    assert['nosuch' in _http_body[root, 'GET', '/orders/lookup', 'on=nosuch&equal=1', '']]
+    assert[_http_status[root, 'GET', '/nolog/head', '', ''] eq 400]
+    assert[_http_status[root, 'GET', '/nolog/latest', 'upto=-1', ''] eq 400]
+    changed = frame_json[frame.new[id = [2], qty = [21]]]
+    conflict = json[_http_body[root, 'POST', '/orders/commit', 'seen=-1&columns=id&equal=2', changed]]
+    assert[starts[str[conflict.error], 'conflict: id = 2 was written at position 1']]
     gone = rm[root]
 
 --- ── the read verbs over the log's files, in Crow (docs/magpie-in-crow.md):

@@ -100,13 +100,19 @@ def mode(interpreted):
 
 # ── the HTTP door ───────────────────────────────────────────────────
 
-def http(port, method, target, body=''):
-    s = socket.create_connection(('127.0.0.1', port), timeout=60)
+def http(port, method, target, body='', timeout=60):
+    """One request by a plain client: the status and the body, or status 0
+    where nothing was answered in `timeout` seconds."""
+    s = socket.create_connection(('127.0.0.1', port), timeout=timeout)
     sent = body.encode()
     s.sendall(f'{method} {target} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(sent)}\r\n\r\n'.encode() + sent)
     have = b''
     while True:
-        chunk = s.recv(65536)
+        try:
+            chunk = s.recv(65536)
+        except socket.timeout:
+            s.close()
+            return 0, f'no answer in {timeout} s'
         if not chunk:
             break
         have += chunk
@@ -147,6 +153,18 @@ def http_door(interpreted):
         got += [http(port, 'GET', t)[0] == 404 for t in ('/orders/nosuch', '/head', '/../orders/head')]
         if not all(got):
             return check(name, False, f'the plain client: {got}')
+        # a refused verb is answered at once, 400 and why — a lookup of a
+        # column no file holds, a log that is not there, a commit's
+        # conflict — where it had been answered by nothing: a client
+        # waited until its own time ran out (Crow's request: ten minutes)
+        refused = [
+            http(port, 'GET', '/orders/lookup?on=nosuch&equal=1', timeout=10),
+            http(port, 'GET', '/nolog/head', timeout=10),
+            http(port, 'POST', '/orders/commit?seen=-1&columns=id&equal=2', '[{"id": 2, "qty": 21}]', timeout=10),
+        ]
+        wanted = ('nosuch', 'no log at', 'conflict: id = 2 was written')
+        if not all(status == 400 and want in body for (status, body), want in zip(refused, wanted)):
+            return check(name, False, f'a refused verb: {refused}')
         # a second program, through the verbs given the URL, in the other mode
         write(d, 'client.co', CLIENT.replace('{port}', str(port)))
         code, out, err = run(d, not interpreted, 'client.co')
