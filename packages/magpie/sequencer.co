@@ -156,10 +156,12 @@ fn _next_number[dir]
 --- the tail read again from what the log holds: its keys from the
 --- manifest, the next position past its head and the columns its files
 --- hold (another process, a restore or a log made afresh at the path may
---- have moved them); the image and the index let go where the image was
---- built. Refused for a log whose files hold a column in two kinds (an
---- older Magpie took such rows): a put, `writing`, is told the log takes
---- no rows while they disagree, a read the column and the two files
+--- have moved them); the image and the index kept where the log is as
+--- this process left it — its head where the tail's last put left it, its
+--- keys as they were — and let go where it moved. Refused for a log whose
+--- files hold a column in two kinds (an older Magpie took such rows): a
+--- put, `writing`, is told the log takes no rows while they disagree, a
+--- read the column and the two files
 fn _reread[t, said, writing]
     m = manifest.listed[t.dir]
     if not m.ok
@@ -172,6 +174,14 @@ fn _reread[t, said, writing]
             return error['batch: the log at \'`said`\' takes no rows while its files disagree: `s.conflict`', 'magpie']
         return error['magpie: `s.conflict`', 'magpie']
     if t.has_image
+        --- (no row written since the tail last moved, by this process or
+        --- another: the image and the index stand. Let go at every reread,
+        --- they were built again from every file of the log by the next
+        --- commit, since a commit's flush leaves nothing pending and the
+        --- put after it reads the log again — a fenced journal's appends
+        --- had slowed as the log grew, a hundred files a second)
+        if t.next gte 0 and s.top + 1 eq t.next and join[m.keys, ','] eq join[t.keys, ',']
+            return Tail[t.dir, m.keys, t.parts, s.top + 1, true, t.template, t.failed, t.answer, t.flushing, '', s.shape]
         forget['`t.dir`/#last']
         forget['`t.dir`/#row']
     return Tail[t.dir, m.keys, t.parts, s.top + 1, false, frame.new[], t.failed, t.answer, t.flushing, '', s.shape]
@@ -927,6 +937,28 @@ test the_tail_numbers_flushes_and_follows[]
     again = _scratch[dir]
     assert[put_rows[dir, frame.new[id = [7], qty = [70]]] eq 0]
     assert[last_position[dir, ['7']] eq 0]
+
+--- the tail read again keeps its image and its index where the log is as
+--- this process left it — a commit flushes, so the put after it finds
+--- nothing pending and reads the log again, and the image let go there had
+--- been built from every file of the log again by the next commit — and
+--- lets them go where another process wrote rows since
+test a_reread_keeps_the_image_of_a_log_left_as_it_was[]
+    dir = _scratch['target/crow_tail_i']
+    name = canonical[dir]
+    assert[put_rows[dir, frame.new[id = [1, 2], qty = [10, 20]]] eq 0]
+    done = flush_rows[dir]
+    t = revise[name, _unread[name], _imaged, dir]
+    assert[t.has_image and t.next eq 2]
+    kept = _reread[t, dir, true]
+    assert[kept.has_image and kept.next eq 2]
+    assert[last_position[dir, ['2']] eq 1]
+    assert[newest_row[dir, ['2']].qty eq [20]]
+    --- (rows another process wrote behind this tail)
+    other = _written_unchecked[dir, frame.new[id = [2], qty = [21]]]
+    dropped = _reread[t, dir, true]
+    assert[not dropped.has_image and dropped.next eq 3]
+    gone = rm[dir]
 
 --- a put holds each column to the kind the log holds it in — an int is no
 --- float — refusing, with the column and both kinds named, and changing
