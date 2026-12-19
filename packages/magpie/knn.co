@@ -162,19 +162,27 @@ fn nearest_rows[paths, column, query, k]
     labels = slice[['x'], 0, 0]
     labels = push[labels, 'the files read']
     scores = []
+    --- (each group a hit lies in read once, however many hits it holds:
+    --- read again for every hit, the ten nearest of one group had read
+    --- it ten times — six of a search's seven seconds, interpreted)
+    groups = map[]
     for h in best
         if h.file in pending
             df = pending[h.file]
             rows = push[rows, frame.head[frame.tail[df, len[df] - h.row], 1]]
             labels = push[labels, paths[h.file]]
         else
-            r = readers[h.file]
-            every = fileformat.wanted[r, slice[['x'], 0, 0]]
-            if not every.ok
-                return error[every.reason, 'magpie']
-            g = fileformat.group_of[r, h.group, every]
-            if not g.ok
-                return error[g.reason, 'magpie']
+            gk = '`h.file`:`h.group`'
+            if gk not in groups
+                r = readers[h.file]
+                every = fileformat.wanted[r, slice[['x'], 0, 0]]
+                if not every.ok
+                    return error[every.reason, 'magpie']
+                read_g = fileformat.group_of[r, h.group, every]
+                if not read_g.ok
+                    return error[read_g.reason, 'magpie']
+                groups = set[groups, gk, read_g]
+            g = groups[gk]
             rows = push[rows, frame.head[frame.tail[g, len[g] - h.row], 1]]
             labels = push[labels, paths[h.file]]
         scores = push[scores, h.score]
