@@ -42,7 +42,22 @@ the rows their positions as they arrive and the process reads them at
 once, as the catalog's `pending` row; the flush the put asks for writes
 them as a batch file (`later`: at once under `crow run -i`, on a thread
 compiled), or `sync` does now, and `batch` is a put
-and a flush, durable before it answers. `latest` of one key (`equal`) reads the newest row of a
+and a flush, durable before it answers, its rows read by nobody until
+they are written.
+
+Every read of the process shows a put at once and waits for no disk. The
+position of a row that is still pending is not yet its own for good: the
+process may be killed before the flush, or a second one's rows be written
+first, and then another row stands there. So what goes on from a position
+asks for one that stays. `settled` flushes the rows put and answers the
+log's last position, and `tail` flushes them and answers the rows past the
+position it is given. A consumer begins at `settled` (or at -1, for every
+row), goes on with `tail`, the last `_pos` it saw the next call's, and
+misses nothing, also where the writing process was killed in between. A
+`commit` takes as `seen` the `_pos` of the row that was read, which it
+checks, or what `settled` answered before the read.
+
+`latest` of one key (`equal`) reads the newest row of a
 key from the image the sequencer keeps in memory, and a `commit` whose
 reads are the log's keys is decided against the sequencer's index in
 memory, in the one step that appends its rows: of two threads that read

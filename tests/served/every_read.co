@@ -1,0 +1,217 @@
+--- Every read of magpie, kg and features that a page may make, each in a
+--- derivation of its own: a derivation reads and changes nothing, so a read
+--- that comes to a write is refused when the page is built, and one that
+--- calls a frame's `select` by its bare name meets the page's control of
+--- that name. The first button puts rows, and every read has them at
+--- once, on the disk by then or not; the second folds them, and follows
+--- the log with `settled` and `tail`, which flush, and so are a handler's to
+--- call. `crow test --served` serves this page from its directory in both
+--- modes and compares the two; the logs go to target/, which git ignores.
+use web, ui, frame, magpie, kg, features
+
+written = 0
+place = -1
+followed = 0
+
+fn _orders[]
+    return 'target/magpie-served-orders'
+
+fn _graph[]
+    return 'target/magpie-served-graph'
+
+fn _group[]
+    return features.declare['target/magpie-served-group', ['user'], 'at']
+
+fn _registry[]
+    return 'target/magpie-served-registry'
+
+fn setup[]
+    gone = rm[_orders[]]
+    gone = rm[_graph[]]
+    gone = rm['target/magpie-served-group']
+    gone = rm[_registry[]]
+    first = magpie.batch[_orders[], frame.new[id = [1, 2], item = ['pear', 'fig'], note = ['a crate', 'a jar'], qty = [1.5, 2.5], at = [10, 20], v = [[1.0, 0.0], [0.0, 1.0]]], by = ['id'], time = 'at']
+    a = kg.node[_graph[], 'ann', 'person', '{}', 1000]
+    a = kg.node[_graph[], 'bo', 'person', '{}', 1001]
+    a = kg.link[_graph[], 'ann', 'knows', 'bo', 1.0, 'crm', 2000]
+    a = kg.embed[_graph[], 'ann', [1.0, 0.0], 2100]
+    a = features.append[_group[], frame.new[user = ['ann', 'bo'], at = [1000, 1500], big = [true, false], v = [[1.0, 0.0], [0.0, 1.0]]]]
+    a = features.define[_registry[], 'big', _group[], 'the amount passed 50', 'spend', 5000]
+    return first
+
+--- each derivation reads `written`, so each write re-derives it
+derive latest_rows
+    seen = written
+    return magpie.latest[_orders[]]
+
+derive latest_row
+    seen = written
+    return magpie.latest[_orders[], equal = ['3']]
+
+derive latest_range
+    seen = written
+    return magpie.latest[_orders[], lo = '2', hi = '9']
+
+derive last_position
+    seen = written
+    return magpie.head[_orders[]]
+
+derive since_rows
+    seen = written
+    return magpie.since[_orders[], 1]
+
+derive scanned
+    seen = written
+    return magpie.scan[_orders[], columns = ['item']]
+
+derive looked_up
+    seen = written
+    return magpie.lookup[_orders[], ['item'], ['plum']]
+
+derive searched
+    seen = written
+    return magpie.search[_orders[], 'note', ['crate'], snippet = 20]
+
+derive near
+    seen = written
+    return magpie.nearest[_orders[], 'v', [1.0, 0.0], 2]
+
+derive summed
+    seen = written
+    return magpie.summary[_orders[], [], ['qty', 'item'], ['sum', 'count']]
+
+derive as_of
+    seen = written
+    return magpie.prior[_orders[], frame.new[id = [1, 3], at = [15, 35]], ['item']]
+
+derive files
+    seen = written
+    return magpie.batches[_orders[]]
+
+derive figures
+    seen = written
+    return magpie.metrics[_orders[]]
+
+derive graph_nodes
+    seen = written
+    return kg.nodes[_graph[]]
+
+derive graph_edges
+    seen = written
+    return kg.edges[_graph[]]
+
+derive neighbors
+    seen = written
+    return kg.neighbors[_graph[], 'ann']
+
+derive inbound
+    seen = written
+    return kg.inbound[_graph[], 'cy']
+
+derive walked
+    seen = written
+    return kg.walk[_graph[], 'ann', 2]
+
+derive way
+    seen = written
+    return kg.path[_graph[], 'ann', 'cy']
+
+derive matched
+    seen = written
+    return kg.match[_graph[], ['?x'], ['knows'], ['?y']]
+
+derive part_of_graph
+    seen = written
+    return kg.subgraph[_graph[], ['ann', 'bo', 'cy']]
+
+derive node_history
+    seen = written
+    return kg.history[_graph[], 'ann']
+
+derive alike_nodes
+    seen = written
+    return kg.similar[_graph[], [1.0, 0.0], 3]
+
+derive online
+    seen = written
+    return features.online[_group[], ['ann']]
+
+derive group_history
+    seen = written
+    return features.history[_group[]]
+
+derive training
+    seen = written
+    return features.training[frame.new[user = ['ann', 'cy'], at = [1200, 9000]], [_group[]], ['big']]
+
+derive fresh
+    seen = written
+    return features.freshness[_group[]]
+
+derive alike_rows
+    seen = written
+    return features.similar[_group[], 'v', [1.0, 0.0], 2]
+
+derive defined
+    seen = written
+    return features.defined[_registry[]]
+
+--- the rows put, not flushed: a page has them at once
+fn add[]
+    a = magpie.put[_orders[], frame.new[id = [3, 1], item = ['plum', 'pear'], note = ['a crate of plums', 'none'], qty = [4.0, 1.0], at = [30, 40], v = [[0.8, 0.6], [0.0, 1.0]]]]
+    a = kg.node[_graph[], 'cy', 'person', '{}', 3000]
+    a = kg.link[_graph[], 'bo', 'knows', 'cy', 1.0, 'crm', 3001]
+    a = kg.embed[_graph[], 'cy', [0.8, 0.6], 3002]
+    a = features.append[_group[], frame.new[user = ['cy', 'ann'], at = [3000, 3500], big = [true, false], v = [[0.8, 0.6], [0.0, 1.0]]]]
+    a = features.define[_registry[], 'small', _group[], 'the amount is 5 or less', 'spend', 5001]
+    written = written + 1
+
+--- the orders folded into one file, each key's older version gone
+fn fold[]
+    place = magpie.settled[_orders[]]
+    rows = magpie.tail[_orders[], 1, 0.0]
+    followed = len[rows]
+    a = magpie.merge[_orders[]]
+    written = written + 1
+
+view render[]
+    return stack[
+        p['latest: `latest_rows.item`, `latest_rows._pos`'],
+        p['by its key: `latest_row.qty`'],
+        p['over a range: `latest_range.id`'],
+        p['the last position: `last_position`'],
+        p['since 1: `since_rows.id`'],
+        p['scan: `scanned.item`'],
+        p['lookup: `looked_up.id`'],
+        p['search: `searched.id`'],
+        p['nearest: `near.id`'],
+        p['summary: `summed.qty_sum`, `summed.item_count`'],
+        p['as of: `as_of.item`'],
+        p['files of the log: `len[files]`'],
+        p['figures: `figures.rows`, `figures.head`'],
+        p['nodes: `graph_nodes.id`'],
+        p['edges: `graph_edges.dst`'],
+        p['neighbors: `neighbors.dst`'],
+        p['inbound: `inbound.src`'],
+        p['walk: `walked.id`'],
+        p['path: `way`'],
+        p['match: `matched.x`, `matched.y`'],
+        p['subgraph: `len[part_of_graph]`'],
+        p['a node: `node_history.at`'],
+        p['alike nodes: `alike_nodes.id`'],
+        p['online: `online.big`'],
+        p['history: `group_history.user`'],
+        p['training: `training.big`'],
+        p['freshness: `fresh.head`, `fresh.rows`, `fresh.newest`'],
+        p['alike rows: `alike_rows.user`'],
+        p['defined: `defined.feature`'],
+        p['settled: `place`, `followed` rows after 1'],
+        button['Add', click = add],
+        button['Fold', click = fold],
+        gap = 's'
+    ]
+
+ready = setup[]
+
+serve[3606]
+page['/', render]

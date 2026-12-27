@@ -515,9 +515,9 @@ What the measures found, each fixed with its test:
   ran keeps none of its rows. A flush written wholly outside the lock
   had put them into the log made again at the path, and trimmed that
   log's own pending rows as it settled (parity 434). A listing
-  that met a flush between its two reads begins the pending rows past
-  the file that covers them (`_uncovered`), and `pending_rows` cuts at
-  both ends, so no row is read twice or missed.
+  takes the pending rows along before it lists the files, and leaves out
+  a file that came after them (`taken`), so no row is read twice or
+  missed.
 - **A revision that can fail copies the record first.** A put's and an
   image's revisions answered errors, so every put and every `latest`
   copied the tail with its pending parts; they answer a refusal in the

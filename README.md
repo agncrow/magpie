@@ -50,7 +50,8 @@ beside them. Magpie needs Crow 0.8.0 or later.
   figures, each a derivation that follows the writes; `crow run main.co`
   from its folder serves it on port 3600.
 - `tests/parity`: programs held to give the same output interpreted and
-  compiled; `tests/doors.py`: the HTTP, Kafka and RESP doors, a shared log
+  compiled; `tests/served`: a page that makes every read of the three
+  packages, served in both modes; `tests/doors.py`: the HTTP, Kafka and RESP doors, a shared log
   and its followers, and a merge or a put cut short, driven from outside
   in both modes; `tests/measure`: the programs behind Magpie's measured
   numbers, run by hand (their README says how); `tests/reference.py`: the
@@ -71,7 +72,7 @@ beside them. Magpie needs Crow 0.8.0 or later.
 runs `crow test --packages` (each package's test blocks, and its
 `example.co` in both modes), `crow test --book` (every program of the
 book, in both modes) and the book's layout, `crow test --parity`, `crow test --served`
-(the example app, its pages compared across the modes) and
+(the example app and the page of every read, compared across the modes) and
 `tests/doors.py` — the crow on the PATH unless a binary is named. The
 Kafka door's run needs the pure-Python client (kafka-python 3.0.11),
 looked for as `CROW_KAFKA_PYTHON` or in the Python running the script,

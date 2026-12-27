@@ -45,9 +45,9 @@ fn _inside[c, segments]
 --- `batches[dir]`: the catalog's state — a frame of the log's files, a
 --- row each: `number` and `high` (the batch numbers it covers), `form`
 --- (`batch`, `segment`, `stale` for a batch a segment already holds, or
---- `pending` for the rows put and not yet flushed, which this process
---- reads as the file `<dir>/.pending@first-last`, named by the positions
---- listed), `level` (0 for a batch, a
+--- `pending` for the rows put and not yet flushed, which only this process
+--- reads: `<dir>/.pending@first-last`, named by the positions they have
+--- now), `level` (0 for a batch, a
 --- segment's level in the manifest), `path`, `rows`, `first` and `last`
 --- (positions); the segments from the manifest, the batches from the
 --- directory, the pending rows from the sequencer; an empty log is one
@@ -58,25 +58,32 @@ fn batches[dir]
         if not got.ok
             return error[got.reason, 'magpie']
         return _catalog_of[got]
-    b = _files_of[dir]
+    b = _listed[dir, true]
+    if not b.ok
+        return error[b.reason, 'magpie']
+    return b.files
+
+--- a log as one listing found it: the catalog's state, and the parts of
+--- the rows put and pending, which the listing took along
+struct Listing [files, waiting]
+
+--- the log's listing, made again where a merge took a file of it
+--- meanwhile; the rows put and not yet flushed with it where `pending`
+fn _listed[dir, pending]
+    b = _files_at[dir, sequencer.taken[dir, pending]]
     tries = 0
     while not b.ok and tries lt 9 and _gone[b.reason]
         tries = tries + 1
-        b = _files_of[dir]
+        b = _files_at[dir, sequencer.taken[dir, pending]]
     return b
 
---- the catalog's state as one reading of the directory finds it: an error
---- value where a batch it listed is gone when its footer is read (a merge
---- folded it), so that the directory is listed again
-fn _files_of[dir]
-    --- the pending rows are read before the files are: a flush writes
-    --- rows to a file and then lets them go from pending, so in this order
-    --- they are seen at least once — and a file covering their first
-    --- positions says those were flushed in between, so the pending rows
-    --- listed begin past it, and every row is seen once
-    waiting = sequencer.pending_of[dir]
-    if not waiting.ok
-        return error[waiting.reason, 'magpie']
+--- the listing as one reading of the directory finds it, `waiting` the
+--- pending rows it takes along (`sequencer.taken`): the files before them,
+--- and none that came after — another process's, or theirs, flushed in
+--- between — so the log is read as it was when they were taken, and each
+--- row once. An error value where a batch it listed is gone when its footer
+--- is read, or a segment holds rows that came after: a merge folded them
+fn _files_at[dir, waiting]
     --- the tail is the batch files of the directory (`000000000017.batch`);
     --- a segment is named by its counter (`S000000000017.segment`), and the
     --- manifest says what it holds
@@ -99,6 +106,8 @@ fn _files_of[dir]
     firsts = []
     lasts = []
     for i in range[len[segs]]
+        if waiting.count gt 0 and segs.high[i] + 0 gte waiting.before
+            return error['batch: files of \'`dir`\' are gone: a merge folded them', 'magpie']
         numbers = push[numbers, segs.number[i] + 0]
         highs = push[highs, segs.high[i] + 0]
         forms = push[forms, 'segment']
@@ -108,75 +117,82 @@ fn _files_of[dir]
         firsts = push[firsts, segs.first[i] + 0]
         lasts = push[lasts, segs.last[i] + 0]
     for n in look.numbers
-        c = [n, n]
-        p = '`dir`/`manifest.batch_named[n]`'
-        info = fileformat.about[p]
-        form = 'batch'
-        if _inside[c, segments]
-            form = 'stale'
-        --- (a stale batch the merge that folded it removed meanwhile is no
-        --- file of the log any more)
-        if not info.ok
-            if form eq 'batch' or exists[p]
-                return error[info.reason, 'magpie']
-        else
-            numbers = push[numbers, c[0]]
-            highs = push[highs, c[1]]
-            forms = push[forms, form]
-            levels = push[levels, 0]
-            paths = push[paths, p]
-            rows = info.rows
-            first = info.first
-            last = info.last
-            counts = push[counts, rows + 0]
-            firsts = push[firsts, first + 0]
-            lasts = push[lasts, last + 0]
-    pend_first = _uncovered[firsts, lasts, waiting[1], waiting[2]]
-    pend_last = waiting[2]
-    pend_rows = pend_last - pend_first + 1
-    if pend_rows gt waiting[0]
-        pend_rows = waiting[0]
-    if waiting[0] gt 0 and pend_first lte pend_last
+        if waiting.count eq 0 or n lt waiting.before
+            c = [n, n]
+            p = '`dir`/`manifest.batch_named[n]`'
+            info = fileformat.about[p]
+            form = 'batch'
+            if _inside[c, segments]
+                form = 'stale'
+            --- (a stale batch the merge that folded it removed meanwhile is
+            --- no file of the log any more)
+            if not info.ok
+                if form eq 'batch' or exists[p]
+                    return error[info.reason, 'magpie']
+            else
+                numbers = push[numbers, c[0]]
+                highs = push[highs, c[1]]
+                forms = push[forms, form]
+                levels = push[levels, 0]
+                paths = push[paths, p]
+                rows = info.rows
+                first = info.first
+                last = info.last
+                counts = push[counts, rows + 0]
+                firsts = push[firsts, first + 0]
+                lasts = push[lasts, last + 0]
+    if waiting.count gt 0
         numbers = push[numbers, -1]
         highs = push[highs, -1]
         forms = push[forms, 'pending']
         levels = push[levels, 0]
-        paths = push[paths, '`dir`/.pending@`pend_first`-`pend_last`']
-        counts = push[counts, pend_rows]
-        firsts = push[firsts, pend_first]
-        lasts = push[lasts, pend_last]
+        paths = push[paths, '`dir`/.pending@`waiting.first`-`waiting.last`']
+        counts = push[counts, waiting.count]
+        firsts = push[firsts, waiting.first]
+        lasts = push[lasts, waiting.last]
     if len[paths] eq 0
-        return frame.new[number = [0], high = [-1], form = ['none'], level = [0], path = [''], rows = [0], first = [0], last = [-1]]
-    return sort[frame.new[number = numbers, high = highs, form = forms, level = levels, path = paths, rows = counts, first = firsts, last = lasts], 'number']
-
---- the first of the positions `pos`..`last` past every file listed that
---- covers it: the pending rows a flush wrote between the sequencer's
---- answer and the listing (`last` + 1 where they all were)
-fn _uncovered[firsts, lasts, pos, last]
-    at = pos
-    moved = true
-    while moved and at lte last
-        moved = false
-        for i in range[len[firsts]]
-            if firsts[i] lte at and at lte lasts[i]
-                at = lasts[i] + 1
-                moved = true
-    return at
+        return Listing[frame.new[number = [0], high = [-1], form = ['none'], level = [0], path = [''], rows = [0], first = [0], last = [-1]], waiting.parts]
+    files = sort[frame.new[number = numbers, high = highs, form = forms, level = levels, path = paths, rows = counts, first = firsts, last = lasts], 'number']
+    return Listing[files, waiting.parts]
 
 --- the files a reader reads: the batches no segment holds, the
 --- segments, and the pending rows
 fn _live[b]
     return b[b.form eq 'batch' or b.form eq 'segment' or b.form eq 'pending']
 
---- `head[dir]`: the log's last position, -1 for an empty log
+--- `head[dir]`: the log's last position, -1 for an empty log. A row put
+--- and not yet flushed counts, at the position it has now: `settled`
+--- answers one that stays
 fn head[dir]
     if _remote[dir]
         return _asked_int[dir, 'head', '']
-    b = batches[dir]
+    return _last_of[dir, true]
+
+--- `settled[dir]`: what this process has put flushed to the disk, and the
+--- log's last position then, -1 for an empty log: every row up to it is at
+--- its position for good. A consumer that keeps its place begins there and
+--- goes on with `tail`, one that reads by windows reads up to it, and it
+--- is a commit's `seen` where it was taken before the read. (A row still
+--- pending is lost where the process ends, and moved where another
+--- process's rows are written first: another row stands at the position
+--- it had then, which a consumer that had gone past it never saw.) Where
+--- the rows cannot be written, the last position that is on the disk; why
+--- is the next put's to answer. It writes, so a page calls it in a
+--- handler, where a derivation reads (`head`, `since` and the others)
+fn settled[dir]
+    if _remote[dir]
+        return _asked_int[dir, 'head', '']
+    wrote = sequencer.put_written[dir, 0, -1]
+    return _last_of[dir, false]
+
+--- the last position the log holds, -1 for none; the rows put and not yet
+--- flushed counted where `pending`
+fn _last_of[dir, pending]
+    b = _listed[dir, pending]
     if not b.ok
-        return b
+        return error[b.reason, 'magpie']
     --- a reduction over an int column answers a float: the position is an int
-    return int[max[b.last]]
+    return int[max[b.files.last]]
 
 --- the keys named for a refusal: `id`, `day and symbol`, `nothing`
 fn _words[named]
@@ -319,12 +335,12 @@ fn _opened[dir]
 --- in 32 bits on disk as `narrow`, where given), a later batch naming
 --- the same keys or none; answers the first position its rows got.
 --- Nothing is indexed here: the merge indexes every text column, and a
---- search reads a batch whole. With `flush`
---- false the file is written but not flushed to the disk — Redis's
---- default durability: a crash may lose the batches since the last
---- `sync` — and a later `sync[dir]` flushes them all. Two writers that
---- claim one number: the second's write is refused by the kernel and
---- claims the next
+--- search reads a batch whole. Another reader of the process sees the
+--- rows once they are written, as another process does. With `flush`
+--- false the call is a `put`: it answers before its rows are on the
+--- disk, a crash may lose them, and a later `sync[dir]` flushes them
+--- all. Two writers that claim one number: the second's write is refused
+--- by the kernel and claims the next
 fn batch[dir, f, by = [], flush = true, time = '', narrow = [], stem = false]
     if _remote[dir]
         q_declared = _declared_by[by, time, narrow, stem]
@@ -428,9 +444,9 @@ fn _gone[reason]
     return manifest.gone[reason] and not starts[reason, 'no log at']
 
 --- the rows of several files past `after`, in position order, with the
---- columns asked
-fn _since[paths, after, upto, columns]
-    return _since_rows[paths, after, upto, columns]
+--- columns asked; `waiting` the pending rows their listing took along
+fn _since[paths, after, upto, columns, waiting]
+    return _since_rows[paths, after, upto, columns, waiting]
 
 --- the live files whose positions reach past `after` and, with `upto`
 --- 0 or more, begin at or before it
@@ -443,10 +459,12 @@ fn _reaching[b, after, upto]
 
 --- `since[dir, from, upto = -1, columns = []]`: every row at position
 --- `from` or later and at or before `upto` (every later row with -1),
---- in position order — a consumer's read: its offset is the last
---- position it saw; a window, where the whole log is more than one read
+--- in position order; a window, where the whole log is more than one read
 --- should hold. `columns` names the ones to read, every column when
---- empty — a segment decodes only the columns asked
+--- empty — a segment decodes only the columns asked. The rows this process
+--- has put and not yet flushed are among them, at the positions they have
+--- now: a consumer that goes on later from the last position it saw reads
+--- up to `settled`, or with `tail`
 fn since[dir, from, upto = -1, columns = []]
     if _remote[dir]
         q_cols = _joined['columns', columns]
@@ -457,42 +475,59 @@ fn since[dir, from, upto = -1, columns = []]
     --- are refused before the program runs)
     opening = pack[from, 8]
     cut = pack[upto, 8]
-    rows = _window[dir, from, upto, columns]
+    return _rows_from[dir, from, upto, columns, true]
+
+--- the rows of a window, the files listed again where a merge or a flush
+--- took one meanwhile; the rows put and not yet flushed with them where
+--- `pending`
+fn _rows_from[dir, from, upto, columns, pending]
+    rows = _window[dir, from, upto, columns, pending]
     tries = 0
     while not rows.ok and tries lt 9 and _gone[rows.reason]
         tries = tries + 1
-        rows = _window[dir, from, upto, columns]
+        rows = _window[dir, from, upto, columns, pending]
     if not rows.ok
         return error[rows.reason, 'magpie']
     return rows
 
 --- the window read from the files one listing names
-fn _window[dir, from, upto, columns]
-    b = batches[dir]
+fn _window[dir, from, upto, columns, pending]
+    b = _listed[dir, pending]
     if not b.ok
         return error[b.reason, 'magpie']
-    if max[b.last] lt 0
+    if max[b.files.last] lt 0
         return frame.new[]
-    paths = _reaching[b, from - 1, upto]
+    paths = _reaching[b.files, from - 1, upto]
     if len[paths] eq 0
         return frame.new[]
-    return _since[paths, from - 1, upto, columns]
+    return _since[paths, from - 1, upto, columns, b.waiting]
 
 --- `tail[dir, after, seconds]`: the rows past position `after`, waiting up
 --- to the seconds for some to arrive (a view that follows the log: each
 --- call a batch of new rows, its state a frame the caller keeps); an
---- empty frame when none came in time
+--- empty frame when none came in time. What this process has put is
+--- flushed first (`settled`), so each row answered is at its position for
+--- good and the last one is the next call's `after`, whatever becomes of
+--- the process
 fn tail[dir, after, seconds]
     --- the wait is counted in rounds of 20 ms, not read off the clock: a
     --- replay's clock stands still, and a loop on it never ended
     rounds = int[seconds * 50.0]
-    rows = since[dir, after + 1, -1, []]
+    rows = _settled_rows[dir, after + 1, -1, []]
     waited = 0
     while rows.ok and len[rows] eq 0 and waited lt rounds
         sleep[20]
         waited = waited + 1
-        rows = since[dir, after + 1, -1, []]
+        rows = _settled_rows[dir, after + 1, -1, []]
     return rows
+
+--- the rows of a window that are at their positions for good: what this
+--- process has put there flushed first (a server flushes its own)
+fn _settled_rows[dir, from, upto, columns]
+    if _remote[dir]
+        return since[dir, from, upto, columns]
+    wrote = sequencer.put_written[dir, from, upto]
+    return _rows_from[dir, from, upto, columns, false]
 
 --- `scan[dir, from = 0, upto = -1, columns = []]`: every row of the log
 --- from position `from` up to position `upto` (every row with -1), in
@@ -509,15 +544,15 @@ fn scan[dir, from = 0, upto = -1, columns = []]
 --- the rows whose column lies within a range, read from the files one
 --- listing names
 fn _between[dir, column, lo, hi, upto, columns]
-    b = batches[dir]
+    b = _listed[dir, true]
     if not b.ok
         return error[b.reason, 'magpie']
-    if max[b.last] lt 0
+    if max[b.files.last] lt 0
         return frame.new[]
-    paths = _reaching[b, -1, upto]
+    paths = _reaching[b.files, -1, upto]
     if len[paths] eq 0
         return frame.new[]
-    return _between_rows[paths, column, lo, hi, upto, columns]
+    return _between_rows[paths, column, lo, hi, upto, columns, b.waiting]
 
 --- the rows of `_between`, the files listed again where a merge or a flush
 --- took one meanwhile. (Asked in `latest`, of a variable that held a frame
@@ -598,7 +633,7 @@ fn latest[dir, upto = -1, columns = [], lo = '', hi = '', equal = []]
             return error['a key range needs a keyed log, and the log at \'`dir`\' has no keys', 'magpie']
         rows = _in_range[dir, fixed[0], lo_text, hi_text, upto, reading]
     else
-        rows = scan[dir, 0, upto, reading]
+        rows = _rows_from[dir, 0, upto, reading, true]
     if not rows.ok
         return rows
     if len[rows] eq 0
@@ -612,9 +647,10 @@ fn latest[dir, upto = -1, columns = [], lo = '', hi = '', equal = []]
     return sort[frame.unique[newest, fixed], '_pos']
 
 --- the rows of several files holding the values (`musts` the columns
---- some file read must hold)
-fn _found[paths, on, equal, columns, musts]
-    return _find_in[paths, on, equal, columns, musts]
+--- some file read must hold, `waiting` the pending rows their listing took
+--- along)
+fn _found[paths, on, equal, columns, musts, waiting]
+    return _find_in[paths, on, equal, columns, musts, waiting]
 
 --- `lookup[dir, on, equal, columns = []]`: the rows whose `on`
 --- columns hold the values `equal`, every pair at once, each value written as
@@ -651,20 +687,20 @@ fn lookup[dir, on, equal, columns = []]
 
 --- the rows holding the values, read from the files one listing names
 fn _looked[dir, on, equal, columns]
-    b = batches[dir]
+    b = _listed[dir, true]
     if not b.ok
         return error[b.reason, 'magpie']
-    paths = _reaching[b, -1, -1]
+    paths = _reaching[b.files, -1, -1]
     if len[paths] eq 0
         return frame.new[]
-    return _found[paths, on, equal, columns, on]
+    return _found[paths, on, equal, columns, on, b.waiting]
 
 --- the best rows for the words, over the files one listing names
 fn _searched[dir, column, words, k, stems, snippet]
-    b = batches[dir]
+    b = _listed[dir, true]
     if not b.ok
         return error[b.reason, 'magpie']
-    return searcher.search_rows[_reaching[b, -1, -1], column, words, k, stems, snippet]
+    return searcher.search_rows[_reaching[b.files, -1, -1], column, words, k, stems, snippet, b.waiting]
 
 --- whether the log stems its words, as its manifest declares
 fn _stems[dir]
@@ -712,10 +748,10 @@ fn search[dir, column, words, k = 10, snippet = 0]
 
 --- the nearest rows, over the files one listing names
 fn _nearest_in[dir, column, vector, k]
-    b = batches[dir]
+    b = _listed[dir, true]
     if not b.ok
         return error[b.reason, 'magpie']
-    return knn.nearest_rows[_reaching[b, -1, -1], column, vector, k]
+    return knn.nearest_rows[_reaching[b.files, -1, -1], column, vector, k, b.waiting]
 
 --- `nearest[dir, column, vector, k = 10]`: the k rows whose vector
 --- `column` lies nearest the query `vector` by the cosine — the inner
@@ -785,27 +821,67 @@ fn commit[dir, f, seen = -1, columns = [], equal = []]
         asked = equal
         first = sequencer.commit_rows[dir, f, asked, seen, '`_words[columns]` = `_words[equal]`']
     else
+        named = _can_be_read[dir, f, columns]
+        if not named.ok
+            return error[named.reason, 'magpie']
         first = _committed[dir, f, seen, columns, equal]
     if not first.ok
         return error[first.reason, 'magpie']
     return first
 
---- the aggregate over the files one listing names
-fn _summarised[dir, by, of, how, on, ops, equal, lo, hi, upto]
-    b = batches[dir]
+--- whether a commit can have read these columns: each one that the log
+--- holds, that the rows of the commit bring, or the position. (A name no
+--- file held had no write to be in conflict with, so a misspelt one
+--- guarded nothing, and nothing said so; every read refuses it)
+fn _can_be_read[dir, f, columns]
+    held = sequencer.columns_held[dir]
+    if not held.ok
+        return error[held.reason, 'magpie']
+    unknown = slice[['x'], 0, 0]
+    for c in columns
+        if c ne '_pos' and c not in f.columns and c not in held.names
+            unknown = push[unknown, c]
+    --- (a log without a row holds no column yet)
+    if len[unknown] eq 0 or len[held.names] eq 0
+        return 0
+    --- another process may have brought it since this one read the files
+    shape = _columns_now[dir]
+    tries = 0
+    while not shape.ok and tries lt 9 and _gone[shape.reason]
+        tries = tries + 1
+        shape = _columns_now[dir]
+    if not shape.ok
+        return error[shape.reason, 'magpie']
+    for c in unknown
+        if c not in shape.names
+            return error['batch: column \'`c`\' is in none of the files read', 'magpie']
+    return 0
+
+--- the columns the log's files and pending rows hold as they stand
+fn _columns_now[dir]
+    b = _listed[dir, true]
     if not b.ok
         return error[b.reason, 'magpie']
-    paths = _reaching[b, -1, upto]
+    return sequencer.shape_of[_reaching[b.files, -1, -1], b.waiting]
+
+--- the aggregate over the files one listing names
+fn _summarised[dir, by, of, how, on, ops, equal, lo, hi, upto]
+    b = _listed[dir, true]
+    if not b.ok
+        return error[b.reason, 'magpie']
+    paths = _reaching[b.files, -1, upto]
     if len[paths] eq 0
         return frame.new[]
-    return executor.summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto]
+    return executor.summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto, b.waiting]
 
 --- the write set of a commit whose reads are not the log's keys: the
 --- reads checked against every row past the snapshot, and the rows
 --- written where none was put since the position they take was asked —
 --- where one was, the rows after the ones checked are checked the same way
 --- first (checked and appended with nothing between them held, two commits
---- over one value on two threads had both been taken)
+--- over one value on two threads had both been taken). What stands before
+--- that position is flushed first, what other calls are writing with it,
+--- so it is in the log as it is checked, or has made way
 fn _committed[dir, f, seen, columns, equal]
     checked_to = seen
     tries = 0
@@ -814,10 +890,12 @@ fn _committed[dir, f, seen, columns, equal]
         place = sequencer.next_position[dir]
         if not place.ok
             return error[place.reason, 'magpie']
-        top = head[dir]
+        wrote = sequencer.flush_rows[dir]
+        if not wrote.ok
+            return error[wrote.reason, 'magpie']
+        top = _last_of[dir, false]
         if not top.ok
             return error[top.reason, 'magpie']
-        waiting = sequencer.pending_of[dir]
         for j in range[len[columns]]
             clash = _written_since[dir, columns[j], equal[j], checked_to, seen]
             if not clash.ok
@@ -829,14 +907,10 @@ fn _committed[dir, f, seen, columns, equal]
             return error[first.reason, 'magpie']
         if first gte 0
             return first
-        --- (another write came first. What was checked is not checked again,
-        --- where it is all on the disk: rows pending may yet move past
-        --- another process's, which take the positions they had)
-        if waiting[0] eq 0 and top gt checked_to
+        --- (another write came first. What was checked in the files is not
+        --- checked again)
+        if top gt checked_to
             checked_to = top
-        wrote = sequencer.flush_rows[dir]
-        if not wrote.ok
-            return error[wrote.reason, 'magpie']
     return error['the log at \'`dir`\' is written faster than a commit\'s reads are checked against its files', 'magpie']
 
 --- the first position past `after` at which the column holds the value,
@@ -850,12 +924,12 @@ fn _written_since[dir, column, value, after, seen]
     return at
 
 fn _written_in[dir, column, value, after]
-    b = batches[dir]
+    b = _listed[dir, true]
     if not b.ok
         return error[b.reason, 'magpie']
     lowest = -1
-    for p in _reaching[b, after, -1]
-        held = _found[[p], [column], [value], ['_pos'], slice[['x'], 0, 0]]
+    for p in _reaching[b.files, after, -1]
+        held = _found[[p], [column], [value], ['_pos'], slice[['x'], 0, 0], b.waiting]
         if not held.ok
             return error[held.reason, 'magpie']
         for at in ints_of[held._pos, 0, len[held]]
@@ -905,9 +979,6 @@ fn summary[dir, by, of, how, on = [], ops = [], equal = [], lo = '', hi = '', up
         return error['a summary takes one aggregate per column: `len[of]` columns, `len[how]` aggregates', 'magpie']
     if len[on] ne len[ops] or len[on] ne len[equal]
         return error['the predicates are three lists of one length: on, ops and equal', 'magpie']
-    wrote = sequencer.flush_rows[dir]
-    if not wrote.ok
-        return error[wrote.reason, 'magpie']
     got = _summarised[dir, by, of, how, on, ops, equal, lo_text, hi_text, upto]
     tries = 0
     while not got.ok and tries lt 9 and _gone[got.reason]
@@ -919,10 +990,17 @@ fn summary[dir, by, of, how, on = [], ops = [], equal = [], lo = '', hi = '', up
 
 --- the as-of join over the files one listing names
 fn _asof[dir, labels, by, time, columns, upto]
-    b = batches[dir]
+    b = _listed[dir, true]
     if not b.ok
         return error[b.reason, 'magpie']
-    return executor.asof_rows[_reaching[b, -1, upto], labels, by, time, columns, upto]
+    paths = _reaching[b.files, -1, upto]
+    if len[paths] eq 0
+        --- (no row is left at or before the position, a merge having folded
+        --- them: the columns are the log's all the same. Asked of no file,
+        --- the join had none to bring, took any name for one, and called an
+        --- int column one of floats)
+        paths = _reaching[b.files, -1, -1]
+    return executor.asof_rows[paths, labels, by, time, columns, upto, b.waiting]
 
 --- the log's time column, as its manifest declares it; empty where none
 fn _time[dir]
@@ -958,9 +1036,6 @@ fn prior[dir, f, columns = [], upto = -1]
     time = _time[dir]
     if len[time] eq 0
         return error['an as-of join needs the log\'s time column: declare it at the first batch, time = \'ts\'', 'magpie']
-    wrote = sequencer.flush_rows[dir]
-    if not wrote.ok
-        return error[wrote.reason, 'magpie']
     got = _asof[dir, f, fixed, time, columns, upto]
     tries = 0
     while not got.ok and tries lt 9 and _gone[got.reason]
@@ -1053,10 +1128,14 @@ fn _merged[was, dir, every]
     return Folded[made, was.count]
 
 --- whether a merge was refused for another process's: a file it read was
---- folded, a batch taken, its segment's name given or its segment removed;
---- or for a batch its listing had left out
+--- folded (a batch, or a segment the manifest names no more), a batch
+--- taken, its segment's name given or its segment removed; or for a batch
+--- its listing had left out
 fn _outrun[reason]
-    return _gone[reason] or 'another merge of ' in reason or 'it was written already' in reason or 'lies among the files of the merge' in reason
+    for said in ['another merge of ', 'it was written already', 'is a segment the manifest does not name', 'lies among the files of the merge']
+        if said in reason
+            return true
+    return _gone[reason]
 
 --- the parts of files whose writer is gone — a process of this machine
 --- that runs no more, its part last written ten minutes ago or more
@@ -1143,8 +1222,8 @@ fn _folded[dir, every]
 --- live ones: batches no segment holds, and segments), `batches` (not
 --- merged yet), `segments`, `stale` (batches a segment holds, not removed
 --- yet), `rows` (live), `bytes` (the live files on disk) and `head` (the
---- last position, -1 for none); a table of its own a program writes to a
---- log of its own to keep
+--- last position, -1 for none, as `head` answers it); a table of its own a
+--- program writes to a log of its own to keep
 fn metrics[dir]
     if _remote[dir]
         got = _asked[dir, 'metrics', '']
@@ -2079,18 +2158,21 @@ fn _http_answer[root, r]
     --- it is too long for a head)
     if meth eq 'POST' and len[payload] gt 0 and verb not in ['put', 'batch', 'commit', 'prior']
         q = '`q`&`payload`'
+    --- (what a client goes on from is a row's position for good, whatever
+    --- becomes of this process: `head`, `since`, `scan` and `metrics` answer
+    --- of the rows that are on the disk, those put flushed first)
     if verb eq 'head'
-        answered_head = head[dir]
+        answered_head = settled[dir]
         if not answered_head.ok
             return _refusal[root, answered_head.reason]
         return _numbered[answered_head]
     if verb eq 'since'
-        answered_since = since[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]
+        answered_since = _settled_rows[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]
         if not answered_since.ok
             return _refusal[root, answered_since.reason]
         return _framed[answered_since, q]
     if verb eq 'scan'
-        answered_scan = scan[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]
+        answered_scan = _settled_rows[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]
         if not answered_scan.ok
             return _refusal[root, answered_scan.reason]
         return _framed[answered_scan, q]
@@ -2128,6 +2210,7 @@ fn _http_answer[root, r]
             return _refusal[root, answered_batches.reason]
         return _framed[answered_batches, q]
     if verb eq 'metrics'
+        wrote = sequencer.put_written[dir, 0, -1]
         answered_metrics = metrics[dir]
         if not answered_metrics.ok
             return _refusal[root, answered_metrics.reason]
@@ -2772,16 +2855,11 @@ fn _gathered[parts, names, labels, musts]
         return whole
     return frame.select[whole, names]
 
---- whether a path names the pending rows (`<dir>/.pending@first-last`):
---- the sequencer's, read through the kernel until it is Crow's
-fn _pending_path[p]
-    return '/.pending' in p
-
 --- the pending rows a path names, with the columns asked that they hold,
 --- in that order (every column where none is), as a file's read hands
---- them
-fn _pending_read[p, names]
-    df = sequencer.pending_at[p]
+--- them; `waiting` the parts its listing took along
+fn _pending_read[p, names, waiting]
+    df = sequencer.rows_waiting[p, waiting]
     if not df.ok
         return error[df.reason, 'magpie']
     return _only[df, names]
@@ -2798,14 +2876,14 @@ fn _held_rows[df, columns, wants]
             keep[i] = keep[i] and held[i]
     return df[keep]
 
---- `_find_rows[path, columns, vals, names]`: the rows of the file whose
+--- `_find_rows[path, columns, vals, names, waiting]`: the rows of the file whose
 --- columns hold the values (each written as text, read as its column's
 --- kind), every pair at once, with the columns named that the file holds
 --- and the columns compared; each column's groups asked through their
 --- bounds and filters first, and only the groups every pair admits
 --- decoded — one, for keys the file is sorted by. A file without a
 --- column compared holds none of its values: no rows
-fn _find_rows[path, columns, vals, names]
+fn _find_rows[path, columns, vals, names, waiting]
     if len[columns] eq 0
         return error['batch: a find names at least one column', 'magpie']
     if len[columns] ne len[vals]
@@ -2815,8 +2893,8 @@ fn _find_rows[path, columns, vals, names]
         for c in columns
             if c not in needed
                 needed = push[needed, c]
-    if _pending_path[path]
-        df = _pending_read[path, needed]
+    if sequencer.names_pending[path]
+        df = _pending_read[path, needed, waiting]
         if not df.ok
             return error[df.reason, 'magpie']
         for name in columns
@@ -2905,18 +2983,18 @@ fn _int_of_number[value]
             return Want[1, wrap[int[x]], 0.0, '']
     return Want[0, 0, 0.0, '']
 
---- `_find_in[paths, columns, vals, names, musts]`: `_find_rows` over
+--- `_find_in[paths, columns, vals, names, musts, waiting]`: `_find_rows` over
 --- several files, the rows in position order, `_pos` and the columns
 --- compared dropped where not asked; refused where none of the files
 --- holds a column of `musts`, and where a number that is no int is asked
 --- of a column the files hold as ints alone (beside floats it is read as
 --- floats, and compared so)
-fn _find_in[paths, columns, vals, names, musts]
+fn _find_in[paths, columns, vals, names, musts, waiting]
     needed = _with_position[names]
     parts = []
     labels = slice[['x'], 0, 0]
     for p in paths
-        part = _find_rows[p, columns, vals, needed]
+        part = _find_rows[p, columns, vals, needed, waiting]
         if not part.ok
             return error[part.reason, 'magpie']
         parts = push[parts, part]
@@ -2955,9 +3033,9 @@ fn _between_positions[df, after, upto]
 --- one file's rows past `after` and at or before `upto`, with the columns
 --- needed that it holds: a group whose positions all lie at or before
 --- `after`, or all past `upto`, not read
-fn _since_file[p, after, upto, needed]
-    if _pending_path[p]
-        df = _pending_read[p, needed]
+fn _since_file[p, after, upto, needed, waiting]
+    if sequencer.names_pending[p]
+        df = _pending_read[p, needed, waiting]
         if not df.ok
             return error[df.reason, 'magpie']
         return _between_positions[df, after, upto]
@@ -2983,16 +3061,16 @@ fn _since_file[p, after, upto, needed]
         return error[df.reason, 'magpie']
     return _between_positions[df, after, upto]
 
---- `_since_rows[paths, after, upto, names]`: the rows of the files at a
+--- `_since_rows[paths, after, upto, names, waiting]`: the rows of the files at a
 --- position past `after` and at or before `upto`, in position order,
 --- with the columns named (`_pos` read for the picking and dropped where
 --- not asked)
-fn _since_rows[paths, after, upto, names]
+fn _since_rows[paths, after, upto, names, waiting]
     needed = _with_position[names]
     parts = []
     labels = slice[['x'], 0, 0]
     for p in paths
-        part = _since_file[p, after, upto, needed]
+        part = _since_file[p, after, upto, needed, waiting]
         if not part.ok
             return error[part.reason, 'magpie']
         parts = push[parts, part]
@@ -3002,13 +3080,13 @@ fn _since_rows[paths, after, upto, names]
 --- one file's rows whose column lies within the bounds at a position at
 --- or before `upto`: a group whose bounds lie outside the range, or whose
 --- positions all lie past `upto`, not read
-fn _between_file[p, column, lo, hi, upto, needed]
+fn _between_file[p, column, lo, hi, upto, needed, waiting]
     cols_needed = needed
     if len[cols_needed] gt 0 and column not in cols_needed
         cols_needed = push[cols_needed, column]
     df = frame.new[]
-    if _pending_path[p]
-        read_all = _pending_read[p, cols_needed]
+    if sequencer.names_pending[p]
+        read_all = _pending_read[p, cols_needed, waiting]
         if not read_all.ok
             return error[read_all.reason, 'magpie']
         if column not in read_all.columns
@@ -3080,16 +3158,16 @@ fn _bounds_of[cells, column, lo, hi]
         high = got
     return Range[low, high]
 
---- `_between_rows[paths, column, lo, hi, upto, names]`: the rows of the
+--- `_between_rows[paths, column, lo, hi, upto, names, waiting]`: the rows of the
 --- files whose column lies within `lo` and `hi` at a position at or
 --- before `upto` (every position with -1), in position order, with the
 --- columns named
-fn _between_rows[paths, column, lo, hi, upto, names]
+fn _between_rows[paths, column, lo, hi, upto, names, waiting]
     needed = _with_position[names]
     parts = []
     labels = slice[['x'], 0, 0]
     for p in paths
-        part = _between_file[p, column, lo, hi, upto, needed]
+        part = _between_file[p, column, lo, hi, upto, needed, waiting]
         if not part.ok
             return error[part.reason, 'magpie']
         parts = push[parts, part]
@@ -3106,18 +3184,32 @@ fn _scratch[name]
     forgotten = sequencer.forget_log[name]
     return name
 
+--- a read is of the log as it was when the pending rows were taken along:
+--- a file that came since — theirs, flushed meanwhile, or another
+--- process's in their place — is left to the next read, and each row is
+--- read once; a segment that holds such a file sends the reader to list the
+--- log again
+test a_read_is_of_one_moment[]
+    dir = _scratch['magpie-test-moment']
+    none = slice[['x'], 0, 0]
+    a = batch[dir, frame.new[id = [1, 2], n = [10, 20]], by = ['id']]
+    parts = [frame.new[id = [2], n = [21], _pos = [2]], frame.new[id = [3], n = [30], _pos = [3]]]
+    waiting = sequencer.Taken[2, 2, 3, 1, parts]
+    b = batch[dir, frame.new[id = [7, 8, 9], n = [70, 80, 90]]]
+    held = _files_at[dir, waiting]
+    assert[held.files.form eq ['pending', 'batch'] and held.files.first eq [2, 0] and held.files.last eq [3, 1] and held.files.rows eq [2, 2]]
+    paths = _reaching[held.files, -1, -1]
+    assert[_since[paths, -1, -1, none, held.waiting].n eq [10, 20, 21, 30]]
+    assert[_since[paths, 1, 2, ['id'], held.waiting].id eq [2] and _found[paths, ['id'], ['2'], ['n'], ['id'], held.waiting].n eq [20, 21]]
+    assert[_between_rows[paths, 'id', '2', '3', -1, ['id', 'n'], held.waiting].n eq [20, 21, 30]]
+    assert[executor.summary_of[paths, none, ['n'], ['sum'], none, none, none, '', '', -1, held.waiting].n_sum eq [81]]
+    m = merge[dir]
+    assert[_gone[_files_at[dir, waiting].reason]]
+    assert[_listed[dir, true].files.form eq ['segment'] and len[_listed[dir, true].waiting] eq 0]
+    gone = rm[dir]
+
 --- an empty log has no positions; each append claims the next; a read
 --- from a position answers the rows at and past it in order
---- the pending rows a listing names begin past every file covering them:
---- a flush writes its file before it lets its rows go, so rows it wrote
---- while the listing was made are read once, and the rows put since are
---- still read
-test pending_rows_begin_past_the_files_that_cover_them[]
-    assert[_uncovered[[0, 5], [4, 9], 3, 12] eq 10]
-    assert[_uncovered[[0], [4], 5, 9] eq 5]
-    assert[_uncovered[[0], [9], 2, 9] eq 10]
-    assert[_uncovered[[], [], 0, 3] eq 0]
-
 test a_log_grows_by_batches[]
     dir = _scratch['magpie-test-grows']
     assert[head[dir] eq -1]
@@ -3219,8 +3311,12 @@ test the_sequencer_refuses_a_stale_read[]
     assert[blind eq 4]
     t = latest[dir]
     assert[t.id eq [2, 1, 5] and t.qty eq [21, 11, 50]]
+    --- the position may be read too, and a column these rows bring
+    behind = commit[dir, frame.new[id = [6], qty = [60]], seen = 3, columns = ['_pos'], equal = ['4']]
+    assert[behind.reason eq 'conflict: _pos = 4 was written at position 4, after snapshot 3']
+    assert[commit[dir, frame.new[id = [6], qty = [60], tag = ['x']], seen = 4, columns = ['tag'], equal = ['x']] eq 5]
     fresh = _scratch['magpie-test-commit-fresh']
-    assert[commit[fresh, frame.new[id = [7], qty = [70]]] eq 0]
+    assert[commit[fresh, frame.new[id = [7], qty = [70]], columns = ['label'], equal = ['x']] eq 0]
     assert[_keys[fresh] eq []]
     gone = rm[fresh]
     gone = rm[dir]
@@ -3385,6 +3481,10 @@ test the_sequencer_holds_the_tail[]
     assert[fine eq 5 and latest[dir, equal = ['1']].qty eq [13]]
     other = commit[dir, frame.new[id = [7], qty = [70]], seen = 4, columns = ['qty'], equal = ['13']]
     assert[other.reason eq 'conflict: qty = 13 was written at position 5, after snapshot 4']
+    --- a column the log does not hold guards nothing, so it is refused, as
+    --- a read refuses it, but where the commit's own rows bring it
+    missing = commit[dir, frame.new[id = [7], qty = [70]], seen = 5, columns = ['quantity'], equal = ['13']]
+    assert[missing.reason eq 'batch: column \'quantity\' is in none of the files read' and head[dir] eq 5]
     m = merge[dir]
     assert[batches[dir].form eq ['segment'] and latest[dir, equal = ['2']].qty eq [25]]
     assert[put[dir, frame.new[id = [2], qty = [26]], by = ['qty']].kind eq 'magpie']
@@ -3418,9 +3518,9 @@ test a_read_outlives_the_files_it_listed[]
     dir = _scratch['magpie-test-outlived']
     a = batch[dir, frame.new[id = [1, 2], note = ['red', 'blue']], by = ['id']]
     b = batch[dir, frame.new[id = [2, 3], note = ['green', 'red']]]
-    held = batches[dir]
+    held = _listed[dir, true]
     m = merge[dir]
-    old = _since[_reaching[held, -1, -1], -1, -1, slice[['x'], 0, 0]]
+    old = _since[_reaching[held.files, -1, -1], -1, -1, slice[['x'], 0, 0], held.waiting]
     assert[not old.ok and _gone[old.reason]]
     assert[len[since[dir, 0]] eq 3 and lookup[dir, ['note'], ['red']].id eq [1, 3]]
     assert[not _gone[since['magpie-test-nowhere', 0].reason]]
@@ -3659,6 +3759,22 @@ test an_asof_join_reads_each_keys_run[]
     gone = rm[untimed]
     gone = rm[dir]
 
+--- a join as of a position before every row a merge kept brings the log's
+--- columns all the same, their cells missing and their kinds the log's, and
+--- refuses a name no file holds
+test an_asof_join_with_no_row_left[]
+    dir = _scratch['magpie-test-asof-left']
+    a = batch[dir, frame.new[id = [1, 2], at = [10, 20], n = [1, 2]], by = ['id'], time = 'at']
+    b = batch[dir, frame.new[id = [1, 2], at = [30, 40], n = [3, 4], note = ['c', 'd']]]
+    labels = frame.new[id = [1, 2], at = [100, 35]]
+    assert[prior[dir, labels, upto = 1].n eq [1, 2]]
+    m = merge[dir]
+    j = prior[dir, labels, upto = 1]
+    assert[j.columns eq ['id', 'at', 'n', 'note'] and len[j] eq 2 and cell_kind[j.n] eq 'int' and cell_kind[j.note] eq 'text']
+    assert[not j.n[0].ok and not j.note[1].ok]
+    assert[prior[dir, labels, ['nosuch'], 1].reason eq 'batch: column \'nosuch\' is in none of the files read']
+    gone = rm[dir]
+
 --- the query forms: a phrase, a prefix, a fuzzy word, a snippet, and a
 --- log that stems — a batch and its merged segment answering alike
 test a_search_takes_lucenes_forms[]
@@ -3736,6 +3852,22 @@ test a_backup_is_whole_or_refused[]
     assert['which is no file of a log' in restore[copy, 'magpie-test-whole-none'].reason]
     for used in [dir, copy, 'magpie-test-whole-back']
         gone = rm[used]
+
+--- a log in a directory whose name begins as the pending rows' path does is
+--- read as any other: its files had been taken for them, and it was written
+--- and could not be read
+test a_log_in_a_folder_named_pending[]
+    top = _scratch['magpie-test-named-pending']
+    for dir in ['`top`/.pending', '`top`/.pending@0-1/log']
+        a = batch[dir, frame.new[id = [1, 2], note = ['a jar', 'none'], qty = [10, 20], at = [1, 2], v = [[1.0, 0.0], [0.0, 1.0]]], by = ['id'], time = 'at']
+        b = put[dir, frame.new[id = [3], note = ['a crate'], qty = [30], at = [3], v = [[0.8, 0.6]]]]
+        assert[a eq 0 and b eq 2]
+        assert[latest[dir].qty eq [10, 20, 30] and lookup[dir, ['id'], ['3']].qty eq [30]]
+        assert[search[dir, 'note', ['jar']].id eq [1] and nearest[dir, 'v', [1.0, 0.0], 2].id eq [1, 3]]
+        assert[summary[dir, [], ['qty'], ['sum']].qty_sum eq [60] and prior[dir, frame.new[id = [3], at = [9]], ['qty']].qty eq [30]]
+        m = merge[dir]
+        assert[scan[dir].id eq [1, 2, 3] and batches[dir].form eq ['segment']]
+    gone = rm[top]
 
 --- a name a follower or a restore writes is a file of a log's, and no
 --- path out of its directory

@@ -44,7 +44,7 @@ fn _without_pos[f]
     for c in f.columns
         if c ne '_pos'
             kept = push[kept, c]
-    return select[f, kept]
+    return frame.select[f, kept]
 
 --- the newest feature row of one entity (its key's values, each as
 --- text), from the image the sequencer keeps in memory: the online
@@ -85,7 +85,7 @@ fn training[labels, groups, columns = [], upto = -1]
     from = map[]
     taken = []
     for g in groups
-        held = _held[g, labels]
+        held = _held[g, labels, upto]
         if not held.ok
             return error[held.reason, 'features']
         mine = slice[['x'], 0, 0]
@@ -113,11 +113,13 @@ fn training[labels, groups, columns = [], upto = -1]
             acc = joined
     return acc
 
---- a group's features: the columns of its log but its entity's, its
---- time column and the position, as a join of no label answers them,
---- which reads the files' footers alone (by a door's URL a join of one
---- label: a request carries a row)
-fn _held[g, labels]
+--- a group's features as of the position `upto`: the columns of its log
+--- but its entity's, its time column and the position, as a join of no
+--- label answers them, which reads the files' footers alone (by a door's
+--- URL a join of one label: a request carries a row). (Asked as of now, a
+--- set as of a position was refused once a group had been given a feature
+--- since, though it had been made before)
+fn _held[g, labels, upto]
     asked = push[g.entity, g.time]
     for c in asked
         if c not in labels.columns
@@ -125,7 +127,7 @@ fn _held[g, labels]
     n = 0
     if starts[g.dir, 'http://'] or starts[g.dir, 'https://']
         n = 1
-    none = magpie.prior[g.dir, frame.head[select[labels, asked], n]]
+    none = magpie.prior[g.dir, frame.head[frame.select[labels, asked], n], [], upto]
     if not none.ok
         return error[none.reason, 'features']
     out = slice[['x'], 0, 0]
@@ -145,7 +147,7 @@ fn backfill[g, source, f, from = 0, upto = -1, per = 100000]
         return error['a backfill reads windows of 1 position or more, not `per`', 'features']
     end_pos = upto
     if end_pos lt 0
-        end_pos = magpie.head[source]
+        end_pos = magpie.settled[source]
     written = 0
     --- (positions begin at 0: a window that ends at -1 is every row's)
     lo_pos = max[from, 0]
@@ -351,6 +353,27 @@ test a_training_set_of_two_groups[]
     --- labels of no rows: the features' columns all the same
     blank = training[frame.head[labels, 0], [clicks], ['clicks']]
     assert[blank.columns eq ['user', 'item', 'at', 'y', 'clicks'] and len[blank] eq 0]
+    gone = rm[clicks.dir]
+    gone = rm[items.dir]
+
+--- a set of two groups as of a position comes out as it did then, whatever
+--- features the groups were given since
+test a_set_as_of_a_position_is_made_again[]
+    clicks = declare[_fresh['features-test-again-a'], ['user'], 'at']
+    items = declare[_fresh['features-test-again-b'], ['item'], 'at']
+    a = append[clicks, frame.new[user = ['u1', 'u2'], at = [10, 15], clicks = [1, 5]]]
+    b = append[items, frame.new[item = ['i1', 'i2'], at = [12, 30], price = [2.5, 3.5]]]
+    kept = magpie.sync[clicks.dir]
+    kept = magpie.sync[items.dir]
+    labels = frame.new[user = ['u1', 'u2'], item = ['i1', 'i2'], at = [20, 40], y = [1, 0]]
+    was = training[labels, [clicks, items], [], 1]
+    assert[was.columns eq ['user', 'item', 'at', 'y', 'clicks', 'price'] and was.clicks eq [1, 5] and was.price eq [2.5, 3.5]]
+    a = append[clicks, frame.new[user = ['u1'], at = [16], clicks = [6], price = [9.0], tag = ['new']]]
+    kept = magpie.sync[clicks.dir]
+    again = training[labels, [clicks, items], [], 1]
+    assert[again.ok and again.columns eq was.columns and again.clicks eq was.clicks and again.price eq was.price]
+    assert[training[labels, [clicks, items], ['clicks', 'price'], 1].price eq was.price]
+    assert['two groups hold a feature' in training[labels, [clicks, items]].reason and training[labels, [clicks, items], ['clicks', 'tag'], 1].reason eq 'no group holds a feature \'tag\'']
     gone = rm[clicks.dir]
     gone = rm[items.dir]
 

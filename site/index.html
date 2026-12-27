@@ -564,14 +564,14 @@ ul.plain li, ol.plain li { margin: 7px 0; }
 <thead><tr><th>Write operation</th><th>Visible in the writing process</th><th>Durable</th></tr></thead>
 <tbody>
 <tr><td><code>put</code></td><td>Immediately</td><td>After a flush</td></tr>
-<tr><td><code>batch</code></td><td>During the call</td><td>Before the call returns successfully</td></tr>
-<tr><td><code>commit</code></td><td>If accepted</td><td>Before the call returns successfully</td></tr>
+<tr><td><code>batch</code></td><td>Once written to the log</td><td>Before the call returns successfully</td></tr>
+<tr><td><code>commit</code></td><td>If accepted, once written to the log</td><td>Before the call returns successfully</td></tr>
 </tbody>
 </table>
 </div>
 <div class="prose">
 <p>A compiled program flushes puts on a background thread. Writes arriving during a flush join the next batch. Under the interpreter, the flush runs synchronously.</p>
-<p>A process crash can lose pending puts. Programs that require durability before proceeding use <code>batch</code>, <code>commit</code>, or an explicit <code>sync</code>.</p>
+<p>A process crash can lose pending puts. Programs that require durability before proceeding use <code>batch</code>, <code>commit</code>, or an explicit <code>sync</code>. A pending row's position is provisional, so the calls a consumer keeps its place by flush first: <code>tail</code>, <code>settled</code> (the last position that holds) and the HTTP, Kafka and Redis servers answer rows that are on the disk, and a consumer never holds the position of a row that a crash then takes away.</p>
 <p>A flush writes the batch under a temporary name, syncs it to the disk (<code>F_FULLFSYNC</code> on macOS, which also empties the drive's cache), links it to its final name, and syncs the directory. The link fails if the name is taken, so two writers can never claim one batch number. Recovery replays nothing: a temporary file is never listed, and a file cut short is refused with a reason.</p>
 </div>
 <figure>
@@ -862,7 +862,7 @@ log[len[magpie.tail['orders', 3, 0.1]]]</code></pre>
 <h4>Current state: latest and lookup</h4>
 <p><code>latest</code> answers the table a log holds: the newest version of each key. It can be bounded to a range of the first key, so a segment sorted that way reads only the row groups the range covers, or to a snapshot position with <code>upto</code>. Given one key, it answers from the sequencer's memory in microseconds. <code>lookup</code> answers every version of a key that the log still holds. It opens only the files whose filters admit the key, and in a segment only the row groups whose statistics do, so a lookup by a segment's sort keys reads only the row groups that hold them.</p>
 <h4>Change streams: since and tail</h4>
-<p><code>since</code> answers every row from a position onward, in position order: a consumer reads from the position after the last one it saw. Reads are bounded windows, so a consumer walks a large log a window at a time. <code>tail</code> answers the rows after a position, waiting up to a given number of seconds for new ones to arrive (it checks every 20 ms), so a view that follows the log is a loop over <code>tail</code>. Kafka consumers reach the same reads through the Kafka protocol, and after a merge a consumer sees the surviving rows at their original positions.</p>
+<p><code>since</code> answers every row from a position onward, in position order: a consumer reads from the position after the last one it saw. Reads are bounded windows, so a consumer walks a large log a window at a time, up to <code>settled</code>. <code>tail</code> answers the rows after a position, waiting up to a given number of seconds for new ones to arrive (it checks every 20 ms), so a view that follows the log is a loop over <code>tail</code>. It flushes what the process has put first, so each row it answers stays at its position. Kafka consumers reach the same reads through the Kafka protocol, and after a merge a consumer sees the surviving rows at their original positions.</p>
 <p>Four reads would need too much data if they were computed after a read returned: full-text search, vector search, analytics and point-in-time joins. Magpie runs them inside the reader, one row group at a time, as the next three sections describe:</p>
 </div>
 <figure>
@@ -1622,7 +1622,7 @@ str      str   int
 <div class="prose">
 <p class="note">How measured: compiled programs (<code>crow build</code>), each time the warm median, from the call to the answer in hand, with the data read from the files at every run. The answers to the price, top-20 and monthly-volume questions matched those of the ClickHouse database the data came from.</p>
 <p>These are early measurements on one machine with datasets that fit in memory. They do not establish performance beyond memory capacity or under many concurrent clients.</p>
-<p>Durable single-write latency is another important limit. A batch that reached disk before returning took about 13.4 ms on the measured machine, largely due to flushing the file and its directory. Grouping durable commits into shared flushes is a planned improvement.</p>
+<p>Durable single-write latency is another important limit. A batch that reached disk before returning took about 13.4 ms on the measured machine, largely due to flushing the file and its directory. Writes that arrive while a flush runs share the next one: eight threads of one process, each committing a key of its own, made about 370 commits a second, where one thread writing batch after batch made about 90. Commits over one key wait for each other, since each builds on the row the last one wrote: the same eight threads on a single key made about 85.</p>
 </div>
 </section>
 
@@ -1692,7 +1692,7 @@ int     str                   str  int   int
 <li>Asynchronous followers with manual promotion; no automatic failover.</li>
 <li>Transactions within one log, with key-based conflict checks.</li>
 <li>Historical reads limited by the chosen retention policy.</li>
-<li>Each durable write pays a full disk flush, about 13 ms on the machine measured.</li>
+<li>Each durable write waits for a full disk flush, about 13 ms on the machine measured; writes of several threads share one.</li>
 <li>Exact vector search only.</li>
 <li>Explicitly scheduled merges.</li>
 <li>Schema changes through a new log.</li>
@@ -1700,7 +1700,7 @@ int     str                   str  int   int
 <li>Subsets of the Redis and Kafka protocols, and no authentication or TLS on any network interface.</li>
 </ul>
 <h4>What comes next</h4>
-<p>The next work includes shared flushes for durable commits, expiry, approximate vector indexing, newer Kafka records, and larger-scale measurements. Beyond these, the direction is a multi-node data platform: replication with election and fencing, and logs spread across machines.</p>
+<p>The next work includes expiry, approximate vector indexing, newer Kafka records, and larger-scale measurements. Beyond these, the direction is a multi-node data platform: replication with election and fencing, and logs spread across machines.</p>
 </section>
 
 <section class="prose" id="availability">

@@ -34,7 +34,7 @@ fn add[]
     if new_item eq ''
         notice['name the item']
         return
-    h = magpie.head['orders']
+    h = magpie.settled['orders']
     if not h.ok
         notice[h.reason]
         return

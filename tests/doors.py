@@ -3,7 +3,8 @@
 reached by a plain client and by a second program through the verbs given
 the door's URL; a log shared by a leader (`magpie.share`) and followed by
 followers, and a server that lists files out of the log's directory; four
-processes that write one log at once; a merge and a put ended at a cut
+processes that write one log at once, and two of several threads each; a
+door killed as it is written and read; a merge and a put ended at a cut
 (`CROW_MAGPIE_CRASH`) and the log read whole after; the RESP door (`use magpie.redis`) and the Kafka door (`use
 magpie.kafka`) by clients of this script's own; the Kafka door by the
 pure-Python client too, where a Python with kafka-python 3.0.11 is at
@@ -18,6 +19,7 @@ process group of its own, ended with the program `crow run` built.
 Standard library only.
 
 Usage: python3 tests/doors.py [path to crow]   (exits 1 on any failure)"""
+import json
 import os
 import shutil
 import signal
@@ -518,6 +520,161 @@ def beside(interpreted):
         shutil.rmtree(d, ignore_errors=True)
 
 
+THREADS = '''use magpie
+use frame
+use memory
+
+struct Done [n]
+
+fn counted_up[who, key]
+    won = 0
+    was = 0
+    at = -1
+    while won lt 40
+        a = magpie.latest['log', equal = [key]]
+        if not a.ok
+            log['latest: `a.reason`']
+            return won
+        was = int[a.n[0]]
+        at = int[a._pos[0]]
+        c = magpie.commit['log', frame.new[id = [key], n = [was + 1]], seen = at, columns = ['id'], equal = [key]]
+        if c.ok
+            won = won + 1
+        else
+            if not starts[c.reason, 'conflict:']
+                log['commit: `c.reason`']
+                return won
+    return won
+
+fn counts[who]
+    won = counted_up[who, 'x']
+    remember['counts', Done[1]]
+    return won
+
+fn counts_too[who]
+    won = counted_up[who, 'x']
+    remember['counts_too', Done[1]]
+    return won
+
+fn puts[who]
+    for i in range[100]
+        id = '`who` `i`'
+        p = magpie.put['log', frame.new[id = [id], n = [i]]]
+        if not p.ok
+            log['put: `p.reason`']
+        r = magpie.lookup['log', ['id'], [id]]
+        if not r.ok
+            log['lookup: `r.reason`']
+        else
+            if len[r] ne 1
+                log['`id` is not found after its put']
+        sleep[1]
+    remember['puts', Done[1]]
+    return 0
+
+fn merges[who]
+    for i in range[10]
+        m = magpie.merge['log', every = true]
+        if not m.ok
+            log['merge: `m.reason`']
+        sleep[30]
+    remember['merges', Done[1]]
+    return 0
+
+fn over[]
+    n = 0
+    for part in ['counts', 'counts_too', 'puts', 'merges']
+        n = n + recall[part, Done[0]].n
+    return n eq 4
+
+--- the rows after a position that are at theirs for good, in the two ways
+--- there are: a tail, and a window up to the last one that is
+fn fresh[who, at]
+    if who eq 'a'
+        return magpie.tail['log', at, 0.0]
+    top = magpie.settled['log']
+    if top gt at
+        return magpie.since['log', at + 1, top]
+    return frame.new[]
+
+fn reads[who]
+    at = -1
+    ended = false
+    while not ended
+        ended = over[]
+        rows = fresh[who, at]
+        if not rows.ok
+            log['a read by position: `rows.reason`']
+        else
+            for i in range[len[rows]]
+                log['saw `rows._pos[i]` `rows.id[i]` `rows.n[i]`']
+                at = int[rows._pos[i]]
+        sleep[1]
+    remember['reads', Done[1]]
+    return 0
+
+who = args[][0]
+if who eq 'rows'
+    rows = magpie.since['log', 0]
+    for i in range[len[rows]]
+        log['`rows._pos[i]` `rows.id[i]` `rows.n[i]`']
+else
+    later[counts, who]
+    later[counts_too, who]
+    later[puts, who]
+    later[merges, who]
+    later[reads, who]
+    while recall['reads', Done[0]].n eq 0
+        sleep[10]
+    log[magpie.sync['log'] gt 0]
+'''
+
+
+def threads_beside():
+    """Two programs that write one log at once, each by several threads:
+    two that count one key up by commits, one that puts rows and looks
+    each up at once, one that merges, one that follows the log by position
+    (`tail` in the one program, `since` up to `settled` in the other).
+    No count is lost or counted too far, a row put is found, and every
+    row stays at the position it was read at. A commit's rows had been
+    shown before they were in the log, a put's in no listing while
+    another program's file took their place, and rows still pending
+    answered by `tail` before the other's moved them."""
+    name = 'two programs of several threads each write one log and read it by position (compiled)'
+    d = fresh('threads')
+    try:
+        write(d, 'first.co', "use magpie\nuse frame\n\nfirst = magpie.batch['log', frame.new[id = ['x'], n = [0]], by = ['id']]\nlog[first]\n")
+        write(d, 'threads.co', THREADS)
+        code, out, err = run(d, True, 'first.co')
+        if code != 0:
+            return check(name, False, f'the first row: {code} {out!r} {err[-400:]}')
+        made = subprocess.run([CROW, 'build', 'threads.co'], cwd=d, env=dict(os.environ, CROW_BUILD_PROFILE='dev'), capture_output=True, text=True)
+        if made.returncode != 0:
+            return check(name, False, f'the build: {made.returncode} {made.stderr[-600:]}')
+        command = [os.path.join(d, 'threads')]
+        parts = [subprocess.Popen(command + [who], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for who in ('a', 'b')]
+        said = [(p.communicate(), p.returncode) for p in parts]
+        held = subprocess.run(command + ['rows'], cwd=d, capture_output=True, text=True).stdout.splitlines()
+        wrong = []
+        for (out, err), code in said:
+            lines = out.splitlines()
+            saw = [line[4:] for line in lines if line.startswith('saw ')]
+            told = [line for line in lines if not line.startswith('saw ')]
+            if code != 0 or told != ['true']:
+                wrong.append(f'{code} {told[:4]} {err[-200:]}')
+            if len(saw) < 180 or saw != held[:len(saw)]:
+                other = [line for line in saw if line not in held]
+                wrong.append(f'{len(saw)} rows read, {len(other)} of them not where they are now: {other[:3]}')
+        counts = [int(line.split()[2]) for line in held if line.split()[1] == 'x']
+        if counts != list(range(161)):
+            wrong.append(f'the key counted {len(counts) - 1} times to {counts[-1:]}, not 160')
+        if len(held) != 361:
+            wrong.append(f'{len(held)} rows, not 361')
+        check(name, not wrong, f'{wrong}'[:1200])
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 FOLDS = "use magpie\nuse frame\n\nif args[][0] eq 'writer'\n    for i in range[60]\n        b = magpie.batch['log', frame.new[id = ['`i`'], what = ['batch'], n = [i]]]\n        if not b.ok\n            log['a batch: `b.reason`']\n    w = write['end', 'yes']\nelse\n    for i in range[20000]\n        if not exists['end']\n            m = magpie.merge['log']\n            if not m.ok\n                if 'while this one ran' not in m.reason\n                    log['a merge: `m.reason`']\n            sleep[1]\nlog['ended']\n"
 FOLDED = "use magpie\nuse frame\n\nrows = magpie.since['log', 0]\nlog[len[rows]]\nlog[sort[rows, '_pos']._pos eq range[61]]\nm = magpie.merge['log']\nlog[m.ok]\nb = magpie.batches['log']\nlog[len[b[b.form eq 'batch']]]\nlog[len[magpie.latest['log']]]\n"
 
@@ -579,6 +736,51 @@ def refused(interpreted):
             return check(name, False, f'{code} {out!r}, wanted {want!r}: {err[-400:]}')
         code, out, err = run(d, True, 'after.co')
         check(name, code == 0 and out == '[1, 3, 4]\n[10, 30, 40]\n', f'read by another program: {code} {out!r}: {err[-400:]}')
+    finally:
+        subprocess.run(['chmod', '-R', 'u+w', d])
+        shutil.rmtree(d, ignore_errors=True)
+
+
+PLACED = '''use magpie
+use frame
+
+log[magpie.batch['log', frame.new[id = [1], qty = [10], at = [5]], by = ['id'], time = 'at']]
+shut = shell['chmod 555 log']
+log[magpie.put['log', frame.new[id = [2], qty = [20], at = [6]]]]
+log[magpie.lookup['log', ['id'], ['2']].qty]
+log[magpie.latest['log', equal = ['2']].qty]
+log[magpie.latest['log'].id]
+log[magpie.batches['log'].form]
+log[magpie.head['log']]
+log[magpie.since['log', 0].id]
+log[magpie.scan['log'].id]
+log[magpie.metrics['log'].head]
+log[magpie.summary['log', [], ['qty'], ['sum']].qty_sum]
+log[magpie.prior['log', frame.new[id = [2], at = [7]], ['qty']].qty]
+log[magpie.settled['log']]
+log[len[magpie.tail['log', 0, 0.05]]]
+opened = shell['chmod 755 log']
+log[magpie.settled['log']]
+log[magpie.tail['log', 0, 0.0].id]
+log[magpie.batches['log'].form]
+'''
+
+
+def placed(interpreted):
+    """A row put is in every read at once, also where the disk takes no
+    file; `settled` and `tail`, which a consumer goes on from, answer it
+    once it is on the disk and not before: its place is its own for good
+    then."""
+    name = f'a row put is in every read at once, and in `tail` once it is on the disk ({mode(interpreted)})'
+    if os.geteuid() == 0:
+        print(f'  skip  {name}: root writes where no one may')
+        return
+    d = fresh('placed')
+    try:
+        write(d, 'placed.co', PLACED)
+        code, out, err = run(d, interpreted, 'placed.co')
+        want = "0\n1\n[20]\n[20]\n[1, 2]\n['pending', 'batch']\n1\n[1, 2]\n[1, 2]\n[1]\n[30]\n[20]\n0\n0\n1\n[2]\n['batch', 'batch']\n"
+        check(name, code == 0 and out == want, f'{code} {out!r}, wanted {want!r}: {err[-400:]}')
     finally:
         subprocess.run(['chmod', '-R', 'u+w', d])
         shutil.rmtree(d, ignore_errors=True)
@@ -678,6 +880,72 @@ def cut_put(interpreted):
         shutil.rmtree(d, ignore_errors=True)
 
 
+def killed_door():
+    """A door killed at its work, a client that puts and a consumer that
+    reads by position at it: every row the consumer has read is in the log
+    at its position after, so the consumer goes on from there and misses
+    none. Rows put had been read before they were on the disk, and the
+    first rows written after the restart, given the same positions, were
+    never read."""
+    name = 'a consumer of a door that is killed misses no row written after (compiled)'
+    d = fresh('killed')
+    door = None
+    try:
+        port = free_port()
+        write(d, 'door.co', f"use magpie\n\nserved = magpie.door['.', {port}]\n")
+        write(d, 'first.co', "use magpie\nuse frame\n\nfirst = magpie.batch['log', frame.new[id = ['first'], n = [0]], by = ['id']]\nlog[first]\n")
+        code, out, err = run(d, True, 'first.co')
+        if code != 0:
+            return check(name, False, f'the first row: {code} {out!r} {err[-400:]}')
+        made = subprocess.run([CROW, 'build', 'door.co'], cwd=d, env=dict(os.environ, CROW_BUILD_PROFILE='dev'), capture_output=True, text=True)
+        if made.returncode != 0:
+            return check(name, False, f'the build: {made.returncode} {made.stderr[-600:]}')
+        seen = {}
+        for trial in range(4):
+            door = subprocess.Popen([os.path.join(d, 'door')], cwd=d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            if not wait_for(port, 30):
+                return check(name, False, 'the door does not answer')
+            _, body = http(port, 'GET', '/log/since?from=0')
+            held = {row['_pos']: row['id'] for row in json.loads(body)}
+            lost = [at for at in seen if held.get(at) != seen[at]]
+            if lost:
+                return check(name, False, f'{len(lost)} rows read by position {min(lost)} and after are not there after the door was killed, of {len(seen)} read')
+            ended = threading.Event()
+
+            def puts():
+                i = 0
+                while not ended.is_set():
+                    try:
+                        http(port, 'POST', '/log/put', json.dumps([{'id': f'{trial} {i}', 'n': i}]), 5)
+                    except OSError:
+                        return
+                    i += 1
+
+            def reads():
+                while not ended.is_set():
+                    try:
+                        code, body = http(port, 'GET', f'/log/since?from={max(seen, default=-1) + 1}', timeout=5)
+                        rows = json.loads(body) if code == 200 else []
+                    except (OSError, ValueError):
+                        return  # (an answer cut short is none)
+                    for row in rows:
+                        seen[row['_pos']] = row['id']
+
+            clients = [threading.Thread(target=puts), threading.Thread(target=reads)]
+            for c in clients:
+                c.start()
+            time.sleep(0.5 + 0.03 * trial)
+            stop(door)
+            ended.set()
+            for c in clients:
+                c.join()
+        check(name, len(seen) > 20, f'only {len(seen)} rows read')
+    finally:
+        if door is not None:
+            stop(door)
+        shutil.rmtree(d, ignore_errors=True)
+
+
 # ── the RESP door ───────────────────────────────────────────────────
 
 def whole(b):
@@ -757,6 +1025,20 @@ def redis_door(interpreted):
             got = ask(s, words)
             if got != want:
                 return check(name, False, f'{words} answered {got!r}, wanted {want!r}')
+        # an entry added while the disk takes no file has its id at once,
+        # and a reader has the entry once it is on the disk, where the id is
+        # its own for good (root writes where no one may)
+        if os.geteuid() != 0:
+            held = os.path.join(d, 'store', 'events')
+            os.chmod(held, 0o555)
+            try:
+                got = [ask(s, words) for words in (['XADD', 'events', '*', 'kind', 'late'], ['XLEN', 'events'], ['XREAD', 'STREAMS', 'events', '1-1'])]
+            finally:
+                os.chmod(held, 0o755)
+            got += [ask(s, words) for words in (['XLEN', 'events'], ['XREAD', 'STREAMS', 'events', '1-1'])]
+            want = ['$3\r\n2-1\r\n', ':2\r\n', '*-1\r\n', ':3\r\n', '*1\r\n*2\r\n$6\r\nevents\r\n*1\r\n*2\r\n$3\r\n2-1\r\n*2\r\n$4\r\nkind\r\n$4\r\nlate\r\n']
+            if got != want:
+                return check(name, False, f'an entry the disk does not take yet: {got!r}, wanted {want!r}')
         # an option the door does not keep, a name that is a path and a
         # request that is none are refused; the door answers the next
         for words in (['SET', 'greeting', 'x', 'EX', '5'], ['XADD', '../up', '*', 'f', 'v']):
@@ -886,7 +1168,10 @@ def checks():
         beside(interpreted)
         folded(interpreted)
         refused(interpreted)
+        placed(interpreted)
         cut_claim(interpreted)
+    threads_beside()
+    killed_door()
     cut_put(True)
     cut_put(False)
     for interpreted, step in ((True, 'placed'), (True, 'listed'), (False, 'placed'), (False, 'listed')):

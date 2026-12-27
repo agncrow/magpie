@@ -293,7 +293,7 @@ fn _answer_metadata[root, version, body, host, port]
 --- log refused
 fn _landed[dir, recs]
     if len[recs] eq 0
-        h = magpie.head[dir]
+        h = magpie.settled[dir]
         if not h.ok
             return -1
         return h + 1
@@ -349,15 +349,17 @@ fn _answer_produce[root, version, body]
 --- fewer — a message at least, so a consumer is never held at one longer
 --- than it asked for — and of a thousand messages at most. As many rows
 --- are read as are sent (every row past the offset had been read for a
---- thousand, so a consumer far behind read the log again at each fetch);
---- an error value where the log cannot be read, or is no topic's
+--- thousand, so a consumer far behind read the log again at each fetch),
+--- and none at `top` or past it, the watermark: such a row, put since by
+--- another thread, may not be at its position for good yet; an error
+--- value where the log cannot be read, or is no topic's
 fn _fetched[dir, offset, top, most]
     span = 1000
-    rows = magpie.since[dir, offset, offset + span - 1]
+    rows = magpie.since[dir, offset, min[offset + span, top] - 1]
     while rows.ok and len[rows] eq 0 and offset + span lt top
         --- (no row at any of these positions: a log merged by its keys)
         span = span * 8
-        rows = magpie.since[dir, offset, offset + span - 1]
+        rows = magpie.since[dir, offset, min[offset + span, top] - 1]
     if not rows.ok
         return error[rows.reason, 'kafka']
     if len[rows] eq 0
@@ -374,9 +376,11 @@ fn _fetched[dir, offset, top, most]
 
 --- the position past a log's last row, 0 for none; an error value where
 --- the log cannot be read (it had been 0, and a consumer told that its
---- offset was past the end began again from the start)
+--- offset was past the end began again from the start). The rows before it
+--- are at their offsets for good (`settled`), so a consumer's offset holds
+--- where the door is killed the moment after
 fn _watermark[dir]
-    h = magpie.head[dir]
+    h = magpie.settled[dir]
     if not h.ok
         return error[h.reason, 'kafka']
     return h + 1
@@ -489,9 +493,14 @@ fn _earliest[dir]
 struct Stamped [offset, at]
 
 fn _first_from[dir, stamp]
-    if not exists['`dir`/manifest'] and magpie.head[dir] lt 0
+    --- (an offset is a consumer's place: of the rows that are at theirs for
+    --- good)
+    end_pos = magpie.settled[dir]
+    if not end_pos.ok
+        return error[end_pos.reason, 'kafka']
+    if end_pos lt 0
         return Stamped[-1, -1]
-    found = magpie.summary[dir, [], ['_pos'], ['min'], on = ['at'], ops = ['ge'], equal = ['`stamp`']]
+    found = magpie.summary[dir, [], ['_pos'], ['min'], on = ['at'], ops = ['ge'], equal = ['`stamp`'], upto = end_pos]
     if not found.ok
         return error[found.reason, 'kafka']
     if len[found] eq 0

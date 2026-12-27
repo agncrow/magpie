@@ -123,10 +123,11 @@ fn left_over[name]
 
 --- `gone[reason]`: whether a refusal says a listed file is no longer
 --- there — a merge on another thread or in another process folded it
---- between the listing and the read — so the listing is read once more
---- (error 2 is a missing file's number on every system Crow runs on)
+--- between the listing and the read — or that rows listed as pending are
+--- elsewhere, so the listing is read once more (error 2 is a missing
+--- file's number on every system Crow runs on)
 fn gone[reason]
-    return '(os error 2)' in reason or 'a merge folded them' in reason
+    return '(os error 2)' in reason or 'a merge folded them' in reason or 'are pending no more' in reason
 
 --- `counter_of[name]`: the counter a segment's name says, -1 for another
 --- file

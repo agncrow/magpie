@@ -1087,7 +1087,8 @@ fn rows_at[parts, labels, which, rows, s]
         order = '`order`_'
     out.`order` = ints_column[ranks, sys.bytes[0]]
     out = sort[out, order]
-    return select[out, held]
+    --- (`frame.select`: a page's program reads a bare `select` as its control)
+    return frame.select[out, held]
 
 --- `about[path]`: what the file says of itself, read from its footer and
 --- the indexed columns' blocks alone

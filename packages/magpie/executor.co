@@ -416,13 +416,14 @@ fn _column_of[cells, kind]
 --- a key's cells and its partials, one per aggregate
 struct Keyed [cells, partials]
 
---- `summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto]`: the
+--- `summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto, waiting = []]`: the
 --- rows of the files at or before `upto` whose first key lies within
 --- `lo` and `hi` and which every predicate admits (`on[i] ops[i]
 --- equal[i]`; a column named twice is any of its values, columns all of
 --- them), grouped by the `by` columns and reduced: `of[i]` by `how[i]`
---- into a column `of_how`. A row per key in the keys' order
-fn summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto]
+--- into a column `of_how`. A row per key in the keys' order. `waiting` is
+--- what their listing took along of the rows pending (`sequencer.taken`)
+fn summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto, waiting = []]
     if len[of] ne len[how]
         return error['batch: a summary takes one aggregate per column: `len[of]` columns, `len[how]` aggregates', 'magpie']
     if len[on] ne len[ops] or len[on] ne len[equal]
@@ -441,7 +442,7 @@ fn summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto]
     --- the columns the files hold together: the answer's kinds (an int
     --- column beside a float one read as floats), and a column the summary
     --- names that none of them holds refused
-    shape = sequencer.shape_of[paths]
+    shape = sequencer.shape_of[paths, waiting]
     if not shape.ok
         return error[shape.reason, 'magpie']
     for n in concat[concat[by, of], on]
@@ -460,8 +461,8 @@ fn summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto]
     is_held = slice[[true], 0, 0]
     slot = []
     for p in paths
-        if _pending_path[p]
-            df = sequencer.pending_at[p]
+        if sequencer.names_pending[p]
+            df = sequencer.rows_waiting[p, waiting]
             if not df.ok
                 return error[df.reason, 'magpie']
             is_held = push[is_held, true]
@@ -531,15 +532,10 @@ fn summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto]
                         totals[a] = push[totals[a], part.partials[a]]
     return _answer[kinds, paths[0], by, of, how, key_cells, totals]
 
---- whether a path names the tail's pending rows (`<dir>/.pending@first-last`)
-fn _pending_path[p]
-    return '/.pending' in p
-
 --- the log's first key, for its pending rows (the manifest's keys, which
 --- the pending rows' file carries); none where the log has no keys
 fn _log_key[p]
-    pieces = split[p, '/.pending']
-    m = manifest.listed[pieces[0]]
+    m = manifest.listed[sequencer.pending_dir[p]]
     if not m.ok or len[m.keys] eq 0
         return ''
     return m.keys[0]
@@ -739,10 +735,14 @@ fn _unit_rows[df, keys0, ranged, low, high, by, of, on, opw, equal, pcols, upto]
     for i in range[n]
         keep = push[keep, upto lt 0 or pos[i] lte upto]
     if ranged
+        --- (a bound that is no number has no key within it, as it has none
+        --- for `latest`: compared, it had been equal to every key, and a
+        --- summary up to the mean of nothing was one of the whole log)
+        bounded = not _no_number[low] and not _no_number[high]
         kcells = _cells_of[df.`keys0`]
         for i in range[n]
             c = _as_value[kcells[i]]
-            inside = c.form ne 0 and not _no_number[c] and (low.form eq 0 or _cmp[c, low] ne -1) and (high.form eq 0 or _cmp[c, high] ne 1)
+            inside = bounded and c.form ne 0 and not _no_number[c] and (low.form eq 0 or _cmp[c, low] ne -1) and (high.form eq 0 or _cmp[c, high] ne 1)
             keep[i] = keep[i] and inside
     for column in pcols
         ccells = _cells_of[df.`column`]
@@ -1212,15 +1212,17 @@ fn _cands_of[df, keyed, time, bring, places, latest, latest_part, upto]
             picked.`name` = wanted.`name`
     return Cands[mine, wholes, parts, positions, picked]
 
---- `asof_rows[paths, labels, keyed, time, asked, upto]`: for each row of
+--- `asof_rows[paths, labels, keyed, time, asked, upto, waiting = []]`: for each row of
 --- `labels` — the log's keys (`keyed`) and a moment in its `time` column,
 --- each read as the log's kind where it is of another — the
 --- newest row of the files with the same keys at or before the moment
 --- (by time, then by position), its `asked` columns (every column of
 --- the log not among the labels' when none is named) beside the label's;
 --- missing cells where none precedes. The labels' columns come first. A
---- row past the position `upto` (-1 for no bound) is no candidate
-fn asof_rows[paths, labels, keyed, time, asked, upto]
+--- row past the position `upto` (-1 for no bound) is no candidate.
+--- `waiting` is what the files' listing took along of the rows pending
+--- (`sequencer.taken`)
+fn asof_rows[paths, labels, keyed, time, asked, upto, waiting = []]
     if len[keyed] eq 0
         return error['batch: an as-of join needs the log\'s keys', 'magpie']
     if len[time] eq 0
@@ -1235,7 +1237,7 @@ fn asof_rows[paths, labels, keyed, time, asked, upto]
     --- the log's columns to bring: every one its files hold (a file
     --- written before the log's columns grew missing the newer ones' cells,
     --- an int column beside a float one read as floats)
-    shape = sequencer.shape_of[paths]
+    shape = sequencer.shape_of[paths, waiting]
     if not shape.ok
         return error[shape.reason, 'magpie']
     kinds = _kinds_of[shape]
@@ -1313,8 +1315,8 @@ fn asof_rows[paths, labels, keyed, time, asked, upto]
     kept_from = slice[['x'], 0, 0]
     for p in paths
         parts_read = []
-        if _pending_path[p]
-            df = sequencer.pending_at[p]
+        if sequencer.names_pending[p]
+            df = sequencer.rows_waiting[p, waiting]
             if not df.ok
                 return error[df.reason, 'magpie']
             fit = _fit_to[df, shape, needed]
@@ -1329,7 +1331,11 @@ fn asof_rows[paths, labels, keyed, time, asked, upto]
             ents = fileformat.entries_of[r, cols]
             if not ents.ok
                 return error[ents.reason, 'magpie']
-            for g in range[len[r.footer.groups]]
+            --- (a file whose rows all lie past `upto` says its columns alone)
+            groups = len[r.footer.groups]
+            if upto gte 0 and r.footer.first gt upto
+                groups = 0
+            for g in range[groups]
                 df = fileformat.group_by[r, g, cols, ents]
                 if not df.ok
                     return error[df.reason, 'magpie']
@@ -1520,6 +1526,10 @@ test summary_is_the_kernels[]
         assert['`count`' eq ask[2]]
     got = summary_of[['`odd`/000000000000.batch'], nothing, ['id'], ['count'], nothing, nothing, nothing, '0.0', '9.0', -1]
     assert[got.id_count[0] eq 3]
+    --- and as a bound it has no key within it
+    for bounds in [['nan', ''], ['', 'nan'], ['1.0', 'nan'], ['nan', 'nan']]
+        got = summary_of[['`odd`/000000000000.batch'], ['x'], ['id'], ['count'], nothing, nothing, nothing, bounds[0], bounds[1], -1]
+        assert[len[got] eq 0]
     --- a group of zeros shows 0, whichever sign its first row holds, and so
     --- stands in its keys' order
     signs = _fresh['target/crow_exec_summary_zero']

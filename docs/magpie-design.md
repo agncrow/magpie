@@ -386,11 +386,22 @@ by the positions the listing saw: a flush between the listing and the
 read hands the reader the file instead, and the listing reads the pending
 rows before the files — the first version had a ten-millisecond window in
 which `head` after a `put` answered -1, found by the RESP door's XLEN
-after XADD compiled), the module's
+after XADD compiled; since 2026-12-27 a listing takes the rows themselves
+along), the module's
 `put`, `latest` of one key (`equal`, from the image; a verb `get` had been one more way to read a key's newest row, and its name met the emitter's own `get` literal in the freeze ratchet), `batch` as put and flush, `commit` decided in memory where
 its reads are the keys; the `pending` crash cut; the served-app program
 and the expiry column are left for the doors' phase, where a served app
 is driven.
+
+Changed 2026-12-27: the rows of a `batch` or a `commit` are shown to the
+process once they are in the log, not from their append, and what a
+reader keeps its place by — `tail`, `commit`, the doors, and the new
+`settled`, the last position that holds — flushes the puts first (the
+reference's design note on the sequencer says what was considered). A
+consumer had read rows that a server killed a moment later never wrote,
+and passed over the rows written in their place. `summary` and `prior`
+flush no more: the executor reads the pending rows, and a page's
+derivation, which may not write, can show them.
 
 ## Phase 7 — search's long tail
 

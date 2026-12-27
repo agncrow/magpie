@@ -497,7 +497,7 @@ fn similar[root, v, k = 10, upto = -1]
     if upto gte 0
         live = live[live._pos lte upto]
     kept = frame.head[live, k]
-    return select[kept, ['id', 'score']]
+    return frame.select[kept, ['id', 'score']]
 
 --- the edges as they stood at each row's moment: `f` holds `src`,
 --- `rel`, `dst` and `at` (milliseconds); beside each row the edge's

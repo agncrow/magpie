@@ -19,7 +19,8 @@ use frame
 use magpie
 use doors
 
---- a RESP simple string, bulk string, nil, int, error and array
+--- a RESP simple string, bulk string, nil (a string's, and an array's:
+--- RESP2 writes the two apart), int, error and array
 fn _simple[s]
     return sys.bytes['+`s`\r\n']
 
@@ -30,6 +31,9 @@ fn _bulk[s]
 
 fn _nil[]
     return sys.bytes['$-1\r\n']
+
+fn _nil_array[]
+    return sys.bytes['*-1\r\n']
 
 fn _int[n]
     return sys.bytes[':`n`\r\n']
@@ -454,11 +458,14 @@ fn _entries[dir, lo_pos, stop_pos, most]
         from = upto + 1
     return parts
 
---- the position after a stream's last entry, 0 for one never added to
+--- the position after a stream's last entry, 0 for one never added to; the
+--- entries before it have their ids for good (`settled`), so a client that
+--- goes on from the last one it read misses none, also where the door is
+--- killed the moment after
 fn _end_of[dir]
     if not exists[dir]
         return 0
-    last = magpie.head[dir]
+    last = magpie.settled[dir]
     if not last.ok
         return error[last.reason, 'redis']
     return last + 1
@@ -532,7 +539,7 @@ fn _read_streams[root, words]
         if len[found] gt 0
             out = push[out, _array[[_bulk[label], _array[found]]]]
     if len[out] eq 0
-        return _nil[]
+        return _nil_array[]
     return _array[out]
 
 --- the reply to one request
@@ -756,7 +763,7 @@ test the_door_answers_the_commands[]
     assert[sys.text[_answer[root, ['XLEN', 's']], '?'] eq ':2\r\n']
     assert[sys.text[_answer[root, ['XRANGE', 's', '-', '+']], '?'] eq '*2\r\n*2\r\n$3\r\n0-1\r\n*4\r\n$1\r\nf\r\n$1\r\nv\r\n$1\r\ng\r\n$1\r\nw\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$2\r\nv2\r\n']
     assert[sys.text[_answer[root, ['XREAD', 'COUNT', '10', 'STREAMS', 's', '0-1']], '?'] eq '*1\r\n*2\r\n$1\r\ns\r\n*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$2\r\nv2\r\n']
-    assert[sys.text[_answer[root, ['XREAD', 'STREAMS', 's', '1-1']], '?'] eq '$-1\r\n']
+    assert[sys.text[_answer[root, ['XREAD', 'STREAMS', 's', '1-1']], '?'] eq '*-1\r\n']
     assert[sys.text[_answer[root, ['NOPE']], '?'] eq '-ERR unknown command NOPE, or wrong number of arguments\r\n']
     gone = rm[root]
 
@@ -826,7 +833,7 @@ test a_stream_is_read_from_its_start[]
     assert['1-1' not in some and '2-1' in some and '3-1' in some and '4-1' not in some]
     two = sys.text[_answer[root, ['XREAD', 'STREAMS', 's', 't', '3-1', '0']], '?']
     assert[starts[two, '*2\r\n'] and '4-1' in two and '3-1' not in two and '0-1' in two]
-    assert[_first_line[_answer[root, ['XREAD', 'STREAMS', 's', '$']]] eq '$-1']
+    assert[_first_line[_answer[root, ['XREAD', 'STREAMS', 's', '$']]] eq '*-1']
     assert[starts[sys.text[_answer[root, ['XREAD', 'STREAMS', 's', 't', '0']], '?'], '-ERR Unbalanced']]
     assert[starts[sys.text[_answer[root, ['XREAD', 'BLOCK', '10', 'STREAMS', 's', '1-1']], '?'], '-ERR XREAD takes no BLOCK']]
     --- what a log cannot keep is refused: it had been stored as fields

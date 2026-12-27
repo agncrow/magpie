@@ -290,20 +290,16 @@ fn _scanned[col, query, atoms, stems, no_df, empty_ix]
 fn _empty_index[]
     return postings.parsed[concat[pack[0, 4, little = true], push[push[sys.bytes[0], 0], 0]]]
 
---- whether a path names the tail's pending rows (`<dir>/.pending@first-last`)
-fn _pending_path[p]
-    return '/.pending' in p
-
-fn _part_of[path, column, query, atoms, stems]
+fn _part_of[path, column, query, atoms, stems, waiting]
     empty_ix = _empty_index[]
     if not empty_ix.ok
         return error[empty_ix.reason, 'magpie']
     no_df = []
     for a in atoms
         no_df = push[no_df, 0]
-    if _pending_path[path]
+    if sequencer.names_pending[path]
         --- (the tail's pending rows, read whole and scanned as one group)
-        rows_of = sequencer.pending_at[path]
+        rows_of = sequencer.rows_waiting[path, waiting]
         if not rows_of.ok
             return error[rows_of.reason, 'magpie']
         if column not in rows_of.columns
@@ -701,13 +697,15 @@ fn snippet_of[doc, query, chars, stems]
         out = '`out`…'
     return out
 
---- `search_rows[paths, column, words, k, stems, snippet]`: the `k` rows
+--- `search_rows[paths, column, words, k, stems, snippet, waiting = []]`: the `k` rows
 --- of the files whose text `column` best match the words — a word, a
 --- phrase (a word with a space), a prefix (`kit*`), a fuzzy word
 --- (`kitchn~`) — with the files' columns and a `score` (and a `snippet`
 --- of that many characters each side of the first hit where `snippet`
---- is more than 0), best first, an earlier position first between equals
-fn search_rows[paths, column, words, k, stems, snippet]
+--- is more than 0), best first, an earlier position first between equals.
+--- `waiting` is what their listing took along of the rows pending
+--- (`sequencer.taken`)
+fn search_rows[paths, column, words, k, stems, snippet, waiting = []]
     if k lt 0
         return error['batch: a search answers at most k rows, and k is `k`', 'magpie']
     query = terms_of[words, stems]
@@ -715,7 +713,7 @@ fn search_rows[paths, column, words, k, stems, snippet]
     if len[paths] eq 0
         return _empty_scored[fileformat.no_shape[], snippet gt 0]
     --- (the answer's columns: every file's, whichever rows win)
-    shape = sequencer.shape_of[paths]
+    shape = sequencer.shape_of[paths, waiting]
     if not shape.ok
         return error[shape.reason, 'magpie']
     if len[query] eq 0
@@ -723,7 +721,7 @@ fn search_rows[paths, column, words, k, stems, snippet]
     parts = []
     holding = false
     for p in paths
-        part = _part_of[p, column, query, atoms, stems]
+        part = _part_of[p, column, query, atoms, stems, waiting]
         if not part.ok
             return error[part.reason, 'magpie']
         parts = push[parts, part]
