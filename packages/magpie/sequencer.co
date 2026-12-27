@@ -689,14 +689,20 @@ fn _taken[held, f, said, id]
     --- A key's last position is held only beside the image: written at
     --- every put and read by nothing until the image is built, it had held
     --- a name in memory for every key a process ever wrote)
+    --- (the fitted frame has a name of its own until it is known to be
+    --- one: `template` set to what may be a failure, and answered in the
+    --- tail, made the whole function one that may fail, in one of its
+    --- compiled forms and not in the other, and a program whose own
+    --- function wrote a row did not build)
     template = held.template
     if held.has_image
-        template = fileformat.fitted[held.template, _row_shape[grown]]
-        if not template.ok
-            return _refused[held, 'batch: `template.reason`']
-        kept = _held_newest[held.dir, numbered, held.keys, fileformat.frame_shape[template]]
+        wide = fileformat.fitted[held.template, _row_shape[grown]]
+        if not wide.ok
+            return _refused[held, 'batch: `wide.reason`']
+        kept = _held_newest[held.dir, numbered, held.keys, fileformat.frame_shape[wide]]
         if not kept.ok
             return _refused[held, kept.reason]
+        template = wide
     out = _refused[held, '']
     out.parts = push[held.parts, numbered]
     out.starts = push[held.starts, first]

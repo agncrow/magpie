@@ -1,0 +1,186 @@
+--- Every verb called as a program calls it: inside functions of its own,
+--- the log, the rows and the bounds their parameters. Compiled, a call
+--- whose argument's kinds are known only once the function around it is
+--- takes a form of its own beside the first, and the two have to agree on
+--- what they answer: one line of the sequencer had them apart, and a
+--- program whose function wrote a row (`fn wrote[n]` below) did not build.
+use magpie, frame, sys
+use kg, features
+
+fn wrote[n]
+    b = magpie.batch['parity-438/a', frame.new[id = [n], qty = [n * 10]], by = ['id']]
+    return b.ok
+
+fn put_one[dir, n]
+    return magpie.put[dir, frame.new[id = [n], qty = [n * 10]]]
+
+fn put_all[dir, rows, by, time]
+    p = magpie.put[dir, rows, by = by, time = time]
+    if not p.ok
+        return -1
+    return p + 0
+
+fn wide[dir, id, name, px, at, sure, v]
+    vs = push[[], v]
+    f = frame.new[id = [id], name = [name], px = [px], at = [at], sure = [sure], e = vs]
+    return magpie.batch[dir, f, by = ['id'], time = 'at']
+
+fn held_until[dir, rows]
+    b = magpie.batch[dir, rows, flush = false]
+    if not b.ok
+        return b.reason
+    s = magpie.sync[dir]
+    if not s.ok
+        return s.reason
+    return 'written at `b`, and on the disk: `s gt 0`'
+
+fn added[dir, id, qty, seen]
+    c = magpie.commit[dir, frame.new[id = [id], qty = [qty]], seen, ['id'], [str[id]]]
+    if not c.ok
+        return c.reason
+    return 'position `c`'
+
+fn added_at[dir, id, qty]
+    c = magpie.commit[dir, frame.new[id = [id], qty = [qty]], magpie.head[dir]]
+    return c.ok
+
+fn newest[dir, columns, lo, hi]
+    f = magpie.latest[dir, -1, columns, lo, hi]
+    if not f.ok
+        return f.reason
+    return '`f.columns` `len[f]`'
+
+fn one[dir, id]
+    f = magpie.latest[dir, equal = [str[id]]]
+    if len[f] eq 0
+        return 'none'
+    return 'qty `f.qty[0]`'
+
+fn window[dir, a, b, columns]
+    f = magpie.scan[dir, a, b, columns]
+    if not f.ok
+        return f.reason
+    return '`f.columns` `len[f]`'
+
+fn after[dir, at]
+    a = magpie.since[dir, at]
+    b = magpie.tail[dir, at, 0.05]
+    return [len[a], len[b]]
+
+fn found[dir, on, value, columns]
+    f = magpie.lookup[dir, [on], [value], columns]
+    if not f.ok
+        return f.reason
+    return '`f.columns` `len[f]`'
+
+fn told[dir, by, of, how]
+    f = magpie.summary[dir, [by], [of], [how]]
+    if not f.ok
+        return f.reason
+    return '`f.columns` `len[f]`'
+
+fn told_where[dir, of, how, on, op, value]
+    f = magpie.summary[dir, slice[[on], 0, 0], [of], [how], [on], [op], [value]]
+    if not f.ok
+        return f.reason
+    return '`f.columns` `len[f]`'
+
+fn as_of[dir, id, at, columns]
+    f = magpie.prior[dir, frame.new[id = [id], at = [at]], columns]
+    if not f.ok
+        return f.reason
+    return '`f.columns` `len[f]`'
+
+fn words_of[dir, column, word, k]
+    f = magpie.search[dir, column, [word], k]
+    if not f.ok
+        return f.reason
+    return '`f.columns` `len[f]`'
+
+fn close_to[dir, column, x, y, k]
+    f = magpie.nearest[dir, column, [x, y], k]
+    if not f.ok
+        return f.reason
+    return '`f.columns` `len[f]`'
+
+fn folded[dir, every]
+    m = magpie.merge[dir, every]
+    if not m.ok
+        return m.reason
+    return 'a segment: `len[m] gt 0`'
+
+fn figures[dir]
+    m = magpie.metrics[dir]
+    b = magpie.batches[dir]
+    return '`len[m]` `m.rows[0]` `len[b] gt 0` `magpie.head[dir]`'
+
+fn carried[dir, to, back]
+    a = magpie.backup[dir, to]
+    if not a.ok
+        return a.reason
+    b = magpie.restore[to, back]
+    if not b.ok
+        return b.reason
+    return 'back whole: `magpie.head[back] eq magpie.head[dir]`'
+
+fn linked[root, a, rel, b, w, at]
+    p = kg.link[root, a, rel, b, w, 'here', at]
+    if not p.ok
+        return p.reason
+    near = kg.neighbors[root, a, rel]
+    far = kg.walk[root, a, 2]
+    return '`len[near]` `far.id`'
+
+fn node_of[root, id, label, v, at]
+    n = kg.node[root, id, label, '{}', at]
+    e = kg.embed[root, id, v, at]
+    s = kg.similar[root, v, 1]
+    return '`n.ok` `e.ok` `s.id`'
+
+fn feature[dir, user, at, clicks]
+    g = features.declare[dir, ['user'], 'at']
+    a = features.append[g, frame.new[user = [user], at = [at], clicks = [clicks]]]
+    if not a.ok
+        return a.reason
+    t = features.training[frame.new[user = [user], at = [at + 1], y = [1]], [g]]
+    o = features.online[g, [user]]
+    return '`t.columns` `o.clicks` `features.freshness[g].newest`'
+
+root = 'parity-438'
+gone = rm[root]
+made = mkdir[root]
+a = '`root`/a'
+log[wrote[1]]
+log[put_one[a, 2]]
+log[put_all[a, frame.new[id = [3, 4], qty = [30, 40]], ['id'], '']]
+log[held_until[a, frame.new[id = [5], qty = [50]]]]
+log[added[a, 3, 31, -1]]
+log[added[a, 3, 31, 9]]
+log[added_at[a, 6, 60]]
+log[newest[a, ['qty'], '', '']]
+log[newest[a, slice[['x'], 0, 0], '2', '4']]
+log[newest[a, ['none'], '', '']]
+log[one[a, 3]]
+log[one[a, 9]]
+log[window[a, 1, 3, ['id']]]
+log[after[a, 2]]
+log[found[a, 'id', '3', ['qty']]]
+log[told[a, 'id', 'qty', 'sum']]
+log[told_where[a, 'qty', 'max', 'id', 'gt', '2']]
+log[figures[a]]
+log[folded[a, false]]
+log[folded[a, true]]
+log[figures[a]]
+log[carried[a, '`root`/saved', '`root`/back']]
+w = '`root`/w'
+log[wide[w, 1, 'a quick fox', 10.0, moment['2026-01-01T09:30:00Z'], true, [1.0, 0.0]]]
+log[wide[w, 2, 'a slow dog', 11.5, moment['2026-01-02T09:30:00Z'], false, [0.0, 1.0]]]
+log[as_of[w, 1, moment['2026-01-05'], ['px']]]
+log[words_of[w, 'name', 'fox', 3]]
+log[close_to[w, 'e', 0.9, 0.1, 1]]
+log[told[w, 'name', 'px', 'mean']]
+log[linked['`root`/g', 'a', 'to', 'b', 1.0, 5]]
+log[linked['`root`/g', 'b', 'to', 'c', 0.5, 6]]
+log[node_of['`root`/g', 'a', 'person', [1.0, 0.0], 7]]
+log[feature['`root`/f', 'u1', 10, 3]]
+gone = rm[root]
