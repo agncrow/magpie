@@ -362,7 +362,7 @@ fn with_note[m, name, said]
 fn with_segments[m, segments]
     return Listed[m.keys, m.note_names, m.note_texts, segments, true]
 
---- `narrow_of[m]`: the float columns the log keeps in 32 bits (the note
+--- `narrow_of[m]`: the columns the log keeps in 32 bits (the note
 --- `narrow`, names joined by commas)
 fn narrow_of[m]
     out = slice[['x'], 0, 0]
@@ -374,6 +374,23 @@ fn narrow_of[m]
 --- `stems_of[m]`: whether the log stems its tokens (the note `stem`)
 fn stems_of[m]
     return note_of[m, 'stem'] eq 'true'
+
+--- `unstemmed_of[m]`: the highest counter of a segment whose words are
+--- indexed as they are written though the log stems them (the note
+--- `unstemmed`), 0 for none: one merged before the log was told to stem.
+--- A search reads such a segment whole: by its index, it had found no row
+--- there for a word whose stem is another, and scored the others wrong,
+--- until a merge folded it
+fn unstemmed_of[m]
+    top = int[note_of[m, 'unstemmed']]
+    if not top.ok
+        return 0
+    return top + 0
+
+--- the manifest with the segments up to its last noted as unstemmed
+fn _with_unstemmed[m]
+    top = counter[m]
+    return with_note[m, 'unstemmed', '`top`']
 
 --- `counter[m]`: the highest counter a listed segment's name carries, 0
 --- for none
@@ -614,6 +631,10 @@ fn _with_declared[dir, keyed, names, texts, claim]
     if have.found and not same_names[have.keys, keyed]
         return error['batch: the log at \'`dir`\' is keyed by `key_words[have.keys]`, not by `key_words[keyed]`', 'magpie']
     m = Listed[keyed, have.note_names, have.note_texts, have.segments, true]
+    if len[have.segments] gt 0 and not stems_of[m]
+        for i in range[len[names]]
+            if names[i] eq 'stem' and texts[i] eq 'true'
+                m = _with_unstemmed[m]
     for i in range[len[names]]
         m = with_note[m, names[i], texts[i]]
     placed = _written_listed[dir, m, claim]
@@ -621,33 +642,38 @@ fn _with_declared[dir, keyed, names, texts, claim]
         return error[placed.reason, 'magpie']
     return m
 
---- `replaced[dir, inputs, fresh]`: a merge's switch — the files named
+--- `replaced[dir, inputs, fresh, stemmed = true]`: a merge's switch — the files named
 --- `inputs` let go, the segments `fresh` holds listed, in the order of
 --- their first positions — of the manifest as it is now, not as it was
---- when the merge began: what was declared while it ran stays. Refused
+--- when the merge began: what was declared while it ran stays (`stemmed`
+--- whether the merge stemmed the words it indexed: where the log was told
+--- to as it ran, the segments are noted, `unstemmed_of`). Refused
 --- where another merge took one of the inputs meanwhile (a segment listed
 --- no more, a batch another segment covers), whose rows would be held
 --- twice, or removed one of the fresh segments, not listed yet, as one a
 --- crash left
-fn replaced[dir, inputs, fresh]
+fn replaced[dir, inputs, fresh, stemmed = true]
     said = '`dir`'
-    --- (the names as a list of text and the segments as a frame, as
-    --- `declare` says its lists)
+    --- (the names as a list of text, the segments as a frame and the truth
+    --- as one, as `declare` says its lists)
     names = slice[push[inputs, ''], 0, len[inputs]]
     rows = frame.head[fresh, len[fresh]]
-    return revise[_change_of[said], unlisted[], _replaced, said, names, rows]
+    stems = false
+    if stemmed
+        stems = true
+    return revise[_change_of[said], unlisted[], _replaced, said, names, rows, stems]
 
-fn _replaced[was, dir, inputs, fresh]
+fn _replaced[was, dir, inputs, fresh, stemmed]
     claim = _claimed[dir, _claim_rounds[]]
     if not claim.ok
         return error[claim.reason, 'magpie']
-    m = _with_replaced[dir, inputs, fresh, claim]
+    m = _with_replaced[dir, inputs, fresh, stemmed, claim]
     back = rm[claim]
     if not m.ok
         return error[m.reason, 'magpie']
     return m
 
-fn _with_replaced[dir, inputs, fresh, claim]
+fn _with_replaced[dir, inputs, fresh, stemmed, claim]
     m = listed[dir]
     if not m.ok
         return error[m.reason, 'magpie']
@@ -675,6 +701,8 @@ fn _with_replaced[dir, inputs, fresh, claim]
     both = push[both, kept]
     both = push[both, fresh]
     now_listed = with_segments[m, sort[frame.stack[both], ['first', 'name']]]
+    if stems_of[m] and not stemmed
+        now_listed = _with_unstemmed[now_listed]
     placed = _written_listed[dir, now_listed, claim]
     if not placed.ok
         return error[placed.reason, 'magpie']

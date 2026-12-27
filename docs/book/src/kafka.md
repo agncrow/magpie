@@ -22,7 +22,9 @@ in the magpie's logs under the root, one log per topic, so a topic's
 name is one directory's name, and none of the doors' own logs (`_groups`,
 `_offsets`, `_kv`). A fetch answers within the bytes the client asks for,
 a consumer may ask for the offset of a moment, and a member of a group
-that is not heard from for its session's time leaves it. The block above
+that is not heard from for its session's time leaves it. When a member
+comes or goes, the group's topics are shared out again once every member
+has joined again, as at a broker, so no topic has two readers. The block above
 runs the door's loop three rounds with nobody connecting; a producer and a
 consumer group driven against a running door are tests/doors.py's, with
 the pure-Python client.

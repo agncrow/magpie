@@ -1,6 +1,7 @@
 --- `use magpie.stemmer`: the Porter stemmer (Porter, 1980), in Crow — for
 --- English, as a log that declares `stem` applies it to every token at
---- the index and at the query: `running`, `runs` and `runner` all `run`.
+--- the index and at the query: `running` and `runs` are both `run`
+--- (`runner`, whose stem is too short for the paper's rule, stays).
 --- The algorithm's five steps, written out as the paper gives them, over
 --- a word's bytes as ASCII letters; a token with any other character, or
 --- of two letters or fewer, is left as it is. The kernel's answer word

@@ -61,9 +61,10 @@ use merger
 --- process's that took it (`shifted`, -1 for none), and what the files
 --- said when they were last gone through (`known`: `_surveyed_on`).
 --- The index and the image are held key by key beneath the name
---- (`<dir>/#last/<key>`, `<dir>/#row/<key>`), so a revision copies only
---- what it changes
-struct Tail [dir, keys, parts, next, has_image, template, failed, answer, flushing, refused, shape, marks, starts, waits, back, found, placed, shifted, known]
+--- (`<dir>/#key/<key>`, a `Newest` each), so a revision copies only what it
+--- changes; `packed` is the columns the image's rows were packed by, in
+--- the order they came: a cell names its column by its place among them
+struct Tail [dir, keys, parts, next, has_image, template, failed, answer, flushing, refused, shape, marks, starts, waits, back, found, placed, shifted, known, packed]
 
 --- the log's files as a tail last knew them: the number the next batch
 --- takes and that file's path (`ahead`: there once another process wrote
@@ -86,13 +87,19 @@ struct Marks [number, ahead, stamp, behind, since, above, top]
 --- (`stamp`) and when that last file was (`since`), each below 0 for none
 struct Survey [top, shape, conflict, number, newest, whole, stamp, since]
 
---- a key's last position, as the index holds it: rows being written
---- counted, since a commit over the key is checked against them
-struct Last [position]
+--- a key, as the index and the image hold it: its last position (`last`,
+--- -1 for none), rows being written counted, since a commit over the key
+--- is checked against them; and its newest row of those a reader is shown
+--- (`_shown`): the position (`at`, -1 for none) and the cells, packed
+--- (`_packed_rows`). (Held as a frame of one row, a dozen short columns
+--- had taken four to eight kilobytes a key, and each such frame of a file
+--- whose text is held as codes the file's whole dictionary: one key read
+--- in a journal of sixty thousand rows had taken fifteen gigabytes)
+struct Newest [last, at, cells]
 
---- a key's newest row, as the image holds it: of the rows a reader is
---- shown (`_shown`)
-struct Newest [row]
+--- a key nothing is held of
+fn _unheld[]
+    return Newest[-1, -1, sys.bytes[0]]
 
 --- the logs whose puts wait for a flush, by their directories
 struct Tails [dirs]
@@ -131,7 +138,7 @@ fn _unread[name]
     --- a read finds is a frame whose columns nothing says: made as
     --- `frame.new[]`, it was one that has none, wherever it is read)
     parts = slice[[frame.new[]], 0, 0]
-    return Tail[name, slice[['x'], 0, 0], parts, -1, false, frame.new[], '', -1, 0, '', fileformat.no_shape[], Marks[0, '', -1.0, '', -1.0, -1.0, -1], _no_ints[], _no_ints[], _no_ints[], fileformat.empty_frame[fileformat.no_shape[]], 0, -1, _no_survey[]]
+    return Tail[name, slice[['x'], 0, 0], parts, -1, false, frame.new[], '', -1, 0, '', fileformat.no_shape[], Marks[0, '', -1.0, '', -1.0, -1.0, -1], _no_ints[], _no_ints[], _no_ints[], fileformat.empty_frame[fileformat.no_shape[]], 0, -1, _no_survey[], slice[['x'], 0, 0]]
 
 --- the log's files as one listing finds them: their paths, and the number
 --- the next batch takes, past every batch file's and every segment's
@@ -402,10 +409,10 @@ fn _reread[t, said, writing]
 --- the log when next asked for
 fn _without_image[t]
     out = t
-    forget['`t.dir`/#last']
-    forget['`t.dir`/#row']
+    forget['`t.dir`/#key']
     out.has_image = false
     out.template = frame.new[]
+    out.packed = slice[['x'], 0, 0]
     return out
 
 --- the path of the batch file a number names
@@ -462,6 +469,7 @@ fn _caught_up[t]
     bare.next = t.marks.top + 1
     bare.has_image = false
     bare.template = frame.new[]
+    bare.packed = slice[['x'], 0, 0]
     out = _reread[bare, t.dir, true]
     if not out.ok
         return _unplaced[t, out.reason]
@@ -485,8 +493,7 @@ fn _caught_up[t]
             moved.waits = push[moved.waits, 0]
             moved.next = first + len[rows]
             moved.shape = grown
-    forget['`t.dir`/#last']
-    forget['`t.dir`/#row']
+    forget['`t.dir`/#key']
     for id in t.waits
         if id gt 0
             moved.back = push[moved.back, id]
@@ -498,12 +505,21 @@ fn _caught_up[t]
 --- the columns a log holds with those of rows put to it beside them; an
 --- error value where they hold one in two kinds
 fn _columns_with[s, rows, said]
+    return _shape_beside[s, _shape_of[rows], said, 'the rows put']
+
+--- a log's columns with those of a shape beside them, `whose` as a refusal
+--- names it
+fn _shape_beside[s, more, said, whose]
     both = []
     both = push[both, s]
-    both = push[both, fileformat.shape_without[fileformat.frame_shape[rows], '_pos']]
+    both = push[both, more]
     named = slice[['x'], 0, 0]
-    named = push[push[named, 'the log at \'`said`\''], 'the rows put']
+    named = push[push[named, 'the log at \'`said`\''], whose]
     return fileformat.joined_shape[both, named]
+
+--- the shape of a log's rows, their positions left out
+fn _shape_of[rows]
+    return fileformat.shape_without[fileformat.frame_shape[rows], '_pos']
 
 --- the tail as it was, its rows placed nowhere for the reason given
 fn _unplaced[t, why]
@@ -668,21 +684,171 @@ fn _pending_count[t]
         n = n + len[p]
     return n
 
---- each row of a frame as a frame of its own, in order: halved until one
---- is left, so n rows are taken apart in n log n steps (each taken from
---- the whole frame, n rows had been copied n times: a put of 20,000 rows
---- to a keyed log whose image was built took minutes)
-fn _rows_apart[df]
+--- the names with the columns of a frame they lack after them, `_pos`
+--- left out
+fn _names_with[names, df]
+    out = names
+    at = 0
+    held = map[]
+    for name in df.columns
+        if name ne '_pos'
+            if at lt len[names] and names[at] eq name
+                at = at + 1
+            else
+                --- (in another order, or more of them: looked up from here on)
+                if len[held] eq 0
+                    for x in names
+                        held = set[held, x, true]
+                if name not in held
+                    held = set[held, name, true]
+                    out = push[out, name]
+    return out
+
+--- each row of a frame as bytes, in order: for every cell that is there,
+--- its column's place among `names` (four bytes), its form (one) and its
+--- value — an int, a moment's milliseconds and a float's bits as eight
+--- bytes, a bool one, a text its length and its UTF-8, a vector its width
+--- and its numbers' bits; a moment's zone eight more
+fn _packed_rows[df, names]
     n = len[df]
-    out = slice[[df], 0, 0]
-    if n eq 0
-        return out
-    if n eq 1
-        return push[out, df]
-    half = n / 2
-    out = _rows_apart[frame.head[df, half]]
-    for row in _rows_apart[frame.tail[df, n - half]]
-        out = push[out, row]
+    out = slice[[sys.bytes[0]], 0, 0]
+    for i in range[n]
+        out = push[out, sys.bytes[0]]
+    for c in range[len[names]]
+        name = names[c]
+        if name in df.columns
+            col = df.`name`
+            present = present_of[col, 0, n]
+            kind = cell_kind[col]
+            place = pack[c, 4, little = true]
+            if kind eq 'int'
+                lead = concat[place, pack[1, 1]]
+                nums = ints_of[col, 0, n]
+                for i in range[n]
+                    if _present[present, i]
+                        out[i] = concat[[out[i], lead, pack[nums[i], 8, little = true]]]
+            if kind eq 'float'
+                lead = concat[place, pack[2, 1]]
+                raw = float_bytes[floats_of[col, 0, n], 8, true]
+                for i in range[n]
+                    if _present[present, i]
+                        out[i] = concat[[out[i], lead, slice[raw, i * 8, i * 8 + 8]]]
+            if kind eq 'bool'
+                lead = concat[place, pack[3, 1]]
+                flags = bools_of[col, 0, n]
+                for i in range[n]
+                    if _present[present, i]
+                        flag = 0
+                        if flags[i]
+                            flag = 1
+                        out[i] = concat[[out[i], lead, pack[flag, 1]]]
+            if kind eq 'text'
+                lead = concat[place, pack[4, 1]]
+                words = text_bytes_of[col, 0, n]
+                cuts = text_ends_of[col, 0, n]
+                begin = 0
+                for i in range[n]
+                    stop = cuts[i]
+                    if _present[present, i]
+                        out[i] = concat[[out[i], lead, pack[stop - begin, 4, little = true], slice[words, begin, stop]]]
+                    begin = stop
+            if kind eq 'moment'
+                lead = concat[place, pack[6, 1]]
+                ms = millis_of[col, 0, n]
+                zones = zones_of[col, 0, n]
+                for i in range[n]
+                    if _present[present, i]
+                        out[i] = concat[[out[i], lead, pack[ms[i], 8, little = true], pack[zones[i], 8, little = true]]]
+            if kind eq 'vector'
+                w = vector_width[col]
+                lead = concat[[place, pack[7, 1], pack[w, 4, little = true]]]
+                raw = float_bytes[vectors_of[col, 0, n], 8, true]
+                for i in range[n]
+                    if _present[present, i]
+                        out[i] = concat[[out[i], lead, slice[raw, i * w * 8, (i + 1) * w * 8]]]
+    return out
+
+--- where each of the `count` columns' cells begins in a row's bytes, at
+--- its form; -1 for a column it has no cell of
+fn _cells_at[cells, count]
+    out = []
+    for i in range[count]
+        out = push[out, -1]
+    at = 0
+    while at lt len[cells]
+        out[unpack[cells, at, 4, little = true]] = at + 4
+        form = byte[cells, at + 4]
+        at = at + 5
+        if form eq 3
+            at = at + 1
+        if form eq 1 or form eq 2
+            at = at + 8
+        if form eq 6
+            at = at + 16
+        if form eq 4
+            at = at + 4 + unpack[cells, at, 4, little = true]
+        if form eq 7
+            at = at + 4 + 8 * unpack[cells, at, 4, little = true]
+    return out
+
+--- the row a key holds, packed by the columns `names`, as a frame of one
+--- row in the shape: a column it has no cell of missing one, an int where
+--- the log holds floats by now as one. An error value for a cell of
+--- another kind, or a vector of another width, than the shape's
+fn _unpacked[held, names, s]
+    cells = held.cells
+    begins = _cells_at[cells, len[names]]
+    whole = sys.bytes[0]
+    out = frame.new[]
+    for i in range[len[s.names]]
+        name = s.names[i]
+        kind = s.kinds[i]
+        at = -1
+        if i lt len[names] and names[i] eq name
+            at = begins[i]
+        else
+            for j in range[len[names]]
+                if names[j] eq name
+                    at = begins[j]
+        form = 0
+        if at gte 0
+            form = byte[cells, at]
+        done = false
+        if name eq '_pos'
+            out.`name` = ints_column[push[_no_ints[], held.at], whole]
+            done = true
+        if form eq 0 and not done
+            out.`name` = fileformat.missing_column[kind, s.widths[i], 1]
+            done = true
+        if form eq 1 and kind eq 'int'
+            out.`name` = ints_column[push[_no_ints[], unpack[cells, at + 1, 8, little = true]], whole]
+            done = true
+        if form eq 1 and kind eq 'float'
+            widened = ieee[float[unpack[cells, at + 1, 8, little = true]], 8, little = true]
+            out.`name` = floats_column[float_values[widened, 0, 1, 8, true], whole]
+            done = true
+        if form eq 2 and kind eq 'float'
+            out.`name` = floats_column[float_values[cells, at + 1, 1, 8, true], whole]
+            done = true
+        if form eq 3 and kind eq 'bool'
+            out.`name` = bools_column[slice[cells, at + 1, at + 2], 1, whole]
+            done = true
+        if form eq 4 and kind eq 'text'
+            size = unpack[cells, at + 1, 4, little = true]
+            out.`name` = text_column[slice[cells, at + 5, at + 5 + size], push[_no_ints[], size], whole]
+            done = true
+        if form eq 6 and kind eq 'moment'
+            ms = push[_no_ints[], unpack[cells, at + 1, 8, little = true]]
+            zone = push[_no_ints[], unpack[cells, at + 9, 8, little = true]]
+            out.`name` = moments_column[ms, zone, whole]
+            done = true
+        if form eq 7 and kind eq 'vector'
+            w = unpack[cells, at + 1, 4, little = true]
+            if s.widths[i] eq 0 or s.widths[i] eq w
+                out.`name` = vectors_column[w, float_values[cells, at + 5, w, 8, true], whole]
+                done = true
+        if not done
+            return error['column \'`name`\' holds no `kind` in the row at position `held.at`', 'magpie']
     return out
 
 --- the columns a row of the image holds: the log's, and `_pos`
@@ -740,49 +906,46 @@ fn _ready[t, said]
         return _refused[t, held.reason]
     return held
 
---- each key's newest of the rows given — in the order of their positions —
---- held: its position in the index (`indexed`), and the row, in the shape
---- `s`, in the image (`imaged`); answers how many rows there were. An error
---- value, nothing held, where a key column is missing or a row does not fit
---- the shape. Rows for both are past every one held; rows for one of them —
---- being written, or written now — may have a put's after them, and what a
---- later row of their key left there stays
-fn _held_newest[dir, rows, keyed, s, indexed, imaged]
+--- each key's newest of the rows given held: its position in the index
+--- (`indexed`), and the row, packed by the columns `names`, which hold
+--- every one of its own, in the image (`imaged`); answers how many rows
+--- there were. An error value, nothing held, where a key column is missing.
+--- What a later row of a key left there stays: rows being written, or
+--- written now, may have a put's after them
+fn _held_newest[dir, rows, keyed, names, indexed, imaged]
     n = len[rows]
     texts = _keys_of[rows, keyed]
     if not texts.ok
         return error[texts.reason, 'magpie']
-    --- (a key's last row is its newest: the ones before it are not taken
-    --- apart)
+    --- (a key's newest row alone is packed, not the ones before it)
+    positions = ints_of[rows._pos, 0, n]
     newest = map[]
     for i in range[n]
-        newest = set[newest, texts[i], i]
+        t = texts[i]
+        if t not in newest
+            newest = set[newest, t, i]
+        else
+            if positions[newest[t]] lt positions[i]
+                newest = set[newest, t, i]
     kept = slice[[true], 0, 0]
     for i in range[n]
         kept = push[kept, newest[texts[i]] eq i]
-    fit = fileformat.fitted[rows[kept], s]
-    if not fit.ok
-        return error['batch: `fit.reason`', 'magpie']
-    positions = ints_of[rows._pos, 0, n]
-    apart = slice[[fit], 0, 0]
+    packed = slice[[sys.bytes[0]], 0, 0]
     if imaged
-        apart = _rows_apart[fit]
+        packed = _packed_rows[rows[kept], names]
     at = 0
     for i in range[n]
         if kept[i]
-            if indexed and (imaged or recall['`dir`/#last/`texts[i]`', Last[-1]].position lt positions[i])
-                remember['`dir`/#last/`texts[i]`', Last[positions[i]]]
-            if imaged and (indexed or _row_held[dir, texts[i]] lt positions[i])
-                remember['`dir`/#row/`texts[i]`', Newest[apart[at]]]
+            name = '`dir`/#key/`texts[i]`'
+            p = positions[i]
+            had = recall[name, _unheld[]]
+            if imaged and had.at lt p
+                remember[name, Newest[max[had.last, p], p, packed[at]]]
+            else
+                if indexed and had.last lt p
+                    remember[name, Newest[p, had.at, had.cells]]
             at = at + 1
     return n
-
---- the position of the row the image holds for a key's text, -1 for none
-fn _row_held[dir, key]
-    held = recall['`dir`/#row/`key`', Newest[frame.new[]]].row
-    if len[held] eq 0
-        return -1
-    return ints_of[held._pos, 0, 1][0]
 
 --- a frame's column of floats with each -0 its 0, its missing cells
 --- kept: the sum is over the numbers alone, whole, since one over a
@@ -847,11 +1010,13 @@ fn _taken[held, f, said, id]
     --- compiled forms and not in the other, and a program whose own
     --- function wrote a row did not build)
     template = held.template
+    packed = held.packed
     if held.has_image
         wide = fileformat.fitted[held.template, _row_shape[grown]]
         if not wide.ok
             return _refused[held, 'batch: `wide.reason`']
-        kept = _held_newest[held.dir, numbered, held.keys, fileformat.frame_shape[wide], true, id eq 0]
+        packed = _names_with[held.packed, f]
+        kept = _held_newest[held.dir, numbered, held.keys, packed, true, id eq 0]
         if not kept.ok
             return _refused[held, kept.reason]
         template = wide
@@ -861,6 +1026,7 @@ fn _taken[held, f, said, id]
     out.waits = push[held.waits, id]
     out.next = first + n
     out.template = template
+    out.packed = packed
     out.shape = grown
     out.answer = first
     return out
@@ -885,12 +1051,11 @@ fn _committing[t, f, said, asked, seen, worded, id]
     key = _asked_key[imaged, asked]
     if not key.ok
         return _refused[imaged, key.reason]
-    last = recall['`t.dir`/#last/`key`', Last[-1]].position
-    if last gt seen
-        held_at = _row_held[t.dir, key]
-        if held_at gt seen
-            return _refused[imaged, 'conflict: `worded` was written at position `held_at`, after snapshot `seen`']
-        unsure = _refused[imaged, 'conflict: `worded` was written at position `last`, after snapshot `seen`']
+    known = recall['`t.dir`/#key/`key`', _unheld[]]
+    if known.last gt seen
+        if known.at gt seen
+            return _refused[imaged, 'conflict: `worded` was written at position `known.at`, after snapshot `seen`']
+        unsure = _refused[imaged, 'conflict: `worded` was written at position `known.last`, after snapshot `seen`']
         unsure.answer = -3
         return unsure
     return _taken[imaged, f, said, id]
@@ -1263,12 +1428,14 @@ fn _committed[t, claim, k, part]
 --- the tail with its image holding the rows calls waited for, of the first
 --- `k` parts of `held`, which are in the log now
 fn _shown_too[t, held, k]
+    out = t
     for i in range[k]
         if held.waits[i] gt 0
-            kept = _held_newest[t.dir, held.parts[i], held.keys, fileformat.frame_shape[held.template], false, true]
+            out.packed = _names_with[out.packed, held.parts[i]]
+            kept = _held_newest[t.dir, held.parts[i], held.keys, out.packed, false, true]
             if not kept.ok
                 return _without_image[t]
-    return t
+    return out
 
 --- whether a segment of the log covers the number the tail's next batch
 --- took: asked where the manifest is another than the tail read, so a
@@ -1577,47 +1744,90 @@ fn _moved_rows[dir, first, last]
         return error['batch: the rows `first`..`last` of \'`dir`\' are pending no more: a merge folded them', 'magpie']
     return fileformat.stacked[parts, labels]
 
---- the log's rows read for the image, the files listed again where a
---- merge took one of them meanwhile
-fn _table_of[t, said]
-    rows = _rows_read[t, said]
+--- the tail with its image built from the log's files, listed again where
+--- a merge took one of them meanwhile
+fn _built[t, said]
+    out = _gone_through[t, said]
     tries = 0
-    while not rows.ok and tries lt 9 and manifest.gone[rows.reason]
+    while not out.ok and tries lt 9 and manifest.gone[out.reason]
         tries = tries + 1
-        rows = _rows_read[t, said]
-    return rows
+        out = _gone_through[t, said]
+    return out
 
---- the log's rows — the files' and the ones put — as one frame in
---- the columns they hold together (none where the log holds no rows); an
---- error value where a column holds two kinds, naming it and the two files
-fn _rows_read[t, said]
+--- the log's files gone through group by group, then the rows put, each
+--- key's newest held as it comes: what stands in memory beside the image
+--- is one group. (Read whole, stacked and sorted, the log's rows had stood
+--- there three times over.) An error value where a file cannot be read, or
+--- holds a column in another kind than one before it, naming the two
+fn _gone_through[t, said]
     live = _live_of[t.dir]
     if not live.ok
         return error[live.reason, 'magpie']
-    paths = live.paths
-    parts = []
+    --- (what an earlier pass held is let go: its rows were packed by the
+    --- columns as its files brought them, and a merge brings them in
+    --- another order)
+    forget['`t.dir`/#key']
+    out = _refused[t, '']
+    out.packed = slice[['x'], 0, 0]
+    out.has_image = true
+    top = -1
+    --- (the columns as the files hold them: another process may have
+    --- written some since the tail was read. `shapes` are those of the
+    --- files that brought something new, for a refusal to name)
+    seen = fileformat.no_shape[]
+    last = seen
+    shapes = []
     labels = slice[['x'], 0, 0]
-    for p in paths
+    for p in live.paths
         r = fileformat.opened[p]
         if not r.ok
             return error[r.reason, 'magpie']
-        all_groups = range[len[r.footer.groups]]
-        rows = fileformat.groups_of[r, all_groups, fileformat.wanted[r, slice[['x'], 0, 0]]]
-        if not rows.ok
-            return error[rows.reason, 'magpie']
-        if len[rows] gt 0
-            parts = push[parts, rows]
-            labels = push[labels, _label_of[p, said]]
+        cols = fileformat.wanted[r, slice[['x'], 0, 0]]
+        ents = fileformat.entries_of[r, cols]
+        if not ents.ok
+            return error[ents.reason, 'magpie']
+        top = max[top, r.footer.last]
+        for g in range[len[r.footer.groups]]
+            rows = fileformat.groups_by[r, push[_no_ints[], g], cols, ents]
+            if not rows.ok
+                return error[rows.reason, 'magpie']
+            here = _shape_of[rows]
+            if here ne last
+                last = here
+                both = []
+                both = push[push[both, seen], here]
+                grown = fileformat.joined_shape[both, ['', '']]
+                if not grown.ok
+                    named = fileformat.joined_shape[push[shapes, here], push[labels, _label_of[p, said]]]
+                    if not named.ok
+                        return error['magpie: `named.reason`', 'magpie']
+                    return error['magpie: `grown.reason`', 'magpie']
+                if grown ne seen
+                    seen = grown
+                    shapes = push[shapes, here]
+                    labels = push[labels, _label_of[p, said]]
+            out.packed = _names_with[out.packed, rows]
+            kept = _held_newest[t.dir, rows, t.keys, out.packed, true, true]
+            if not kept.ok
+                return error[kept.reason, 'magpie']
     shown = _shown[t]
-    if len[shown.parts] gt 0
-        pending = _pending_frame[shown]
-        if not pending.ok
-            return error[pending.reason, 'magpie']
-        parts = push[parts, pending]
-        labels = push[labels, 'the rows pending']
-    if len[parts] eq 0
-        return frame.new[]
-    return fileformat.stacked[parts, labels]
+    for rows in shown.parts
+        out.packed = _names_with[out.packed, rows]
+        kept = _held_newest[t.dir, rows, t.keys, out.packed, true, true]
+        if not kept.ok
+            return error[kept.reason, 'magpie']
+    whole = _shape_beside[t.shape, seen, said, 'its rows']
+    if not whole.ok
+        return error['magpie: `whole.reason`', 'magpie']
+    out.shape = whole
+    --- (the next position past the rows read, where none is pending: a
+    --- pending row's position is counted back from it)
+    if len[t.parts] eq 0 and top gte out.next
+        out.next = top + 1
+    out.template = frame.new[]
+    if len[out.shape.names] gt 0
+        out.template = fileformat.empty_frame[_row_shape[out.shape]]
+    return out
 
 --- the rows another process wrote since the tail last read the log, `s`
 --- what the files say now: those of the batches that came since, where no
@@ -1675,16 +1885,11 @@ fn _with_rows[t, rows, said]
         table = sort[table, '_pos']
     --- (the log's columns as the rows read hold them: another process may
     --- have written columns since the tail was read)
-    both = []
-    both = push[both, t.shape]
-    both = push[both, fileformat.shape_without[fileformat.frame_shape[table], '_pos']]
-    named = slice[['x'], 0, 0]
-    named = push[push[named, 'the log at \'`said`\''], 'its rows']
-    shape = fileformat.joined_shape[both, named]
+    shape = _shape_beside[t.shape, _shape_of[table], said, 'its rows']
     if not shape.ok
         return _refused[t, 'magpie: `shape.reason`']
-    rows_shape = _row_shape[shape]
-    kept = _held_newest[t.dir, table, t.keys, rows_shape, true, true]
+    packed = _names_with[t.packed, table]
+    kept = _held_newest[t.dir, table, t.keys, packed, true, true]
     if not kept.ok
         return _refused[t, kept.reason]
     --- (the next position past the rows read, where none is pending: a
@@ -1696,7 +1901,8 @@ fn _with_rows[t, rows, said]
     out = _refused[t, '']
     out.next = past
     out.has_image = true
-    out.template = fileformat.empty_frame[rows_shape]
+    out.template = fileformat.empty_frame[_row_shape[shape]]
+    out.packed = packed
     out.shape = shape
     return out
 
@@ -1721,25 +1927,16 @@ fn _imaged[t, said]
         --- (the log as the caller named it: a door had told a client where
         --- on its disk the log lies)
         return _refused[held, 'batch: the log at \'`said`\' has no keys, so no row is the newest of one']
-    table = _table_of[held, said]
-    if not table.ok
-        return _refused[held, table.reason]
-    out = _refused[held, '']
-    if len[table] eq 0
-        out.has_image = true
-        out.template = frame.new[]
-        if len[held.shape.names] gt 0
-            out.template = fileformat.empty_frame[_row_shape[held.shape]]
-    else
-        out = _with_rows[held, table, said]
+    out = _built[held, said]
+    if not out.ok
+        return _refused[_without_image[held], out.reason]
     --- (the rows being written, which no reader is shown yet, stand in the
     --- index all the same: a commit over their key is checked against them)
-    if out.has_image
-        for i in range[len[out.parts]]
-            if out.waits[i] gt 0
-                kept = _held_newest[out.dir, out.parts[i], out.keys, fileformat.frame_shape[out.template], true, false]
-                if not kept.ok
-                    return _refused[_without_image[out], kept.reason]
+    for i in range[len[out.parts]]
+        if out.waits[i] gt 0
+            kept = _held_newest[out.dir, out.parts[i], out.keys, out.packed, true, false]
+            if not kept.ok
+                return _refused[_without_image[out], kept.reason]
     return out
 
 --- `looked[dir]`: the log's files looked at where this process holds the
@@ -1792,12 +1989,14 @@ fn _with_found[t, said, asked]
     key = _asked_key[held, asked]
     if not key.ok
         return _refused[held, key.reason]
-    newest = recall['`t.dir`/#row/`key`', Newest[held.template]].row
-    row = fileformat.fitted[newest, fileformat.frame_shape[held.template]]
-    if not row.ok
-        return _refused[held, 'batch: `row.reason`']
     out = _refused[held, '']
-    out.found = row
+    out.found = held.template
+    kept = recall['`t.dir`/#key/`key`', _unheld[]]
+    if kept.at gte 0
+        row = _unpacked[kept, held.packed, fileformat.frame_shape[held.template]]
+        if not row.ok
+            return _refused[held, 'batch: `row.reason`']
+        out.found = row
     return out
 
 --- `newest_row[dir, asked]`: the newest row of the key (the image, built
@@ -1949,6 +2148,74 @@ fn _merged_here[dir, told]
         gone = rm[p]
     return m
 
+--- a frame's bytes as a file's: two frames are one, cell for cell, where
+--- these are (a NaN is no NaN's equal)
+fn _in_a_file[df]
+    none = slice[['x'], 0, 0]
+    return fileformat.file_of[df, 1000, 0, 0, none, none, none, false]
+
+--- a row is the same packed and unpacked, whatever its cells: ints and
+--- floats to the last bit, a text of no letter and one of many bytes,
+--- moments with their zones, vectors, and the cells that are missing. A
+--- column the log grew since the row was put is a missing cell, one it
+--- holds as floats by now widens an int, and a cell of another kind, or a
+--- vector of another width, is refused
+test a_row_is_the_same_packed_and_unpacked[]
+    f = frame_of_json['[{"n":1,"x":2.0,"t":"","m":"2026-01-01T09:30","b":"true","v":"[1, 2.5]","none":null},{"n":null,"x":null,"t":null,"m":null,"b":null,"v":null,"none":null},{"n":-9223372036854775807,"x":-4.0,"t":"é|4:1:a|\\n","m":"2026-01-02T00:00:00.5+05:30","b":"false","v":"[nan,-inf]","none":null},{"n":0,"x":0.1,"t":"7","m":"2025-12-31T23:59:59-05:00","b":"false","v":"[0, -0.5]","none":null}]']
+    more = fileformat.recast[fileformat.recast[fileformat.recast[f, 'm', 'moment', 0], 'b', 'bool', 0], 'v', 'vector', 0]
+    more.y = floats_column[push[push[push[push[floats_of[f.x, 0, 0], 0.0 / 0.0], -0.0], 1.0 / 3.0], 1.0 / 0.0], sys.bytes[0]]
+    more._pos = [7, 8, 9, 10]
+    names = _names_with[slice[['x'], 0, 0], more]
+    assert[names eq ['b', 'm', 'n', 'none', 't', 'v', 'x', 'y']]
+    assert[_names_with[names, more] eq names and _names_with[['y', 'late'], f] eq ['y', 'late', 'b', 'm', 'n', 'none', 't', 'v', 'x']]
+    s = fileformat.frame_shape[more]
+    assert[slice[s.kinds, 0, 3] eq ['bool', 'moment', 'int'] and slice[s.kinds, 4, 8] eq ['text', 'vector', 'float', 'float']]
+    --- (packed by the columns in another order than the shape's too)
+    for by in [names, ['late', 'y', 'v', 'none', 'n', 'b', 'x', 'm', 't']]
+        packed = _packed_rows[more, by]
+        assert[len[packed] eq 4]
+        for i in range[4]
+            back = _unpacked[Newest[7 + i, 7 + i, packed[i]], by, s]
+            assert[back.columns eq more.columns and same[_in_a_file[back], _in_a_file[frame.tail[frame.head[more, i + 1], 1]]]]
+    ints = _packed_rows[frame.new[a = [3], w = [4]], ['a', 'w']]
+    held = Newest[0, 0, ints[0]]
+    wide = _unpacked[held, ['a', 'w'], fileformat.frame_shape[frame.new[w = [0.5], a = [1], late = ['x'], _pos = [0]]]]
+    assert[wide.columns eq ['w', 'a', 'late', '_pos'] and wide.w[0] eq 4.0 and cell_kind[wide.w] eq 'float' and wide.a[0] eq 3 and not wide.late[0].ok]
+    assert[_unpacked[held, ['a', 'w'], fileformat.frame_shape[frame.new[a = ['x']]]].reason eq 'column \'a\' holds no text in the row at position 0']
+    flat = _packed_rows[frame.new[v = [[1.0, 2.0]]], ['v']]
+    assert[_unpacked[Newest[0, 0, flat[0]], ['v'], fileformat.frame_shape[frame.new[v = [[1.0, 2.0, 3.0]]]]].kind eq 'magpie']
+
+--- what a key takes in memory is its own row, and nothing of the others'
+--- of its file (a row cut out of a file whose text is held as codes had
+--- kept every text of the file beside its own, in each key: a journal of
+--- sixty thousand rows took fifteen gigabytes at the first read of a key),
+--- from a batch's file, a segment's, a put's and another process's
+test a_key_holds_its_own_row_alone[]
+    dir = _scratch['target/crow_tail_own']
+    ids = range[0]
+    notes = slice[['x'], 0, 0]
+    for i in range[1500]
+        ids = push[ids, i]
+        notes = push[notes, 'the note of row `i`, which no other row has']
+    assert[batch_rows[dir, frame.new[id = ids, note = notes]] eq 0]
+    for turn in range[2]
+        gone = forget_log[dir]
+        assert[newest_row[dir, ['700']].note[0] eq 'the note of row 700, which no other row has']
+        for i in [0, 700, 1499]
+            kept = recall['`canonical[dir]`/#key/1:`i`|', _unheld[]]
+            assert[kept.at eq i and kept.last eq i and len[kept.cells] lt 100]
+        folded = _merged_here[dir, false]
+        assert[folded.ok or turn eq 1]
+    assert[put_rows[dir, frame.new[id = [3, 4], note = ['three', 'four']]] eq 1500]
+    none = slice[['x'], 0, 0]
+    assert[flush_rows[dir].ok]
+    other = merger.write_batch[dir, 2, 1502, frame.new[id = [5, 6], note = ['five', 'six']], ['id'], none]
+    for i in range[3, 7]
+        row = newest_row[dir, ['`i`']]
+        assert[row.note[0] eq ['three', 'four', 'five', 'six'][i - 3] and row._pos[0] eq 1497 + i]
+        assert[len[recall['`canonical[dir]`/#key/1:`i`|', _unheld[]].cells] lt 100]
+    gone = rm[dir]
+
 --- a flush claims what is pending, and a second claim waits for it, until
 --- the directory is flushed; a put meanwhile joins the next flush; the
 --- claimed parts are let go once their file is placed, and kept, with the
@@ -2064,9 +2331,9 @@ test a_refused_put_leaves_the_reads_as_they_were[]
     --- (a key's last position is held beside the image alone)
     other = _scratch['target/crow_tail_g2']
     assert[put_rows[other, frame.new[id = [1], qty = [10]]] eq 0]
-    assert[recall['`canonical[other]`/#last/1:1|', Last[-1]].position eq -1]
+    assert[recall['`canonical[other]`/#key/1:1|', _unheld[]].last eq -1]
     assert[last_position[other, ['1']] eq 0]
-    assert[recall['`canonical[other]`/#last/1:1|', Last[-1]].position eq 0]
+    assert[recall['`canonical[other]`/#key/1:1|', _unheld[]].last eq 0]
     gone = rm[other]
     gone = rm[dir]
 
@@ -2287,9 +2554,9 @@ test a_merge_leaves_the_image[]
     assert[batch_rows[dir, frame.new[id = [2], qty = [21]]] eq 2]
     assert[newest_row[dir, ['1']].qty eq [10]]
     --- (a mark in the image, gone where it is built again)
-    marked = recall['`name`/#row/`key`', Newest[frame.new[]]].row
-    marked.qty = [99]
-    remember['`name`/#row/`key`', Newest[marked]]
+    marked = recall['`name`/#key/`key`', _unheld[]]
+    marked.cells = _packed_rows[frame.new[id = [1], qty = [99]], ['id', 'qty']][0]
+    remember['`name`/#key/`key`', marked]
     folded = _merged_here[dir, true]
     made = mkdir['`root`/beside']
     assert[folded.ok and newest_row[dir, ['1']].qty eq [99] and newest_row[dir, ['2']].qty eq [21]]
@@ -2665,4 +2932,9 @@ test a_put_keeps_each_columns_kind_and_the_columns_grow[]
     assert[refused.reason eq 'batch: the log at \'target/crow_tail_o\' takes no rows while its files disagree: column \'pnl\' holds text in \'target/crow_tail_o/000000000000.batch\' and float in \'target/crow_tail_o/000000000001.batch\'']
     assert[newest_row[old, ['1']].reason eq 'magpie: column \'pnl\' holds text in \'target/crow_tail_o/000000000000.batch\' and float in \'target/crow_tail_o/000000000001.batch\'']
     assert['takes no rows while its files disagree' in columns_held[old].reason]
+    old = _scratch['target/crow_tail_o']
+    first = _written_unchecked[old, frame.new[id = [1], v = [[1.0]]]]
+    first = _written_unchecked[old, frame.new[id = [2], w = [2]]]
+    first = _written_unchecked[old, frame.new[id = [3], v = [[1.0, 2.0]]]]
+    assert[newest_row[old, ['2']].reason eq 'magpie: column \'v\' holds vectors of width 1 in \'target/crow_tail_o/000000000000.batch\' and of width 2 in \'target/crow_tail_o/000000000002.batch\'']
     rm[old]

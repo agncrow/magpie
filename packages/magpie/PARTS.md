@@ -172,9 +172,9 @@ true
 ## The stemmer and the tokenizer, in Crow
 
 `use magpie.stemmer` is the fifth kernel ported: the Porter stemmer as the
-paper gives it, for a log that declares `stem`, so `running`, `runs` and
-`runner` all `run`; and `tokens` splits a text as an index and a query
-split it, each run of letters and digits lowercased.
+paper gives it, for a log that declares `stem`, so `running` and `runs`
+are both `run`; and `tokens` splits a text as an index and a query split
+it, each run of letters and digits lowercased.
 
 
 ```crow

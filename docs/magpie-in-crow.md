@@ -620,8 +620,10 @@ What is left, and why:
   first asked; the index built the same way would take it off a bulk
   write. (Built so 2026-12-26: a key's last position is held only beside
   the image, so a process that never asks for a key's newest row holds
-  no name per key.) A merge's time is mostly the validity bitmaps made
-  again from truths, the encoder and its compression.
+  no name per key. Since 2026-12-27 one name a key holds both, the row
+  packed as bytes and no longer a frame of its own.) A merge's time is
+  mostly the validity bitmaps made again from truths, the encoder and its
+  compression.
 - **Growing ints at the edges.** 41 of the modules' functions still take
   or answer a growing int — a position, a count, a batch's number — a few
   operations per call; in the profiles of the measures above they are at

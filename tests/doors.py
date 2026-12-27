@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PACKAGE = os.path.join(os.path.dirname(HERE), 'packages', 'magpie')
@@ -379,6 +380,62 @@ def astray(interpreted):
         said = f"following '127.0.0.1:{port}': "
         want = f"{said}the server listed '../astray', which is no file of a log\n{said}the server answered no listing of a log\n{said}the log's server answered no file for '000000000000.batch'\nfalse\n"
         check(name, code == 0 and out == want and not os.path.exists(os.path.join(d, 'astray')), f'{code} {out!r}, wanted {want!r}: {err[-400:]}')
+    finally:
+        l.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def folded_follow(interpreted):
+    """A leader that merges between its answer to `list` and the file it is
+    asked for says the file is gone, and the follower's pass goes on from
+    a new listing: it had ended with an error, as of a server that is
+    down."""
+    name = f'a follower goes on where the leader merges beside it ({mode(interpreted)})'
+    d = fresh('folded-follow')
+    l = socket.socket()
+    l.bind(('127.0.0.1', 0))
+    l.listen(1)
+    port = l.getsockname()[1]
+    asked = []
+
+    def serve():
+        try:
+            c, _ = l.accept()
+        except OSError:
+            return
+        held = b''
+        while True:
+            while b'\n' not in held:
+                more = c.recv(4096)
+                if not more:
+                    return c.close()
+                held += more
+            line, held = held.split(b'\n', 1)
+            said = line.decode()
+            asked.append(said)
+            if said == 'list':
+                at = os.path.join(d, 'early' if asked.count('list') == 1 else 'log')
+                names = sorted(n for n in os.listdir(at) if n.endswith(('.batch', '.segment'))) + ['manifest']
+                c.sendall(f'{len(names)}\n'.encode() + b''.join(f'{n} {os.path.getsize(os.path.join(at, n))}\n'.encode() for n in names))
+            else:
+                # (the merge comes after the manifest was asked for)
+                path = os.path.join(d, 'early' if len(asked) == 2 else 'log', said[4:])
+                if os.path.exists(path):
+                    data = open(path, 'rb').read()
+                    c.sendall(f'{len(data)}\n'.encode() + data)
+                else:
+                    c.sendall(b'gone\n')
+
+    try:
+        write(d, 'grows.co', GROWS)
+        code, out, err = run(d, True, 'grows.co')
+        if code != 0:
+            return check(name, False, f'the log was not written: {err[-400:]}')
+        threading.Thread(target=serve, daemon=True).start()
+        write(d, 'keeps.co', KEEPS_UP.replace('{port}', str(port)).replace("['copy', 'copy', 'copy', 'copy', 'copy', 'late', 'late']", "['copy']"))
+        code, out, err = run(d, interpreted, 'keeps.co')
+        gone = [a for a in asked if a.endswith('.batch') and not os.path.exists(os.path.join(d, 'log', a[4:]))]
+        check(name, out == 'true: 0 to 11, 12 rows\n' and len(gone) == 1 and asked.count('list') == 2, f'printed {out!r}, asked {asked}: {err[-400:]}')
     finally:
         l.close()
         shutil.rmtree(d, ignore_errors=True)
@@ -1106,13 +1163,218 @@ def kafka_wire(interpreted):
         named = kafka_ask(s, 3, 0, struct.pack('>i', 1) + b'\0\3one')
         if named is None or b'\0\3one' not in named:
             return check(name, False, f'the metadata of a topic: {named!r}')
-        for sent in (b'\0\0\0\2\0\3', b'\0\0\0\0', b'\xff\xff\xff\xff', b'\0\0\0\x0e' + struct.pack('>hhih', 3, 0, 7, 0) + b'\0\0\0\5'):
+        for sent in (b'\0\0\0\2\0\3', b'\0\0\0\0', b'\xff\xff\xff\xff', b'\0\0\0\x0e' + struct.pack('>hhih', 3, 0, 7, 0) + b'\0\0\0\5',
+                     # a fetch, and a request to join, in versions the door does not speak
+                     b'\0\0\0\x0a' + struct.pack('>hhih', 1, 9, 7, 0), b'\0\0\0\x0a' + struct.pack('>hhih', 11, 9, 7, 0)):
             raw(port, sent, timeout=3)
             if kafka_ask(s, 18, 0, b'') is None:
                 return check(name, False, f'{sent!r} ended the door: {door.poll()}')
         astray_name = kafka_ask(s, 3, 0, struct.pack('>i', 1) + b'\0\5../up')
         check(name, astray_name is not None and struct.pack('>h', 17) in astray_name and not os.path.exists(os.path.join(d, 'up')), f'a topic whose name is a path: {astray_name!r}')
     finally:
+        stop(door)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+class Fields:
+    """An answer of the Kafka protocol, read field by field."""
+
+    def __init__(self, data):
+        self.data, self.at = data, 0
+
+    def number(self, size):
+        self.at += size
+        return int.from_bytes(self.data[self.at - size:self.at], 'big', signed=True)
+
+    def held(self, size):
+        n = max(self.number(size), 0)
+        self.at += n
+        return self.data[self.at - n:self.at]
+
+    def text(self):
+        return self.held(2).decode()
+
+
+def kafka_text(said):
+    return struct.pack('>h', len(said)) + said.encode()
+
+
+def kafka_bytes(data):
+    return struct.pack('>i', len(data)) + data
+
+
+def kafka_message(value):
+    said = b'\1\0' + struct.pack('>qi', 1700000000000, -1) + kafka_bytes(value)
+    said = struct.pack('>I', zlib.crc32(said)) + said
+    return struct.pack('>qi', 0, len(said)) + said
+
+
+class Member(threading.Thread):
+    """A consumer of a group, which takes the door's answers as the clients
+    of Kafka do: told that a rebalance is on (27) it joins again under its
+    id, told that it or its generation is not known (25, 22) it throws the
+    id away and joins as another. It reads the topics it is assigned and
+    commits where it stands; `ends` says when and how it goes: `leaves`, or
+    `killed`, its connection closed and no word said."""
+
+    def __init__(self, test, name, after, ends=None):
+        super().__init__(daemon=True)
+        self.test, self.called, self.after, self.ends = test, name, after, ends
+
+    def ask(self, api, version, body):
+        said = kafka_ask(self.s, api, version, body)
+        if said is None:
+            raise OSError('the door closed the connection')
+        return Fields(said)
+
+    def run(self):
+        time.sleep(self.after)
+        self.s = socket.create_connection(('127.0.0.1', self.test['port']), timeout=60)
+        self.id = ''
+        self.until = time.time() + self.ends[1] if self.ends else None
+        try:
+            while not self.test['over'].is_set():
+                part = self.joined()
+                if part is not None and not self.reads(part):
+                    break
+            if self.ends is None or self.ends[0] == 'leaves':
+                self.ask(13, 0, kafka_text('g') + kafka_text(self.id))
+        except (OSError, struct.error) as why:
+            self.test['wrong'].append(f'{self.called}: {why!r}')
+        self.s.close()
+
+    def joined(self):
+        """The topics it is assigned, none where it is to join again."""
+        topics = self.test['topics']
+        meta = struct.pack('>hi', 0, len(topics)) + b''.join(kafka_text(t) for t in topics) + kafka_bytes(b'')
+        said = self.ask(11, 1, kafka_text('g') + struct.pack('>ii', SESSION * 1000, 60000) + kafka_text(self.id) + kafka_text('consumer') + struct.pack('>i', 1) + kafka_text('roundrobin') + kafka_bytes(meta))
+        err, self.generation = said.number(2), said.number(4)
+        said.text()
+        leader, self.id = said.text(), said.text()
+        members = sorted((said.text(), said.held(4))[0] for _ in range(said.number(4)))
+        if err:
+            self.id = ''
+            return None
+        gives = b''
+        if leader == self.id:
+            # (a leader takes a moment to share the topics out, and others
+            # join in it)
+            time.sleep(0.05)
+            for i, m in enumerate(members):
+                given = [t for j, t in enumerate(topics) if j % len(members) == i]
+                gives += kafka_text(m) + kafka_bytes(struct.pack('>hi', 0, len(given)) + b''.join(kafka_text(t) + struct.pack('>ii', 1, 0) for t in given) + kafka_bytes(b''))
+        said = self.ask(14, 0, kafka_text('g') + struct.pack('>i', self.generation) + kafka_text(self.id) + struct.pack('>i', len(members) if gives else 0) + gives)
+        err = said.number(2)
+        if err:
+            if err in (22, 25):
+                self.id = ''
+            time.sleep(0.1)
+            return None
+        part = Fields(said.held(4))
+        part.number(2)
+        return [(part.text(), [part.number(4) for _ in range(part.number(4))])[0] for _ in range(part.number(4))]
+
+    def reads(self, topics):
+        """Reads its topics until a rebalance; whether it is to go on."""
+        places = {}
+        if topics:
+            said = self.ask(9, 1, kafka_text('g') + struct.pack('>i', len(topics)) + b''.join(kafka_text(t) + struct.pack('>ii', 1, 0) for t in topics))
+            for _ in range(said.number(4)):
+                t = said.text()
+                for _ in range(said.number(4)):
+                    said.number(4)
+                    places[t] = max(said.number(8), 0)
+                    said.text()
+                    said.number(2)
+        began = time.time()
+        turns = [[t, self.called, began, began] for t in topics]
+        with self.test['lock']:
+            self.test['turns'] += turns
+        beat = began
+        while not self.test['over'].is_set():
+            if self.until and time.time() > self.until:
+                return False
+            if topics:
+                said = self.ask(1, 0, struct.pack('>iiii', -1, 50, 1, len(topics)) + b''.join(kafka_text(t) + struct.pack('>iiqi', 1, 0, places[t], 100000) for t in topics))
+                came = False
+                for _ in range(said.number(4)):
+                    t = said.text()
+                    for _ in range(said.number(4)):
+                        said.number(4), said.number(2), said.number(8)
+                        rows = Fields(said.held(4))
+                        while rows.at < len(rows.data):
+                            place = rows.number(8)
+                            message = Fields(rows.held(4))
+                            message.at = 14
+                            message.held(4)
+                            with self.test['lock']:
+                                self.test['seen'].add((t, place, message.held(4)))
+                            places[t], came = place + 1, True
+                if came:
+                    self.ask(8, 2, kafka_text('g') + struct.pack('>i', self.generation) + kafka_text(self.id) + struct.pack('>qi', -1, len(topics)) + b''.join(kafka_text(t) + struct.pack('>iiq', 1, 0, places[t]) + kafka_text('') for t in topics))
+            else:
+                time.sleep(0.05)
+            for turn in turns:
+                turn[3] = time.time()
+            if time.time() - beat > 0.3:
+                beat = time.time()
+                err = self.ask(12, 0, kafka_text('g') + struct.pack('>i', self.generation) + kafka_text(self.id)).number(2)
+                if err in (22, 25):
+                    self.id = ''
+                if err:
+                    return True
+        return True
+
+
+SESSION = 6  # seconds a member may be silent
+
+
+def kafka_group(interpreted):
+    """A consumer group whose members start together, come later, leave and
+    are killed: each message is read, no topic by two members at once, and
+    the first is not waited for until a session is over (each member that
+    was told its generation is not known had joined as another, and the one
+    it had been was waited for: a group had stopped reading for good)."""
+    name = f'a group of consumers that come and go reads every message ({mode(interpreted)})'
+    d = fresh('kafka-group')
+    port = free_port()
+    write(d, 'door.co', KAFKA.replace('{port}', str(port)))
+    door = start(d, interpreted, 'door.co')
+    test = {'port': port, 'topics': ['t0', 't1', 't2', 't3'], 'over': threading.Event(), 'lock': threading.Lock(), 'seen': set(), 'turns': [], 'wrong': []}
+    try:
+        if not wait_for(port, 60 if interpreted else 600):
+            return check(name, False, f'the door did not listen on {port}')
+        s = socket.create_connection(('127.0.0.1', port), timeout=60)
+        made = set()
+
+        def produced(t, value):
+            said = Fields(kafka_ask(s, 0, 0, struct.pack('>hii', 1, 10000, 1) + kafka_text(t) + struct.pack('>ii', 1, 0) + kafka_bytes(kafka_message(value))))
+            said.number(4), said.text(), said.number(4), said.number(4), said.number(2)
+            made.add((t, said.number(8), value))
+        for t in test['topics']:
+            produced(t, b'the first')
+        began = time.time()
+        members = [Member(test, 'the first', 0), Member(test, 'the second', 0.005, ('leaves', 3)), Member(test, 'the third', 0.01, ('killed', 4)), Member(test, 'the fourth', 1.5)]
+        for m in members:
+            m.start()
+        n = 0
+        while time.time() - began < 6:
+            produced(test['topics'][n % 4], b'%d' % n)
+            n += 1
+            time.sleep(0.03)
+        end = time.time() + 4 * SESSION
+        while time.time() < end and not made <= test['seen']:
+            time.sleep(0.1)
+        test['over'].set()
+        for m in members:
+            m.join(60)
+        turns = sorted(test['turns'], key=lambda turn: turn[2])
+        first = [min([turn[2] for turn in turns if turn[0] == t] or [end]) - began for t in test['topics']]
+        both = [(a, b) for i, a in enumerate(turns) for b in turns[i + 1:] if a[0] == b[0] and a[1] != b[1] and b[2] < a[3]]
+        check(name, made <= test['seen'] and test['seen'] <= made and not both and max(first) < SESSION and not test['wrong'],
+              f'{len(made)} written, {len(made - test["seen"])} of them not read, {len(test["seen"] - made)} read that are not theirs, the first readers after {max(first):.1f} s, two at once: {both[:2]}, {test["wrong"][:3]}, the door {door.poll()}')
+    finally:
+        test['over'].set()
         stop(door)
         shutil.rmtree(d, ignore_errors=True)
 
@@ -1162,8 +1424,10 @@ def checks():
         shared(interpreted)
         astray(interpreted)
         cut_follow(interpreted)
+        folded_follow(interpreted)
         redis_door(interpreted)
         kafka_wire(interpreted)
+        kafka_group(interpreted)
         counted(interpreted)
         beside(interpreted)
         folded(interpreted)

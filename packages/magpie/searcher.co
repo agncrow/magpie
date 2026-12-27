@@ -290,7 +290,16 @@ fn _scanned[col, query, atoms, stems, no_df, empty_ix]
 fn _empty_index[]
     return postings.parsed[concat[pack[0, 4, little = true], push[push[sys.bytes[0], 0], 0]]]
 
-fn _part_of[path, column, query, atoms, stems, waiting]
+--- whether a file is a segment whose words are indexed as they are
+--- written though the log stems them now (`manifest.unstemmed_of`)
+fn _as_written[path, stems, unstemmed]
+    if not stems or unstemmed lt 1
+        return false
+    pieces = split[path, '/']
+    c = manifest.counter_of[pieces[len[pieces] - 1]]
+    return c gte 0 and c lte unstemmed
+
+fn _part_of[path, column, query, atoms, stems, waiting, unstemmed]
     empty_ix = _empty_index[]
     if not empty_ix.ok
         return error[empty_ix.reason, 'magpie']
@@ -324,12 +333,13 @@ fn _part_of[path, column, query, atoms, stems, waiting]
         return error[ents.reason, 'magpie']
     simple = _simple[query]
     words = _filter_words[query]
+    as_written = _as_written[path, stems, unstemmed]
     groups = []
     for g in range[len[ents]]
         ent = ents[g]
         no_rows = []
         no_hits = []
-        if ent.indexed
+        if ent.indexed and not as_written
             admitted = true
             if simple
                 admitted = false
@@ -697,15 +707,16 @@ fn snippet_of[doc, query, chars, stems]
         out = '`out`…'
     return out
 
---- `search_rows[paths, column, words, k, stems, snippet, waiting = []]`: the `k` rows
+--- `search_rows[paths, column, words, k, stems, snippet, waiting = [], unstemmed = 0]`: the `k` rows
 --- of the files whose text `column` best match the words — a word, a
 --- phrase (a word with a space), a prefix (`kit*`), a fuzzy word
 --- (`kitchn~`) — with the files' columns and a `score` (and a `snippet`
 --- of that many characters each side of the first hit where `snippet`
 --- is more than 0), best first, an earlier position first between equals.
 --- `waiting` is what their listing took along of the rows pending
---- (`sequencer.taken`)
-fn search_rows[paths, column, words, k, stems, snippet, waiting = []]
+--- (`sequencer.taken`); `unstemmed` the highest counter of a segment
+--- indexed before the log stemmed its words (`manifest.unstemmed_of`)
+fn search_rows[paths, column, words, k, stems, snippet, waiting = [], unstemmed = 0]
     if k lt 0
         return error['batch: a search answers at most k rows, and k is `k`', 'magpie']
     query = terms_of[words, stems]
@@ -721,7 +732,7 @@ fn search_rows[paths, column, words, k, stems, snippet, waiting = []]
     parts = []
     holding = false
     for p in paths
-        part = _part_of[p, column, query, atoms, stems, waiting]
+        part = _part_of[p, column, query, atoms, stems, waiting, unstemmed]
         if not part.ok
             return error[part.reason, 'magpie']
         parts = push[parts, part]

@@ -122,17 +122,6 @@ fn _put_text[out, s]
 fn _negative_zero[x]
     return x eq 0.0 and bitand[byte[ieee[x, 8, little = true], 7], 128] ne 0
 
---- a group's statistics of one column: the bounds over the present cells
---- (none where every cell is missing or every number is NaN; a text past
---- 256 bytes gives no bound; a vector none), the missing count, and where
---- `filtered` the distinct count and the filter over the distinct values'
---- bytes — an int or a moment's milliseconds as eight bytes
---- little-endian, a float's bits (negative zero as zero), a bool as one
---- byte, text as its UTF-8, a vector as its numbers' bits. The distinct
---- values are found as the cells are walked, each one's bytes made when
---- it is first seen; past 65536 of them the column keeps no filter (a
---- timestamp, a position, a price — every cell its own value — had been
---- given a filter sized by the rows)
 --- the distinct values of a list of ints, in order
 fn _distinct_ints[vals]
     s = sort[vals]
@@ -142,6 +131,17 @@ fn _distinct_ints[vals]
             out = push[out, s[i]]
     return out
 
+--- a group's statistics of one column: the bounds over the present cells
+--- (none where every cell is missing or every number is NaN; a text past
+--- 256 bytes gives no bound; a vector none), the missing count, and where
+--- `filtered` the distinct count and the filter over the distinct values'
+--- bytes — an int or a moment's milliseconds as eight bytes
+--- little-endian, a float's bits (negative zero as zero), a bool as one
+--- byte, text as its UTF-8, a vector as its numbers' bits. The distinct
+--- values are found by sorting an int's or a float's, and as the cells are
+--- walked for the rest; past 65536 of them the column keeps no filter (a
+--- timestamp, a position, a price — every cell its own value — had been
+--- given a filter sized by the rows)
 fn _statistics[col, from, to, filtered]
     n = to - from
     present = present_of[col, from, to]
@@ -420,12 +420,34 @@ fn _as_kept[col, from, to]
     halves = float_bytes[floats_of[col, from, to], 4, true]
     return floats_column[float_values[halves, 0, to - from, 4, true], present_of[col, from, to]]
 
+--- whether a column of the kind is kept in 32 bits where its log says so:
+--- floats and vectors (a column of vectors had been written in 64 all the
+--- same)
+fn halved[kind]
+    return kind eq 'float' or kind eq 'vector'
+
+--- `as_kept[df, names]`: the frame with its columns of `names` as 32 bits
+--- keep them: what its rows read back as once they are in a file
+fn as_kept[df, names]
+    out = df
+    n = len[df]
+    for name in names
+        if name in df.columns
+            kind = cell_kind[df.`name`]
+            if kind eq 'float'
+                out.`name` = _as_kept[df.`name`, 0, n]
+            if kind eq 'vector'
+                w = vector_width[df.`name`]
+                halves = float_bytes[vectors_of[df.`name`, 0, n], 4, true]
+                out.`name` = vectors_column[w, float_values[halves, 0, n * w, 4, true], present_of[df.`name`, 0, n]]
+    return out
+
 --- `group_bytes[df, from, to, cols, narrow, stems, base]`: rows `from` to
 --- `to` (excluded) of the frame as one group of a file that holds `base`
 --- bytes so far — the group's bytes (each column's chunk, then its
 --- filters), one entry per column as its block's bytes, and its row
 --- count; `cols` the file's columns (`columns_of`), `narrow` whether each
---- float column is written in 32 bits, `stems` whether the tokens are
+--- column is written in 32 bits (`halved`), `stems` whether the tokens are
 --- stemmed. An error value of kind `'magpie'` where the frame's columns
 --- are not the file's
 fn group_bytes[df, from, to, cols, narrow, stems, base]
@@ -525,8 +547,9 @@ fn finish[out, blocks, groups, cols, first_pos, last_pos, key_names, note_names,
 --- `file_of[df, per, first_pos, last_pos, key_names, indexed_names, narrow_names, stems]`:
 --- the frame as a file's bytes — its columns in order, in groups of `per`
 --- rows (`rows_per_group[df]` for a writer's own), the text columns named
---- in `indexed_names` indexed, the float columns in `narrow_names` written
---- in 32 bits, the tokens stemmed where `stems`, the positions `first_pos`
+--- in `indexed_names` indexed, the columns of floats and of vectors in
+--- `narrow_names` written in 32 bits, the tokens stemmed where `stems`, the
+--- positions `first_pos`
 --- to `last_pos` and the keys in the footer; an error value of kind
 --- `'magpie'` where a column to index holds no text or is not there
 fn file_of[df, per, first_pos, last_pos, key_names, indexed_names, narrow_names, stems]
@@ -538,7 +561,7 @@ fn file_of[df, per, first_pos, last_pos, key_names, indexed_names, narrow_names,
     narrow = []
     blocks = []
     for c in range[len[cols.names]]
-        narrow = push[narrow, cols.kinds[c] eq 'float' and cols.names[c] in narrow_names]
+        narrow = push[narrow, halved[cols.kinds[c]] and cols.names[c] in narrow_names]
         blocks = push[blocks, sys.bytes[0]]
     out = magic[]
     groups = []

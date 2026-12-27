@@ -237,7 +237,7 @@ fn write_batch[dir, number, first, f, keyed, texts]
 --- `segment_limit` bytes, named from the counter past `taken` on: the
 --- rows in key-then-position order, one version per key where `keyed`
 --- names keys and `every` is false; the text columns in `texts` indexed,
---- the float columns in `narrow` in 32 bits, the tokens stemmed where
+--- the columns in `narrow` in 32 bits, the tokens stemmed where
 --- `stems`. The segments hold the columns the files hold together
 --- (`fileformat.joined_shape`): a file written before the log's columns
 --- grew is missing the newer ones' cells, and an int column beside a
@@ -291,7 +291,7 @@ fn merge_into[dir, paths, keyed, texts, narrow, stems, every, taken, group_limit
     narrowed = []
     for i in range[len[names]]
         indexed = push[indexed, names[i] in texts and kinds[i] eq 'text']
-        narrowed = push[narrowed, names[i] in narrow and kinds[i] eq 'float']
+        narrowed = push[narrowed, names[i] in narrow and fileformat.halved[kinds[i]]]
     shape = fileformat.shape_of[names, kinds, indexed]
     order = push[keyed, '_pos']
     dedup = not every and len[keyed] gt 0
@@ -604,7 +604,8 @@ fn merge_files[dir, paths, every]
                         covered = true
                 if not covered
                     return error['batch: \'`f`\' lies among the files of the merge, and is none of them', 'magpie']
-    merged = merge_into[dir, paths, keyed, texts, manifest.narrow_of[m], manifest.stems_of[m], every, taken, 4194304, 1073741824]
+    stems = manifest.stems_of[m]
+    merged = merge_into[dir, paths, keyed, texts, manifest.narrow_of[m], stems, every, taken, 4194304, 1073741824]
     if not merged.ok
         return error[merged.reason, 'magpie']
     if len[merged.written] eq 0
@@ -633,7 +634,7 @@ fn merge_files[dir, paths, every]
         sizes = push[sizes, w.bytes]
         ranges = push[ranges, ranged]
     fresh = frame.new[name = names, level = levels, number = numbers, high = highs, first = firsts, last = lasts, rows = counts, bytes = sizes, ranges = ranges]
-    switched = manifest.replaced[dir, inputs, fresh]
+    switched = manifest.replaced[dir, inputs, fresh, stemmed = stems]
     if not switched.ok
         back = manifest.dropped[dir, slice[push[names, ''], 0, len[names]]]
         return error[switched.reason, 'magpie']

@@ -224,6 +224,17 @@ fn _set_asked[root, words]
         return before
     return _simple['OK']
 
+--- an int as Redis writes one: digits, a minus before them where it is
+--- less than nothing, and no other sign, zero or space (`007` had been
+--- taken for 7, so an INCR of a text of digits lost what it began with)
+fn _whole_said[said]
+    held = int[said]
+    if not held.ok
+        return error['value is not an integer or out of range', 'redis']
+    if '`held`' ne said
+        return error['value is not an integer or out of range', 'redis']
+    return held + 0
+
 --- INCR key, INCRBY key by: an int of 64 bits, as Redis's is
 fn _bumped[root, key, by]
     row = _row[root, key]
@@ -231,9 +242,9 @@ fn _bumped[root, key, by]
         return _err[row.reason]
     current = 0
     if len[row] gt 0
-        held = int[str[row.value[0]]]
+        held = _whole_said[str[row.value[0]]]
         if not held.ok
-            return _err['value is not an integer or out of range']
+            return _err[held.reason]
         current = held + 0
     total = current + by
     if total gt 9223372036854775807 or total lt 0 - 9223372036854775807 - 1
@@ -587,9 +598,9 @@ fn _answer[root, words]
     if (command eq 'INCR' and n eq 2) or (command eq 'INCRBY' and n eq 3)
         by = 1
         if n eq 3
-            delta = int[words[2]]
+            delta = _whole_said[words[2]]
             if not delta.ok
-                return _err['value is not an integer or out of range']
+                return _err[delta.reason]
             by = delta + 0
         return _bumped[root, words[1], by]
     if command eq 'MGET' and n gte 2
@@ -751,6 +762,12 @@ test the_door_answers_the_commands[]
     assert[sys.text[_answer[root, ['INCR', 'n']], '?'] eq ':1\r\n']
     assert[sys.text[_answer[root, ['INCRBY', 'n', '5']], '?'] eq ':6\r\n']
     assert[sys.text[_answer[root, ['INCR', 'a']], '?'] eq '-ERR value is not an integer or out of range\r\n']
+    --- a text of digits that is no int as Redis writes one keeps every digit
+    for odd in ['007', '+7', ' 7', '-0', '7.0']
+        assert[sys.text[_answer[root, ['SET', 'odd', odd]], '?'] eq '+OK\r\n']
+        assert[sys.text[_answer[root, ['INCR', 'odd']], '?'] eq '-ERR value is not an integer or out of range\r\n']
+        assert[sys.text[_answer[root, ['INCRBY', 'n', odd]], '?'] eq '-ERR value is not an integer or out of range\r\n']
+    assert[sys.text[_answer[root, ['DEL', 'odd']], '?'] eq ':1\r\n']
     assert[sys.text[_answer[root, ['MSET', 'x', '1', 'y', '2']], '?'] eq '+OK\r\n']
     assert[sys.text[_answer[root, ['MSET', 'x', '1', 'y']], '?'] eq '-ERR wrong number of arguments for MSET\r\n']
     assert[sys.text[_answer[root, ['MGET', 'x', 'z', 'y']], '?'] eq '*3\r\n$1\r\n1\r\n$-1\r\n$1\r\n2\r\n']

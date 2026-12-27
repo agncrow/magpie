@@ -31,7 +31,11 @@ struct Heard [data, closed]
 --- read without waiting, 8 MB at most a turn, so one client's long
 --- request keeps no other waiting. `closed` where the client is done
 --- sending and nothing more came: what it sent before is answered first.
---- An error value where it is closed and holds no byte
+--- An error value where it is closed and holds no byte. (A read that finds
+--- nothing waits a millisecond, the shortest wait there is, so what comes
+--- on a connection that held nothing, and is no more than a short request,
+--- is taken as all there is: one read more had cost each request that
+--- millisecond, and the rest is there at the next turn)
 fn heard[c]
     have = leftover[c]
     parts = []
@@ -49,6 +53,8 @@ fn heard[c]
             break
         parts = push[parts, got]
         came = came + len[got]
+        if len[have] eq 0 and came lt 65536
+            break
     if came gt 0
         return Heard[concat[parts], false]
     if over and len[have] eq 0

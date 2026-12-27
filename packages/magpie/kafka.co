@@ -469,13 +469,38 @@ fn _fetch_waits[root, req]
                 return false
     return true
 
---- how long a request may wait for rows, in seconds: a fetch as long as
---- it asks, five minutes at most, and no other at all
+--- whether a request waits for others: a fetch for rows, a member that
+--- joins for the rest of its group, one that syncs for its leader's word
+fn _waits[root, req]
+    api = unpack[req, 0, 2]
+    if api eq 1
+        return _fetch_waits[root, req]
+    if api eq 11
+        return _join_waits[root, req]
+    if api eq 14
+        return _sync_waits[root, req]
+    return false
+
+--- how long a request may wait, in seconds: a fetch as long as it asks,
+--- five minutes at most; a member that joins as long as it gives the
+--- others to join again (its session in version 0, which says no such
+--- time), an hour at most; one that syncs five seconds, after which it is
+--- told to join again; and no other at all
 fn _may_wait[req]
-    if unpack[req, 0, 2] ne 1
-        return 0.0
-    asked = float[unpack[req, _after_str[req, 8] + 4, 4]] / 1000.0
-    return min[max[asked, 0.0], 300.0]
+    api = unpack[req, 0, 2]
+    at = _after_str[req, 8]
+    if api eq 1
+        asked = float[unpack[req, at + 4, 4]] / 1000.0
+        return min[max[asked, 0.0], 300.0]
+    if api eq 11
+        at = _after_str[req, at]
+        if unpack[req, 2, 2] gte 1
+            at = at + 4
+        given = float[unpack[req, at, 4]] / 1000.0
+        return min[max[given, 0.0], 3600.0]
+    if api eq 14
+        return 5.0
+    return 0.0
 
 --- ListOffsets: the latest offset is the position past the last row, the
 --- earliest the first a file still holds
@@ -570,22 +595,38 @@ fn _answer_list_offsets[root, version, body]
 fn _answer_find_coordinator[host, port]
     return concat[[pack[0, 2], pack[0, 4], _wstr[host], pack[port, 4]]]
 
---- a group's members as the door last saw them: the latest row per member
 --- a group with no members: the columns a group's rows have, no row
 fn _no_members[]
     none = frame.new[_pos = [0], gid = ['-'], generation = [0], member = ['-'], leader = ['-'], protocol = ['-'], meta = ['-'], assignment = ['-']]
     return none[none.gid eq '']
 
+--- a group's members as the door last read them, and the last position of
+--- the groups log then
+struct Sheet [at, rows]
+
+--- a group's members: the latest row of each, read by the group's name, and
+--- read again only once the groups log holds more. (A member's every
+--- heartbeat had read each member that the door has ever had: four
+--- milliseconds at first, fifty after ten thousand)
 fn _group_rows[root, gid]
     dir = '`root`/_groups'
     if not exists['`dir`/manifest']
         return _no_members[]
-    every = magpie.latest[dir]
+    last = magpie.head[dir]
+    if not last.ok
+        return error[last.reason, 'kafka']
+    name = 'magpie.kafka/rows/`root`/`gid`'
+    kept = recall[name, Sheet[-1, _no_members[]]]
+    if kept.at eq last
+        return kept.rows
+    every = magpie.latest[dir, lo = gid, hi = gid]
     if not every.ok
         return error[every.reason, 'kafka']
-    if len[every] eq 0
-        return _no_members[]
-    return every[every.gid eq gid and every.generation gte 0]
+    rows = _no_members[]
+    if len[every] gt 0
+        rows = every[every.gid eq gid and every.generation gte 0]
+    remember[name, Sheet[last, rows]]
+    return rows
 
 fn _generation[rows]
     if len[rows] eq 0
@@ -654,8 +695,46 @@ fn _leader_of[present]
 --- a door started anew takes every member as heard from then
 struct Pulse [at, session]
 
+--- (a name with the group's length in it, so that no group and member
+--- share one with another two: `a/b` and `c`, `a` and `b/c`)
 fn _pulse[root, gid, member]
-    return 'magpie.kafka/`root`/`gid`/`member`'
+    return 'magpie.kafka/heard/`root`/`len[gid]`/`gid`/`member`'
+
+--- the generation a member has joined, and whether its request to join
+--- still waits for the others: one that waits goes along to the group's
+--- next generation, and one that was answered asks again to be in it. In
+--- memory too: a member assigned a part in a generation has joined it,
+--- whatever a door started anew remembers
+struct Joined [generation, waits]
+
+fn _joined_name[root, gid, member]
+    return 'magpie.kafka/joined/`root`/`len[gid]`/`gid`/`member`'
+
+--- the members whose requests to join wait, moved from a generation to
+--- the next
+fn _moved_on[root, gid, present, was]
+    moved = 0
+    for i in range[len[present]]
+        name = _joined_name[root, gid, str[present.member[i]]]
+        mark = recall[name, Joined[-1, false]]
+        if mark.waits and mark.generation eq was
+            remember[name, Joined[was + 1, true]]
+            moved = moved + 1
+    return moved
+
+--- the members of a group's generation that have not joined it yet
+fn _to_come[root, gid, rows]
+    out = slice[['x'], 0, 0]
+    if len[rows] eq 0
+        return out
+    present = _current[rows]
+    generation = _generation[rows]
+    for i in range[len[present]]
+        who = str[present.member[i]]
+        mark = recall[_joined_name[root, gid, who], Joined[-1, false]]
+        if mark.generation ne generation and len[str[present.assignment[i]]] eq 0
+            out = push[out, who]
+    return out
 
 --- a member heard from now; its session, or 0 to keep the one it has
 fn _spoke[root, gid, member, session]
@@ -686,12 +765,15 @@ fn _let_go[root, gid, rows, gone]
     for who in gone
         staying = staying[staying.member ne who]
         forget[_pulse[root, gid, who]]
+        forget[_joined_name[root, gid, who]]
     leader = ''
     if len[staying] gt 0
         leader = _leader_of[staying]
-    wrote = _group_write[root, _carried[gid, present, gone, _generation[rows] + 1, leader]]
+    was = _generation[rows]
+    wrote = _group_write[root, _carried[gid, present, gone, was + 1, leader]]
     if not wrote.ok
         return error[wrote.reason, 'kafka']
+    moved = _moved_on[root, gid, staying, was]
     return _group_rows[root, gid]
 
 --- a group as it is now: the members silent past their session let go.
@@ -716,15 +798,63 @@ fn _word_of[root, gid, member]
     kept = _spoke[root, gid, member, 0.0]
     return _group_now[root, gid, rows]
 
---- JoinGroup: a member joins its group. A member the current generation
---- knows joins it again (a rebalance it was told of), and keeps what the
---- leader assigned it; a new member, or one that reads other topics now,
---- opens the next generation and carries the others forward, each with no
---- assignment yet, so every member hears of the rebalance at its heartbeat
---- and joins again; the leader is the earliest member present. The answer
---- lists every member of the generation with its metadata, which the
---- leader assigns from; a member with no id is given one
-fn _answer_join_group[root, version, body]
+--- a way of sharing a group's topics that a member knows (a protocol, as
+--- Kafka calls it): its name, and what the member says to a leader that
+--- shares them out in it
+struct Way [name, meta]
+
+--- the ways a member knows, the one it likes best first, from its row,
+--- which holds them as its request spelt them, in base64 behind a `*`; a
+--- row an earlier Magpie wrote holds the first one's words alone
+fn _ways[protocol, meta]
+    out = slice[[Way['', sys.bytes['']]], 0, 0]
+    if not starts[meta, '*']
+        return push[out, Way[protocol, unbase64[meta]]]
+    spelt = unbase64[slice[meta, 1, len[meta]]]
+    at = 4
+    for i in range[unpack[spelt, 0, 4]]
+        after = _after_str[spelt, at]
+        out = push[out, Way[_str_at[spelt, at], _bytes_at[spelt, after]]]
+        at = _after_bytes[spelt, after]
+    return out
+
+--- whether every one of a group's members knows a way
+fn _all_know[members, name]
+    for i in range[len[members]]
+        known = false
+        for way in _ways[str[members.protocol[i]], str[members.meta[i]]]
+            if way.name eq name
+                known = true
+        if not known
+            return false
+    return true
+
+--- the way a group's members share its topics in: the first of the
+--- leader's that every one of them knows. (Each had been told the first of
+--- its own, so two that like another best had read the leader's word in
+--- two ways)
+fn _shared_way[members]
+    leader = members[members.member eq _leader_of[members]]
+    for way in _ways[str[leader.protocol[0]], str[leader.meta[0]]]
+        if _all_know[members, way.name]
+            return way.name
+    return ''
+
+--- a member that has asked to join, as it stands in its group: the group,
+--- the member, 0 or the error it is refused with, and the group's rows
+struct Entry [gid, member, err, rows]
+
+--- a member entered in its group. One the current generation knows is in
+--- it already (a rebalance it was told of), and keeps what the leader
+--- assigned it; a new member, one that reads other topics now, or a leader
+--- that has assigned already and has something new to assign, opens the next
+--- generation and carries the others forward, each with no assignment yet,
+--- so every member hears of the rebalance at its heartbeat and joins again.
+--- Asked at every turn while the request waits, and once more as it is
+--- answered, so the same member asked again changes nothing; a member with
+--- no id is given one before (`_named_join`). One that knows no way of
+--- sharing that the others all know is refused (23), and the group goes on
+fn _entered[root, version, body, waits]
     gid = _str_at[body, 0]
     at = _after_str[body, 0]
     session = float[unpack[body, at, 4]] / 1000.0
@@ -734,54 +864,157 @@ fn _answer_join_group[root, version, body]
     member = _str_at[body, at]
     at = _after_str[body, at]
     at = _after_str[body, at]
-    count = unpack[body, at, 4]
-    at = at + 4
+    --- (the ways it knows are the request's last words)
+    packed = '*`base64[slice[body, at, len[body]]]`'
     protocol = ''
-    meta = sys.bytes['']
-    if count gt 0
-        protocol = _str_at[body, at]
-        at = _after_str[body, at]
-        meta = _bytes_at[body, at]
-    if member eq ''
-        member = 'crow-`hex[random[6]]`'
-    refused = concat[[pack[-1, 2], pack[-1, 4], _wstr[''], _wstr[''], _wstr[member], _warray[[]]]]
+    if unpack[body, at, 4] gt 0
+        protocol = _str_at[body, at + 4]
     kept = _spoke[root, gid, member, session]
     known = _group_rows[root, gid]
     if not known.ok
-        return refused
+        return error[known.reason, 'kafka']
     rows = _group_now[root, gid, known]
     if not rows.ok
-        return refused
+        return error[rows.reason, 'kafka']
     present = _current[rows]
     generation = _generation[rows]
-    packed = base64[meta]
     leader = member
     if len[present] gt 0
         leader = _leader_of[present]
     own = present[present.member eq member]
     again = false
     if len[own] gt 0
-        again = str[own.meta[0]] eq packed and str[own.protocol[0]] eq protocol
+        again = str[own.meta[0]] eq packed
+        if leader eq member and len[str[own.assignment[0]]] gt 0
+            again = false
     if not again
-        generation = generation + 1
-        others = _carried[gid, present[present.member ne member], slice[['x'], 0, 0], generation, leader]
-        wrote = _group_write[root, frame.stack[[others, _member_row[gid, generation, member, leader, protocol, packed, '']]]]
+        rest = present[present.member ne member]
+        fits = false
+        for way in _ways[protocol, packed]
+            if _all_know[rest, way.name]
+                fits = true
+        if not fits
+            if len[own] eq 0
+                forget[_pulse[root, gid, member]]
+            return Entry[gid, member, 23, rows]
+        others = _carried[gid, rest, slice[['x'], 0, 0], generation + 1, leader]
+        wrote = _group_write[root, frame.stack[[others, _member_row[gid, generation + 1, member, leader, protocol, packed, '']]]]
         if not wrote.ok
-            return refused
+            return error[wrote.reason, 'kafka']
+        moved = _moved_on[root, gid, present, generation]
+        generation = generation + 1
         rows = _group_rows[root, gid]
         if not rows.ok
-            return refused
-    now_rows = _current[rows]
+            return error[rows.reason, 'kafka']
+    remember[_joined_name[root, gid, member], Joined[generation, waits]]
+    return Entry[gid, member, 0, rows]
+
+--- a request to join of a member with no id, with the id it is given: a
+--- request that waits is asked again at every turn, as the same member's
+fn _named_join[req]
+    if unpack[req, 0, 2] ne 11
+        return req
+    at = _after_str[req, _after_str[req, 8]] + 4
+    if unpack[req, 2, 2] gte 1
+        at = at + 4
+    if len[_str_at[req, at]] gt 0
+        return req
+    return concat[[slice[req, 0, at], _wstr['crow-`hex[random[6]]`'], slice[req, _after_str[req, at], len[req]]]]
+
+--- whether a member that joins waits for the others: a broker answers
+--- none before every member of the generation has joined it, so what one
+--- read is another's to read only once it has stopped. (Each had been
+--- answered at once, and one topic read by two members until the first
+--- one's next heartbeat)
+fn _join_waits[root, req]
+    entered = _entered[root, unpack[req, 2, 2], slice[req, _after_str[req, 8], len[req]], true]
+    if not entered.ok
+        return false
+    return entered.err eq 0 and len[_to_come[root, entered.gid, entered.rows]] gt 0
+
+--- a request to join that has waited its time: the members that have not
+--- joined are let go, and the rest go on without them
+fn _times_up[root, req]
+    if unpack[req, 0, 2] ne 11
+        return 0
+    entered = _entered[root, unpack[req, 2, 2], slice[req, _after_str[req, 8], len[req]], true]
+    if not entered.ok
+        return 0
+    if entered.err ne 0
+        return 0
+    late = _to_come[root, entered.gid, entered.rows]
+    if len[late] gt 0
+        rest = _let_go[root, entered.gid, entered.rows, late]
+    return len[late]
+
+--- a member whose connection is closed while its request to join waits is
+--- let go: nobody is there to be told its id or its part
+fn _walked_off[root, req]
+    if unpack[req, 0, 2] ne 11
+        return 0
+    body = slice[req, _after_str[req, 8], len[req]]
+    gid = _str_at[body, 0]
+    at = _after_str[body, 0] + 4
+    if unpack[req, 2, 2] gte 1
+        at = at + 4
+    member = _str_at[body, at]
+    rows = _group_rows[root, gid]
+    if not rows.ok
+        return 0
+    present = _current[rows]
+    if len[present[present.member eq member]] eq 0
+        return 0
+    rest = _let_go[root, gid, rows, [member]]
+    return 1
+
+--- JoinGroup: the answer lists every member of the generation with its
+--- metadata, which the leader assigns from; the leader is the earliest
+--- member present
+fn _answer_join_group[root, version, body]
+    entered = _entered[root, version, body, false]
+    if not entered.ok
+        return concat[[pack[-1, 2], pack[-1, 4], _wstr[''], _wstr[''], _wstr[''], _warray[[]]]]
+    if entered.err ne 0
+        return concat[[pack[entered.err, 2], pack[-1, 4], _wstr[''], _wstr[''], _wstr[entered.member], _warray[[]]]]
+    now_rows = _current[entered.rows]
+    shared = _shared_way[now_rows]
     members = sys.bytes['']
     for i in range[len[now_rows]]
-        decoded = unbase64[str[now_rows.meta[i]]]
-        members = concat[members, concat[_wstr[str[now_rows.member[i]]], _wbytes[decoded]]]
-    return concat[[pack[0, 2], pack[generation, 4], _wstr[protocol], _wstr[leader], _wstr[member], _array[len[now_rows], members]]]
+        said = sys.bytes['']
+        for way in _ways[str[now_rows.protocol[i]], str[now_rows.meta[i]]]
+            if way.name eq shared
+                said = way.meta
+        members = concat[members, concat[_wstr[str[now_rows.member[i]]], _wbytes[said]]]
+    return concat[[pack[0, 2], pack[_generation[entered.rows], 4], _wstr[shared], _wstr[str[now_rows.leader[0]]], _wstr[entered.member], _array[len[now_rows], members]]]
 
---- SyncGroup: the leader's assignments kept, each member answered its own
---- — 27 while the leader has not assigned it one, 25 for a member the
---- group does not know, 22 for a generation it has moved on from (whose
---- rows had been written over the current one's)
+--- whether a member that syncs waits for the leader to assign it its part
+--- (the leader's own request is the word it would wait for)
+fn _sync_waits[root, req]
+    body = slice[req, _after_str[req, 8], len[req]]
+    gid = _str_at[body, 0]
+    at = _after_str[body, 0]
+    generation = unpack[body, at, 4]
+    member = _str_at[body, at + 4]
+    rows = _word_of[root, gid, member]
+    if not rows.ok
+        return false
+    if len[rows] eq 0 or generation ne _generation[rows]
+        return false
+    present = _current[rows]
+    own = present[present.member eq member]
+    return str[own.leader[0]] ne member and len[str[own.assignment[0]]] eq 0
+
+--- SyncGroup: the leader's assignments kept, each member answered its own,
+--- which is an empty one where the leader names it none (written as `-`:
+--- there are clients that leave a member out where the group has more of
+--- them than topics, and it had been told to join again for ever) — 27
+--- while the leader has not assigned it one, 25 for a member the group
+--- does not know, 27 too for a generation it has moved on from (the
+--- member joins again under its id. Told 22, as it had been, a client
+--- throws its id away and joins as another, and the one it had been,
+--- silent now, was waited for: a group whose members started together had
+--- read nothing for a session's time, or for good), 22 for one it has
+--- never had
 fn _answer_sync_group[root, body]
     gid = _str_at[body, 0]
     at = _after_str[body, 0]
@@ -796,30 +1029,38 @@ fn _answer_sync_group[root, body]
         return concat[pack[-1, 2], _wbytes[sys.bytes['']]]
     if len[rows] eq 0
         return concat[pack[25, 2], _wbytes[sys.bytes['']]]
-    if generation ne _generation[rows]
+    if generation gt _generation[rows]
         return concat[pack[22, 2], _wbytes[sys.bytes['']]]
+    if generation lt _generation[rows]
+        return concat[pack[27, 2], _wbytes[sys.bytes['']]]
     present = _current[rows]
     own = present[present.member eq member]
-    mine = unbase64[str[own.assignment[0]]]
-    if count gt 0
-        out = _no_rows_yet[]
+    mine = str[own.assignment[0]]
+    if str[own.leader[0]] eq member and (count gt 0 or len[mine] eq 0)
+        given = map[]
         for i in range[count]
             who = _str_at[body, at]
             at = _after_str[body, at]
-            given = _bytes_at[body, at]
+            given = set[given, who, base64[_bytes_at[body, at]]]
             at = _after_bytes[body, at]
+        out = _no_rows_yet[]
+        for i in range[len[present]]
+            who = str[present.member[i]]
+            part = '-'
+            if who in given
+                if len[given[who]] gt 0
+                    part = given[who]
             if who eq member
-                mine = given
-            known = present[present.member eq who]
-            if len[known] gt 0
-                out = frame.stack[[out, _member_row[gid, generation, who, member, str[known.protocol[0]], str[known.meta[0]], base64[given]]]]
-        if len[out] gt 0
-            wrote = _group_write[root, out]
-            if not wrote.ok
-                return concat[pack[-1, 2], _wbytes[sys.bytes['']]]
-    if len[mine] eq 0 and count eq 0
+                mine = part
+            out = frame.stack[[out, _member_row[gid, generation, who, member, str[present.protocol[i]], str[present.meta[i]], part]]]
+        wrote = _group_write[root, out]
+        if not wrote.ok
+            return concat[pack[-1, 2], _wbytes[sys.bytes['']]]
+    if len[mine] eq 0
         return concat[pack[27, 2], _wbytes[sys.bytes['']]]
-    return concat[pack[0, 2], _wbytes[mine]]
+    if mine eq '-'
+        return concat[pack[0, 2], _wbytes[sys.bytes['']]]
+    return concat[pack[0, 2], _wbytes[unbase64[mine]]]
 
 --- Heartbeat: the member's generation is the group's, or a rebalance is
 --- on (27); a member the group does not know is unknown (25)
@@ -963,12 +1204,13 @@ fn _answer_offset_fetch[root, body]
 
 --- a request answered: the response framed with the request's correlation
 --- id, or no bytes where the protocol says nothing goes back
-fn _answer[root, req, host, port]
-    api = unpack[req, 0, 2]
-    version = unpack[req, 2, 2]
-    correlation = unpack[req, 4, 4]
+fn _answer[root, asked, host, port]
+    api = unpack[asked, 0, 2]
+    version = unpack[asked, 2, 2]
+    correlation = unpack[asked, 4, 4]
     if _layout[api, version] eq '-'
         return error['api `api` version `version` is not one the door answers', 'kafka']
+    req = _named_join[asked]
     at = _after_str[req, 8]
     body = slice[req, at, len[req]]
     out = sys.bytes['']
@@ -1014,7 +1256,7 @@ fn _answer[root, req, host, port]
     payload = concat[pack[correlation, 4], out]
     return concat[pack[len[payload], 4], payload]
 
---- a connection, the fetch of its that waits for rows (no bytes where none
+--- a connection, the request of its that waits (no bytes where none
 --- does), and until when it waits
 struct Client [c, req, until]
 
@@ -1023,13 +1265,15 @@ struct Client [c, req, until]
 struct Turn [client, data, count, last]
 
 --- the whole requests a client has sent answered, in the order they came
---- (a broker answers in no other: those behind a fetch that waits wait
+--- (a broker answers in no other: those behind a request that waits wait
 --- with it), a thousand at most a turn. What is no request — cut short in
 --- its own size, of a size no request has, of an api the door does not
 --- answer — lets the client go
 fn _turn_of[root, k, host, port]
     got = doors.heard[k.c]
     if not got.ok
+        if len[k.req] gt 0
+            left = _walked_off[root, k.req]
         return error[got.reason, 'kafka']
     have = got.data
     parts = []
@@ -1053,15 +1297,22 @@ fn _turn_of[root, k, host, port]
                 break
             req = slice[have, at + 4, at + 4 + size]
             at = at + 4 + size
-            if not _whole[req]
+            --- (what the door does not answer is let go before it is read:
+            --- a fetch of a version it does not speak had been asked how long
+            --- it may wait, past its end, which ended the door)
+            if not _whole[req] or _layout[unpack[req, 0, 2], unpack[req, 2, 2]] eq '-'
                 last = true
                 break
+            req = _named_join[req]
             until = float[now[]] + _may_wait[req]
         --- a fetch with nothing to answer yet waits in the loop up to its
-        --- max_wait, as a broker lets a consumer wait
+        --- max_wait, as a broker lets a consumer wait, and a member for
+        --- the others of its group
         if float[now[]] lt until
-            if _fetch_waits[root, req]
+            if _waits[root, req]
                 break
+        else
+            late = _times_up[root, req]
         response = _answer[root, req, host, port]
         if not response.ok
             last = true
@@ -1350,9 +1601,11 @@ test two_members_share_a_group[]
     assert[unpack[j, 2, 4] eq 2]
     s = _asked[root, 14, 0, waits]
     assert[unpack[s, 0, 2] eq 0 and sys.text[_bytes_at[s, 2]] eq 'two']
-    --- an old generation's assignments are refused, not kept
+    --- an old generation's assignments are refused, not kept: the member
+    --- is to join again
     old = _asked[root, 14, 0, concat[[_wstr['g'], pack[1, 4], _wstr['a'], _array[1, concat[_wstr['a'], _wbytes[sys.bytes['old']]]]]]]
-    assert[unpack[old, 0, 2] eq 22]
+    assert[unpack[old, 0, 2] eq 27 and unpack[_asked[root, 14, 0, concat[[_wstr['g'], pack[9, 4], _wstr['a'], pack[0, 4]]]], 0, 2] eq 22]
+    assert[sys.text[_bytes_at[_asked[root, 14, 0, waits], 2]] eq 'two']
     --- a group of no name is a group as any other: a member of no name
     --- was written beside its first
     j = _asked[root, 11, 1, _joining['', 'c', 30000, 't']]
@@ -1373,6 +1626,134 @@ test a_silent_member_is_let_go[]
     s = _asked[root, 14, 0, concat[[_wstr['g'], pack[generation, 4], _wstr['new'], _array[1, concat[_wstr['new'], _wbytes[sys.bytes['mine']]]]]]]
     assert[unpack[s, 0, 2] eq 0 and sys.text[_bytes_at[s, 2]] eq 'mine']
     assert[unpack[_asked[root, 12, 0, concat[[_wstr['g'], pack[1, 4], _wstr['dead']]]], 0, 2] eq 25]
+    gone = rm[root]
+
+--- a member's request to sync, with the parts it assigns (none for one
+--- that is not the leader)
+fn _syncing[gid, generation, member, whose, parts]
+    pieces = sys.bytes['']
+    for i in range[len[whose]]
+        pieces = concat[pieces, concat[_wstr[whose[i]], _wbytes[sys.bytes[parts[i]]]]]
+    return concat[[_wstr[gid], pack[generation, 4], _wstr[member], _array[len[whose], pieces]]]
+
+--- a rebalance is over when every member has joined: until then no request
+--- to join is answered, so no topic is another's to read while its reader
+--- still reads it; a follower's sync waits for the leader's; a member that
+--- does not come in time, or whose connection is closed as it waits, is
+--- let go, and the rest go on without it
+test a_rebalance_waits_for_its_members[]
+    root = _scratch['kafka-test-rebalance']
+    nobody = slice[['x'], 0, 0]
+    a_joins = _unframed[_request[11, 1, 1, _joining['g', 'a', 30000, 't']]]
+    b_joins = _unframed[_request[11, 1, 1, _joining['g', 'b', 30000, 't']]]
+    --- (one with no id is given one before it waits, the same at every turn)
+    c_joins = _named_join[_unframed[_request[11, 1, 1, _joining['g', '', 30000, 't']]]]
+    assert[c_joins eq _named_join[c_joins] and _whole[c_joins] and _may_wait[c_joins] eq 60.0]
+    assert[_may_wait[_unframed[_request[11, 0, 1, concat[[_wstr['g'], pack[9000, 4], _wstr['a'], _wstr['consumer'], pack[0, 4]]]]]] eq 9.0]
+    --- the first member has nobody to wait for
+    assert[not _waits[root, a_joins] and unpack[_asked[root, 11, 1, _joining['g', 'a', 30000, 't']], 2, 4] eq 1]
+    s = _asked[root, 14, 0, _syncing['g', 1, 'a', ['a'], ['all']]]
+    assert[unpack[s, 0, 2] eq 0]
+    --- two more wait for it, whichever comes in between, and are answered
+    --- once it has joined again, all of them in one generation
+    assert[_waits[root, b_joins] and _waits[root, c_joins] and _waits[root, b_joins]]
+    assert[unpack[_asked[root, 12, 0, concat[[_wstr['g'], pack[1, 4], _wstr['a']]]], 0, 2] eq 27]
+    assert[not _waits[root, a_joins] and not _waits[root, b_joins] and not _waits[root, c_joins]]
+    joined = _body[_answer[root, a_joins, '127.0.0.1', 9092]]
+    assert[unpack[joined, 2, 4] eq 3 and unpack[joined, _after_str[joined, _after_str[joined, _after_str[joined, 6]]], 4] eq 3]
+    others = _body[_answer[root, b_joins, '127.0.0.1', 9092]]
+    assert[unpack[others, 2, 4] eq 3]
+    others = _body[_answer[root, c_joins, '127.0.0.1', 9092]]
+    assert[unpack[others, 2, 4] eq 3]
+    --- a follower waits for the leader's word
+    b_syncs = _unframed[_request[14, 0, 1, _syncing['g', 3, 'b', nobody, nobody]]]
+    assert[_waits[root, b_syncs] and _may_wait[b_syncs] eq 5.0]
+    a_syncs = _unframed[_request[14, 0, 1, _syncing['g', 3, 'a', ['a', 'b'], ['one', 'two']]]]
+    assert[not _waits[root, a_syncs]]
+    s = _body[_answer[root, a_syncs, '127.0.0.1', 9092]]
+    assert[unpack[s, 0, 2] eq 0 and not _waits[root, b_syncs]]
+    s = _body[_answer[root, b_syncs, '127.0.0.1', 9092]]
+    assert[unpack[s, 0, 2] eq 0 and sys.text[_bytes_at[s, 2]] eq 'two']
+    --- a leader that joins again once it has assigned opens a generation
+    assert[_waits[root, a_joins] and unpack[_asked[root, 12, 0, concat[[_wstr['g'], pack[3, 4], _wstr['b']]]], 0, 2] eq 27]
+    --- the others do not come: it goes on alone, and they are strangers
+    assert[_times_up[root, a_joins] eq 2 and not _waits[root, a_joins]]
+    joined = _body[_answer[root, a_joins, '127.0.0.1', 9092]]
+    assert[unpack[joined, _after_str[joined, _after_str[joined, _after_str[joined, 6]]], 4] eq 1]
+    assert[unpack[_asked[root, 12, 0, concat[[_wstr['g'], pack[3, 4], _wstr['b']]]], 0, 2] eq 25]
+    --- one that waits and is gone is waited for no more
+    assert[_waits[root, b_joins] and _walked_off[root, b_joins] eq 1 and not _waits[root, a_joins]]
+    joined = _body[_answer[root, a_joins, '127.0.0.1', 9092]]
+    assert[unpack[joined, _after_str[joined, _after_str[joined, _after_str[joined, 6]]], 4] eq 1]
+    gone = rm[root]
+
+--- a member's request to join that names the ways it knows of sharing the
+--- topics, each with its own name as what it says to the leader
+fn _joining_by[gid, member, ways]
+    pieces = sys.bytes['']
+    for way in ways
+        pieces = concat[pieces, concat[_wstr[way], _wbytes[sys.bytes['`member` by `way`']]]]
+    return concat[[_wstr[gid], pack[30000, 4], pack[60000, 4], _wstr[member], _wstr['consumer'], _array[len[ways], pieces]]]
+
+--- a group shares its topics in one way, which every member knows, and
+--- the leader hears what each says to that way (each member had been told
+--- the first of its own); a member that knows none of the others' is
+--- refused, and the group goes on (it had been let in, and the others
+--- out); a member the leader leaves out of its word has an empty part (it
+--- had been told to join again for ever)
+test a_group_shares_in_one_way[]
+    root = _scratch['kafka-test-ways']
+    nobody = slice[['x'], 0, 0]
+    j = _asked[root, 11, 1, _joining_by['g', 'a', ['range', 'sticky', 'roundrobin']]]
+    assert[_str_at[j, 6] eq 'range' and _str_at[j, 13] eq 'a']
+    b_joins = _unframed[_request[11, 1, 1, _joining_by['g', 'b', ['own', 'roundrobin', 'sticky']]]]
+    assert[_waits[root, b_joins]]
+    s = _asked[root, 14, 0, _syncing['g', 1, 'a', ['a'], ['all']]]
+    assert[unpack[s, 0, 2] eq 27]
+    for who in ['a', 'b']
+        ways = ['range', 'sticky', 'roundrobin']
+        if who eq 'b'
+            ways = ['own', 'roundrobin', 'sticky']
+        j = _asked[root, 11, 1, _joining_by['g', who, ways]]
+        assert[unpack[j, 0, 2] eq 0 and unpack[j, 2, 4] eq 2 and _str_at[j, 6] eq 'sticky']
+        at = _after_str[j, _after_str[j, _after_str[j, 6]]]
+        assert[unpack[j, at, 4] eq 2 and _str_at[j, at + 4] eq 'a']
+        at = _after_str[j, at + 4]
+        assert[sys.text[_bytes_at[j, at]] eq 'a by sticky']
+        at = _after_bytes[j, at]
+        assert[_str_at[j, at] eq 'b' and sys.text[_bytes_at[j, _after_str[j, at]]] eq 'b by sticky']
+    --- the leader names itself alone: the other's part is empty, and it has
+    --- one, now and when it asks again
+    s = _asked[root, 14, 0, _syncing['g', 2, 'a', ['a'], ['all']]]
+    assert[unpack[s, 0, 2] eq 0 and sys.text[_bytes_at[s, 2]] eq 'all']
+    for i in range[2]
+        s = _asked[root, 14, 0, _syncing['g', 2, 'b', nobody, nobody]]
+        assert[len[s] eq 6 and unpack[s, 0, 2] eq 0 and unpack[s, 2, 4] eq 0]
+    --- one that knows none of the ways, or names none
+    for ways in [['own', 'other'], nobody]
+        c_joins = _unframed[_request[11, 1, 1, _joining_by['g', 'c', ways]]]
+        assert[not _waits[root, c_joins] and _times_up[root, c_joins] eq 0]
+        j = _body[_answer[root, c_joins, '127.0.0.1', 9092]]
+        assert[unpack[j, 0, 2] eq 23 and unpack[j, 2, 4] eq -1]
+    for who in ['a', 'b']
+        assert[unpack[_asked[root, 12, 0, concat[[_wstr['g'], pack[2, 4], _wstr[who]]]], 0, 2] eq 0]
+    assert[unpack[_asked[root, 12, 0, concat[[_wstr['g'], pack[2, 4], _wstr['c']]]], 0, 2] eq 25]
+    --- a leader that names nobody at all has an empty part too
+    j = _asked[root, 11, 1, _joining['h', 'one', 30000, 't']]
+    s = _asked[root, 14, 0, _syncing['h', 1, 'one', nobody, nobody]]
+    assert[len[s] eq 6 and unpack[s, 0, 2] eq 0]
+    --- a row an earlier Magpie wrote, its first way's words alone, is read
+    --- as it was, and a change of the group's rows that another program
+    --- made is seen
+    old = _member_row['old', 7, 'x', 'x', 'range', base64[sys.bytes['words']], base64[sys.bytes['part']]]
+    wrote = magpie.batch['`root`/_groups', old]
+    assert[unpack[_asked[root, 12, 0, concat[[_wstr['old'], pack[7, 4], _wstr['x']]]], 0, 2] eq 0]
+    j = _asked[root, 11, 1, _joining_by['old', 'y', ['sticky']]]
+    assert[unpack[j, 0, 2] eq 23]
+    y_joins = _unframed[_request[11, 1, 1, _joining_by['old', 'y', ['sticky', 'range']]]]
+    assert[_waits[root, y_joins] and unpack[_asked[root, 12, 0, concat[[_wstr['old'], pack[7, 4], _wstr['x']]]], 0, 2] eq 27]
+    wrote = magpie.batch['`root`/_groups', _member_row['old', -1, 'x', '', '', '', '']]
+    assert[not _waits[root, y_joins] and unpack[_asked[root, 12, 0, concat[[_wstr['old'], pack[7, 4], _wstr['x']]]], 0, 2] eq 25]
     gone = rm[root]
 
 --- the door's own logs are folded as they grow: a commit is a file
