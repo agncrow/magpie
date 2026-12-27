@@ -1,7 +1,9 @@
 --- The fifth reference app: a page over a log (`use magpie`). Orders land
 --- as batches — the form writes one — and the page reads the table the
 --- log holds, a search over the notes and the log's figures, each a
---- derivation that follows the writes. From its folder, `crow run main.co`
+--- derivation that follows the writes. An order takes the next id by a
+--- `commit`, so of two pages that add one at once the second is told so
+--- and adds again. From its folder, `crow run main.co`
 --- serves it on port 3600; `crow test --served magpie` from the repository
 --- root drives it in both modes.
 use web, ui, frame, magpie
@@ -36,7 +38,8 @@ fn add[]
     if not h.ok
         notice[h.reason]
         return
-    wrote = magpie.batch['orders', frame.new[id = [h + 2], item = [new_item], note = [new_note]], by = ['id']]
+    next_id = h + 2
+    wrote = magpie.commit['orders', frame.new[id = [next_id], item = [new_item], note = [new_note]], seen = h, columns = ['id'], equal = ['`next_id`']]
     if not wrote.ok
         notice[wrote.reason]
         return
