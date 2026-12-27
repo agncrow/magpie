@@ -66,27 +66,87 @@ fn history[g, from = 0, upto = -1, columns = []]
 --- features taken from each group (every column the labels lack, when
 --- none is named). The labels carry a column named as each group's
 --- time column; `upto` is the position the set is as of (-1 is now), so
---- a dataset a position names comes out the same at every run
+--- a dataset a position names comes out the same at every run. Of
+--- several groups, each gives the features named that it holds; an
+--- error value of kind `'features'` where none holds one named, or
+--- where two hold one of a name, since a set has one column of a name
 fn training[labels, groups, columns = [], upto = -1]
-    acc = labels
+    if len[groups] eq 1
+        only = magpie.prior[groups[0].dir, labels, columns, upto]
+        if not only.ok
+            return error[only.reason, 'features']
+        return only
+    --- (the groups' features sorted out before any is joined: every name
+    --- had been asked of every group, which refused a set naming the
+    --- features of two, and a feature of the second named as one of the
+    --- first took its place or was left out, unsaid)
+    from = map[]
+    taken = []
     for g in groups
-        joined = magpie.prior[g.dir, acc, columns, upto]
-        if not joined.ok
-            return error[joined.reason, 'features']
-        acc = joined
+        held = _held[g, labels]
+        if not held.ok
+            return error[held.reason, 'features']
+        mine = slice[['x'], 0, 0]
+        for c in held
+            asked = c in columns
+            if len[columns] eq 0
+                asked = c not in labels.columns
+            if asked
+                if c in from
+                    return error['two groups hold a feature \'`c`\', and a training set has one column of a name: the logs \'`from[c]`\' and \'`g.dir`\'', 'features']
+                from = set[from, c, g.dir]
+                mine = push[mine, c]
+        taken = push[taken, mine]
+    for c in columns
+        if c not in from
+            return error['no group holds a feature \'`c`\'', 'features']
+    acc = labels
+    for i in range[len[groups]]
+        --- (a group none of whose features is asked for is not joined:
+        --- asked for no column, it would bring them all)
+        if len[taken[i]] gt 0
+            joined = magpie.prior[groups[i].dir, acc, taken[i], upto]
+            if not joined.ok
+                return error[joined.reason, 'features']
+            acc = joined
     return acc
+
+--- a group's features: the columns of its log but its entity's, its
+--- time column and the position, as a join of no label answers them,
+--- which reads the files' footers alone (by a door's URL a join of one
+--- label: a request carries a row)
+fn _held[g, labels]
+    asked = push[g.entity, g.time]
+    for c in asked
+        if c not in labels.columns
+            return error['the labels lack the column \'`c`\' of the group at \'`g.dir`\'', 'features']
+    n = 0
+    if starts[g.dir, 'http://'] or starts[g.dir, 'https://']
+        n = 1
+    none = magpie.prior[g.dir, frame.head[select[labels, asked], n]]
+    if not none.ok
+        return error[none.reason, 'features']
+    out = slice[['x'], 0, 0]
+    for c in none.columns
+        if c not in asked
+            out = push[out, c]
+    return out
 
 --- the feature function `f` run over the source log in windows of
 --- `per` positions, from `from` up to `upto` (the source's last
 --- position with -1), each window's rows handed to `f` and what it
 --- answers appended to the group: the backfill. Answers how many
---- feature rows it wrote
+--- feature rows it wrote. A window of less than one position is refused:
+--- it had read the whole source, appended it, and begun again for ever
 fn backfill[g, source, f, from = 0, upto = -1, per = 100000]
+    if per lt 1
+        return error['a backfill reads windows of 1 position or more, not `per`', 'features']
     end_pos = upto
     if end_pos lt 0
         end_pos = magpie.head[source]
     written = 0
-    lo_pos = from
+    --- (positions begin at 0: a window that ends at -1 is every row's)
+    lo_pos = max[from, 0]
     while lo_pos lte end_pos
         hi_pos = lo_pos + per - 1
         if hi_pos gt end_pos
@@ -227,6 +287,9 @@ test a_backfill_and_a_stream_answer_the_same_rows[]
     assert[stream[live, src, _spend, 6, 0.05] eq 6]
     assert[backfill[back, src, _spend, 0, 2, 10] eq 3]
     assert[len[history[back]] eq 10]
+    --- a window of no positions, and one that begins before the first
+    assert[backfill[back, src, _spend, 0, 2, 0].reason eq 'a backfill reads windows of 1 position or more, not 0']
+    assert[backfill[back, src, _spend, -4, 2, 4] eq 3 and len[history[back]] eq 13]
     gone = rm[src]
     gone = rm[back.dir]
     gone = rm[live.dir]
@@ -246,6 +309,33 @@ test a_training_set_is_as_of_a_position[]
     assert[first.clicks[0] eq 1]
     assert[not first.clicks[1].ok]
     gone = rm[g.dir]
+
+--- two groups in one set: each gives the features named that it holds,
+--- every one of both when none is named; a name neither holds, or both
+--- hold, refused
+test a_training_set_of_two_groups[]
+    clicks = declare[_fresh['features-test-two-a'], ['user'], 'at']
+    items = declare[_fresh['features-test-two-b'], ['item'], 'at']
+    assert[append[clicks, frame.new[user = ['u1', 'u2'], at = [10, 15], clicks = [1, 5], seen = [7, 8]]] eq 0]
+    assert[append[items, frame.new[item = ['i1', 'i2'], at = [12, 30], price = [2.5, 3.5], seen = [1, 2]]] eq 0]
+    labels = frame.new[user = ['u1', 'u2'], item = ['i1', 'i2'], at = [20, 40], y = [1, 0]]
+    named = training[labels, [clicks, items], ['clicks', 'price']]
+    assert[named.columns eq ['user', 'item', 'at', 'y', 'clicks', 'price']]
+    assert[named.clicks eq [1, 5] and named.price eq [2.5, 3.5]]
+    one = training[labels, [clicks, items], ['price']]
+    assert[one.columns eq ['user', 'item', 'at', 'y', 'price']]
+    both = training[labels, [clicks, items], ['clicks', 'seen']]
+    assert[both.kind eq 'features' and 'two groups hold a feature' in both.reason]
+    assert['two groups hold a feature' in training[labels, [clicks, items]].reason]
+    neither = training[labels, [clicks, items], ['clicks', 'height']]
+    assert[neither.reason eq 'no group holds a feature \'height\'']
+    apart = training[training[labels, [clicks], ['clicks']], [items], ['price', 'seen']]
+    assert[apart.clicks eq [1, 5] and apart.seen eq [1, 2]]
+    --- labels of no rows: the features' columns all the same
+    blank = training[frame.head[labels, 0], [clicks], ['clicks']]
+    assert[blank.columns eq ['user', 'item', 'at', 'y', 'clicks'] and len[blank] eq 0]
+    gone = rm[clicks.dir]
+    gone = rm[items.dir]
 
 --- an embedding is a feature: written as a column of vectors, served
 --- by the online store, joined into a training set as of a moment, and

@@ -80,7 +80,10 @@ entity's columns and a moment in the groups' time column — against
 each group: beside each label, the group's newest row at or before the
 label's moment (by time, then by position; missing cells where none
 precedes), the labels' columns first. `columns` names the features
-taken from each group, every column the labels lack when none is named.
+taken, each from the group that holds it, every column the labels lack
+when none is named; a name no group holds, or two groups hold, is an
+error value of kind `'features'`, since a set has one column of a name
+(join the groups one at a time, naming the features of each).
 The labels carry a column named as each group's time column. It is
 Magpie's `prior` per group, read from each key's run in the key-sorted
 segments and the tail, the history never held as one frame. `upto` is
