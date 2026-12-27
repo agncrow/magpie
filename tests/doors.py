@@ -176,7 +176,7 @@ NO_REQUESTS = [
 ]
 
 DOOR = "use magpie\n\nserved = magpie.door['store', {port}]\nlog[served]\n"
-CLIENT = "use magpie\nuse frame\n\nd = 'http://127.0.0.1:{port}/orders'\nlog[magpie.head[d]]\nlog[magpie.batch[d, frame.new[id = [3], qty = [30]]]]\nlog[magpie.latest[d].qty]\nlog[magpie.lookup[d, ['id'], ['2'], ['qty']].qty]\nlog[magpie.latest[d, equal = ['3']].qty]\nlog[magpie.summary[d, [], ['qty'], ['sum']].qty_sum]\nlog[magpie.since[d, 1, 2].qty]\nlog[magpie.put[d, frame.new[id = [4], qty = [40]]]]\nlog[magpie.sync[d] gte 1]\nlog[len[magpie.merge[d]] gt 0]\nlog[magpie.batches[d].form]\nlog[magpie.lookup[d, ['nosuch'], ['1']].kind]\ne = 'http://127.0.0.1:{port}/notes'\nlog[magpie.batch[e, frame.new[id = [1, 2], note = ['red, green', 'the tables']], by = ['id'], stem = true]]\nlog[magpie.batch[e, frame.new[id = [1], note = ['blue']]]]\nlog[len[magpie.merge[e, every = true]] gt 0]\nlog[len[magpie.scan[e]]]\nlog[magpie.lookup[e, ['note'], ['red, green']].id]\nlog[magpie.search[e, 'note', ['red, green']].id]\nlog[magpie.search[e, 'note', ['table']].id]\n"
+CLIENT = "use magpie\nuse frame\n\nd = 'http://127.0.0.1:{port}/orders'\nlog[magpie.head[d]]\nlog[magpie.batch[d, frame.new[id = [3], qty = [30]]]]\nlog[magpie.latest[d].qty]\nlog[magpie.lookup[d, ['id'], ['2'], ['qty']].qty]\nlog[magpie.latest[d, equal = ['3']].qty]\nlog[magpie.summary[d, [], ['qty'], ['sum']].qty_sum]\nlog[magpie.since[d, 1, 2].qty]\nlog[magpie.put[d, frame.new[id = [4], qty = [40]]]]\nlog[magpie.sync[d] gte 1]\nlog[len[magpie.merge[d]] gt 0]\nlog[magpie.batches[d].form]\nlog[magpie.lookup[d, ['nosuch'], ['1']].kind]\ne = 'http://127.0.0.1:{port}/notes'\nlog[magpie.batch[e, frame.new[id = [1, 2], note = ['red, green', 'the tables']], by = ['id'], stem = true]]\nlog[magpie.batch[e, frame.new[id = [1], note = ['blue']]]]\nlog[len[magpie.merge[e, every = true]] gt 0]\nlog[len[magpie.scan[e]]]\nlog[magpie.lookup[e, ['note'], ['red, green']].id]\nlog[magpie.search[e, 'note', ['red, green']].id]\nlog[magpie.search[e, 'note', ['table']].id]\nfor none in [magpie.latest[e, equal = ['9']], magpie.lookup[e, ['note'], ['no such']], magpie.since[e, 90], magpie.search[e, 'note', ['nowhere']]]\n    log['`len[none]` `none.columns`']\n"
 
 
 def http_door(interpreted):
@@ -194,6 +194,8 @@ def http_door(interpreted):
         ]
         status, body = http(port, 'GET', '/orders/lookup?on=id&equal=2&columns=qty')
         got.append(status == 200 and '20' in body)
+        got.append(http(port, 'GET', '/orders/lookup?on=id&equal=9') == (200, '[]'))
+        got.append(http(port, 'GET', '/orders/lookup?on=id&equal=9&empty=columns') == (200, '{"columns":[{"_pos":0,"id":0,"qty":0}]}'))
         got += [http(port, 'GET', t)[0] == 404 for t in ('/orders/nosuch', '/head', '/../orders/head')]
         if not all(got):
             return check(name, False, f'the plain client: {got}')
@@ -229,7 +231,7 @@ def http_door(interpreted):
         # a second program, through the verbs given the URL, in the other mode
         write(d, 'client.co', CLIENT.replace('{port}', str(port)))
         code, out, err = run(d, not interpreted, 'client.co')
-        want = "1\n2\n[10, 20, 30]\n[20]\n[30]\n[60]\n[20, 30]\n3\ntrue\ntrue\n['segment']\nmagpie\n0\n2\ntrue\n3\n[1]\n[1]\n[2]\n"
+        want = "1\n2\n[10, 20, 30]\n[20]\n[30]\n[60]\n[20, 30]\n3\ntrue\ntrue\n['segment']\nmagpie\n0\n2\ntrue\n3\n[1]\n[1]\n[2]\n0 ['_pos', 'id', 'note']\n0 ['_pos', 'id', 'note']\n0 []\n0 ['_pos', 'id', 'note', 'score']\n"
         check(name, out == want, f'the client printed {out!r}, wanted {want!r}: {err[-400:]}')
     finally:
         stop(door)
@@ -341,6 +343,42 @@ def counted(interpreted):
         shutil.rmtree(d, ignore_errors=True)
 
 
+FOLDS = "use magpie\nuse frame\n\nif args[][0] eq 'writer'\n    for i in range[60]\n        b = magpie.batch['log', frame.new[id = ['`i`'], what = ['batch'], n = [i]]]\n        if not b.ok\n            log['a batch: `b.reason`']\n    w = write['end', 'yes']\nelse\n    for i in range[20000]\n        if not exists['end']\n            m = magpie.merge['log']\n            if not m.ok\n                if 'while this one ran' not in m.reason\n                    log['a merge: `m.reason`']\n            sleep[1]\nlog['ended']\n"
+FOLDED = "use magpie\nuse frame\n\nrows = magpie.since['log', 0]\nlog[len[rows]]\nlog[sort[rows, '_pos']._pos eq range[61]]\nm = magpie.merge['log']\nlog[m.ok]\nb = magpie.batches['log']\nlog[len[b[b.form eq 'batch']]]\nlog[len[magpie.latest['log']]]\n"
+
+
+def folded(interpreted):
+    """Two processes that merge one log at once, over and over, while a
+    third writes it: every row is there at the end, and a merge is refused
+    for nothing but the other's. Each had removed the segment the other
+    had placed and not listed yet, and the log could be neither read nor
+    written after."""
+    name = f'two processes that merge one log at once lose none of its rows ({mode(interpreted)})'
+    d = fresh('folds')
+    try:
+        write(d, 'first.co', FIRST_ROW)
+        write(d, 'folds.co', FOLDS)
+        write(d, 'folded.co', FOLDED)
+        code, out, err = run(d, True, 'first.co')
+        if code != 0:
+            return check(name, False, f'the first row: {code} {out!r} {err[-400:]}')
+        command = args_of(True, 'folds.co')
+        if not interpreted:
+            made = subprocess.run([CROW, 'build', 'folds.co'], cwd=d, env=dict(os.environ, CROW_BUILD_PROFILE='dev'), capture_output=True, text=True)
+            if made.returncode != 0:
+                return check(name, False, f'the build: {made.returncode} {made.stderr[-600:]}')
+            command = [os.path.join(d, 'folds')]
+        parts = [subprocess.Popen(command + [who], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for who in ('writer', 'one', 'two')]
+        said = [(p.communicate(), p.returncode) for p in parts]
+        if any(code != 0 or out != 'ended\n' for (out, _), code in said):
+            return check(name, False, f'the writer and the two that merge: {said!r}'[:1200])
+        code, out, err = run(d, True, 'folded.co')
+        want = '61\ntrue\ntrue\n0\n61\n'
+        check(name, code == 0 and out == want, f'{code} {out!r}, wanted {want!r}: {err[-400:]}')
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 # ── a merge or a put ended at a cut ─────────────────────────────────
 
 CRASH = "use magpie\nuse frame\n\na = magpie.batch['log', frame.new[id = [1, 2], qty = [10, 20]], by = ['id']]\nb = magpie.batch['log', frame.new[id = [2, 3], qty = [25, 30]]]\nc = magpie.batch['log', frame.new[id = [1], qty = [15]]]\nlog[magpie.head['log']]\nm = magpie.merge['log']\nlog['merged: `m`']\n"
@@ -375,6 +413,43 @@ def cut_merge(interpreted, step):
         if code != 0 or out != want:
             return check(name, False, f'after the cut: {code} {out!r}, wanted {want!r}: {err[-400:]}')
         check(name, len(files_in(d, '.segment', '.batch')) == 2, f'one segment and the batch written after: {files_in(d, ".segment", ".batch")}')
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def cut_claim(interpreted):
+    """A process ended while it holds the claim on a log's manifest keeps
+    nobody from the log: the next merge finds it gone and goes on, two
+    seconds after. Where another program has its number since (this one's,
+    here), the claim counts until it is a minute old, and the merge waits
+    for that."""
+    name = f'a claim left by a process that is gone ({mode(interpreted)}) holds up no merge for good'
+    d = fresh('claim')
+    try:
+        write(d, 'first.co', CRASH.split('log[magpie.head')[0])
+        write(d, 'merges.co', "use magpie\n\nm = magpie.merge['log']\nlog[len[m] gt 0]\n")
+        write(d, 'after.co', AFTER_CRASH)
+        code, out, err = run(d, True, 'first.co')
+        if code != 0:
+            return check(name, False, f'the log: {code} {out!r} {err[-400:]}')
+        code, out, err = run(d, interpreted, 'merges.co', {'CROW_MAGPIE_CRASH': 'claimed'})
+        left = [n for n in files_in(d, '.part') if n.startswith('.changing.')]
+        if code != 3 or len(left) != 1:
+            return check(name, False, f'the cut ends the process with 3 and leaves its claim: {code} {left} {out!r} {err[-400:]}')
+        # the claim as it would stand where the number is this program's
+        # by now, 57 seconds old
+        machine = left[0][len('.changing.'):].rsplit('.', 3)[0]
+        ours = os.path.join(d, 'log', f'.changing.{machine}.01234567.{os.getpid()}.part')
+        shutil.copy(os.path.join(d, 'log', left[0]), ours)
+        os.utime(ours, (time.time() - 57, time.time() - 57))
+        began = time.time()
+        code, out, err = run(d, True, 'after.co')
+        took = time.time() - began
+        want = "['batch', 'batch', 'batch']\n[25, 30, 15]\n4\ntrue\n['segment']\n[25, 30, 15]\n[25]\n5\n"
+        if code != 0 or out != want:
+            return check(name, False, f'after the cut: {code} {out!r}, wanted {want!r}: {err[-400:]}')
+        left = files_in(d, '.part')
+        check(name, not any(n.startswith('.changing.') for n in left) and took < 40 and len(files_in(d, '.segment', '.batch')) == 2, f'the claims gone, and one segment and the batch written after: {left} {files_in(d, ".segment", ".batch")}, {took:.0f} s')
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -602,6 +677,8 @@ def checks():
         redis_door(interpreted)
         kafka_wire(interpreted)
         counted(interpreted)
+        folded(interpreted)
+        cut_claim(interpreted)
     cut_put(True)
     cut_put(False)
     for interpreted, step in ((True, 'placed'), (True, 'listed'), (False, 'placed'), (False, 'listed')):

@@ -964,26 +964,6 @@ fn prior[dir, f, columns = [], upto = -1]
         return error[got.reason, 'magpie']
     return got
 
---- the segment files of the directory that the manifest does not name:
---- what a crash left between placing a segment and switching the
---- manifest, or a merge's inputs it did not get to remove
-fn _unlisted[dir]
-    found = ls[dir]
-    if not found.ok
-        return []
-    segs = manifest.catalog_of[dir]
-    if not segs.ok
-        return []
-    names = []
-    for i in range[len[segs]]
-        names = push[names, segs.name[i]]
-    named = push[names, '']
-    gone = []
-    for n in found
-        if ends[n, '.segment'] and n not in names
-            gone = push[gone, '`dir`/`n`']
-    return gone
-
 --- the paths of the catalog's rows of one form
 fn _paths_of[rows]
     paths = []
@@ -1050,12 +1030,22 @@ fn merge[dir, every = false]
         return error[done.reason, 'magpie']
     return done.made
 
---- the merge, under the log's moves
+--- the merge, under the log's moves. Where another process merged the log
+--- meanwhile its files are listed again, and what is left is folded
 fn _merged[was, dir, every]
     made = _folded[dir, every]
+    tries = 0
+    while not made.ok and tries lt 9 and _outrun[made.reason]
+        tries = tries + 1
+        made = _folded[dir, every]
     if not made.ok
         return error[made.reason, 'magpie']
     return Folded[made, was.count]
+
+--- whether a merge was refused for another process's: a file it read was
+--- folded, a batch taken, its segment's name given or its segment removed
+fn _outrun[reason]
+    return _gone[reason] or 'another merge of ' in reason or 'it was written already' in reason
 
 --- the parts of files whose writer is gone — a process of this machine
 --- that runs no more, its part last written ten minutes ago or more
@@ -1126,12 +1116,14 @@ fn _folded[dir, every]
             named = chosen
             folded = merger.merge_files[dir, named, every]
             if not folded.ok
-                return error[folded.reason, 'magpie']
-            kept = sequencer.looked[dir]
-            for p in chosen
-                gone = rm[p]
-    for p in _unlisted[dir]
-        gone = rm[p]
+                --- (another process folded the level: it is looked at again)
+                if not _outrun[folded.reason]
+                    return error[folded.reason, 'magpie']
+            else
+                kept = sequencer.looked[dir]
+                for p in chosen
+                    gone = rm[p]
+    back = manifest.dropped[dir, slice[['x'], 0, 0]]
     for p in _left_parts[dir]
         gone = rm[p]
     return made
@@ -1689,8 +1681,7 @@ fn _followed[was, dir, c]
         for i in range[len[b]]
             if b.form[i] eq 'stale'
                 gone = rm[b.path[i]]
-    for p in _unlisted[dir]
-        gone = rm[p]
+    back = manifest.dropped[dir, slice[['x'], 0, 0]]
     for p in _left_parts[dir]
         gone = rm[p]
     forgotten = sequencer.forget_log[dir]
@@ -1869,9 +1860,34 @@ fn _closing[wire]
     return concat[[slice[wire, 0, at], sys.bytes['Connection: close'], slice[wire, at + len[kept], len[wire]]]]
 
 --- a frame as a response (a failure is answered by `_refusal`, as a
---- number's is)
-fn _framed[f]
-    return _http_reply[200, frame_json[f]]
+--- number's is). A frame of no rows is no records, which name no column:
+--- a request that says `empty=columns`, as Magpie's own do, is answered a
+--- row made up to show them, `{"columns":[{"id":0,"note":""}]}`
+fn _framed[f, q]
+    if len[f] gt 0 or len[f.columns] eq 0 or _param[q, 'empty'] ne 'columns'
+        return _http_reply[200, frame_json[f]]
+    shown = frame_json[_made_up[f]]
+    return _http_reply[200, '`_columns_head[]``shown`}']
+
+fn _columns_head[]
+    return '{"columns":'
+
+--- one row in the frame's columns, each cell the plainest of its kind
+fn _made_up[f]
+    s = fileformat.frame_shape[f]
+    one = frame.new[]
+    for i in range[len[s.names]]
+        name = s.names[i]
+        one.`name` = fileformat.plain_column[s.kinds[i], s.widths[i]]
+    return one
+
+--- the records of a door's answer, as JSON: its body, or the row made up
+--- to show the columns of a frame of no rows
+fn _records_said[body]
+    opening = _columns_head[]
+    if starts[body, opening]
+        return slice[body, len[opening], len[body] - 1]
+    return body
 
 --- a number as a response (a failure never reaches here: a call handed
 --- one is that failure, its body never run, so each verb's answer is
@@ -1921,27 +1937,27 @@ fn _http_answer[root, r]
         answered_since = since[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]
         if not answered_since.ok
             return _refusal[answered_since.reason]
-        return _framed[answered_since]
+        return _framed[answered_since, q]
     if verb eq 'scan'
         answered_scan = scan[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]
         if not answered_scan.ok
             return _refusal[answered_scan.reason]
-        return _framed[answered_scan]
+        return _framed[answered_scan, q]
     if verb eq 'latest'
         answered_latest = latest[dir, _param_int[q, 'upto', -1], _params[q, 'columns'], _param[q, 'lo'], _param[q, 'hi'], _params[q, 'equal']]
         if not answered_latest.ok
             return _refusal[answered_latest.reason]
-        return _framed[answered_latest]
+        return _framed[answered_latest, q]
     if verb eq 'lookup'
         answered_lookup = lookup[dir, _params[q, 'on'], _params[q, 'equal'], _params[q, 'columns']]
         if not answered_lookup.ok
             return _refusal[answered_lookup.reason]
-        return _framed[answered_lookup]
+        return _framed[answered_lookup, q]
     if verb eq 'search'
         answered_search = search[dir, _param[q, 'column'], _params[q, 'words'], _param_int[q, 'k', 10], _param_int[q, 'snippet', 0]]
         if not answered_search.ok
             return _refusal[answered_search.reason]
-        return _framed[answered_search]
+        return _framed[answered_search, q]
     if verb eq 'nearest'
         numbers = []
         for piece in _params[q, 'vector']
@@ -1949,22 +1965,22 @@ fn _http_answer[root, r]
         answered_nearest = nearest[dir, _param[q, 'column'], numbers, _param_int[q, 'k', 10]]
         if not answered_nearest.ok
             return _refusal[answered_nearest.reason]
-        return _framed[answered_nearest]
+        return _framed[answered_nearest, q]
     if verb eq 'summary'
         answered_summary = summary[dir, _params[q, 'by'], _params[q, 'of'], _params[q, 'how'], _params[q, 'on'], _params[q, 'ops'], _params[q, 'equal'], _param[q, 'lo'], _param[q, 'hi'], _param_int[q, 'upto', -1]]
         if not answered_summary.ok
             return _refusal[answered_summary.reason]
-        return _framed[answered_summary]
+        return _framed[answered_summary, q]
     if verb eq 'batches'
         answered_batches = batches[dir]
         if not answered_batches.ok
             return _refusal[answered_batches.reason]
-        return _framed[answered_batches]
+        return _framed[answered_batches, q]
     if verb eq 'metrics'
         answered_metrics = metrics[dir]
         if not answered_metrics.ok
             return _refusal[answered_metrics.reason]
-        return _framed[answered_metrics]
+        return _framed[answered_metrics, q]
     if meth ne 'POST'
         return _http_reply[404, encode[map[error = 'no such verb: `verb`']]]
     if verb eq 'put' or verb eq 'batch'
@@ -1996,7 +2012,7 @@ fn _http_answer[root, r]
         answered_prior = prior[dir, rows, _params[q, 'columns'], _param_int[q, 'upto', -1]]
         if not answered_prior.ok
             return _refusal[answered_prior.reason]
-        return _framed[answered_prior]
+        return _framed[answered_prior, q]
     if verb eq 'merge'
         made = merge[dir, every = _param_so[q, 'every']]
         if not made.ok
@@ -2092,12 +2108,20 @@ fn _door_said[r]
 
 --- a door asked by GET, its frame answered
 fn _asked[dir, verb, qs]
-    r = request['`dir`/`verb`?`qs`']
+    r = request['`dir`/`verb`?`qs`&empty=columns']
     if not r.ok
         return error[r.reason, 'magpie']
     if r.status ne 200
         return _door_said[r]
-    return frame_of_json[r.body]
+    f = frame_of_json[_records_said[r.body]]
+    if not f.ok
+        return error[f.reason, 'magpie']
+    --- (no rows, in the log's columns: it had come without them, and a
+    --- program that read one stopped, where the same verb of the log's
+    --- directory answers them)
+    if starts[r.body, _columns_head[]]
+        return frame.head[f, 0]
+    return f
 
 --- a door asked for a number by GET
 fn _asked_int[dir, verb, qs]
@@ -2125,12 +2149,17 @@ fn _sent_int[dir, verb, qs, f]
 
 --- a door sent rows by POST, the frame it answers
 fn _sent_frame[dir, verb, qs, f]
-    r = request['`dir`/`verb`?`qs`', 'POST', frame_json[f]]
+    r = request['`dir`/`verb`?`qs`&empty=columns', 'POST', frame_json[f]]
     if not r.ok
         return error[r.reason, 'magpie']
     if r.status ne 200
         return _door_said[r]
-    return frame_of_json[r.body]
+    heard = frame_of_json[_records_said[r.body]]
+    if not heard.ok
+        return error[heard.reason, 'magpie']
+    if starts[r.body, _columns_head[]]
+        return frame.head[heard, 0]
+    return heard
 
 --- a door asked by POST with no rows, the number it answers
 fn _posted_int[dir, verb]
@@ -2264,6 +2293,23 @@ test the_http_door_answers_the_verbs[]
     assert[_http_body[root, 'POST', '/orders/batch', 'x=1', posted] eq '2']
     assert[frame_of_json[_http_body[root, 'GET', '/orders/latest', 'x=1&equal=3', '']].qty eq [30]]
     assert[frame_of_json[_http_body[root, 'GET', '/orders/summary', 'upto=-1&of=qty&how=sum', '']].qty_sum eq [60]]
+    --- (no rows, and the columns they would have, where they are asked for)
+    assert[_http_body[root, 'GET', '/orders/latest', 'x=1&equal=9', ''] eq '[]']
+    none = _http_body[root, 'GET', '/orders/latest', 'x=1&equal=9&empty=columns', '']
+    assert[none eq '{"columns":[{"_pos":0,"id":0,"qty":0}]}']
+    heard = frame_of_json[_records_said[none]]
+    assert[heard.columns eq ['_pos', 'id', 'qty'] and _records_said['[]'] eq '[]']
+    assert[frame_of_json[_http_body[root, 'GET', '/orders/latest', 'x=1&equal=3&empty=columns', '']].qty eq [30]]
+    --- each column of the kind it has where there are rows
+    wide = frame.new[id = [1], x = [0.5], flag = [true], at = [now[]]]
+    odd = 'red, "green": 5 m'
+    wide.`odd` = ['a']
+    wide.e = [[1.0, 2.0, 3.0]]
+    shown = frame_of_json[frame_json[_made_up[wide[wide.id gt 1]]]]
+    full = frame_of_json[frame_json[wide]]
+    assert[len[shown] eq 1 and len[full.columns] eq 6 and shown.columns eq full.columns]
+    for name in full.columns
+        assert[cell_kind[shown.`name`] eq cell_kind[full.`name`]]
     assert[_http_status[root, 'GET', '/orders/nosuch', '', ''] eq 404]
     assert[_http_status[root, 'GET', '/orders', '', ''] eq 404]
     assert[_http_status[root, 'GET', '/../orders/head', '', ''] eq 404]

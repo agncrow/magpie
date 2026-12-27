@@ -20,7 +20,11 @@ gone = rm['ex_door']
 request's path names the log and the verb (`/orders/latest`,
 `/orders/lookup`, `/orders/search`, `/orders/summary`, …), the query its
 arguments, the body the rows of a `/orders/put` or `/orders/batch` as
-JSON records, and the answer a frame as JSON records. A program in
+JSON records, and the answer a frame as JSON records. An answer of no
+rows is an empty list. Where the request says `empty=columns`, as the
+verbs given a URL do, it is one row made up to show the columns
+(`{"columns":[{"id":0,"note":""}]}`), and the frame a program reads has
+the columns it would have with rows. A program in
 another process reaches a log through the same verbs given its URL —
 `latest['http://host:9000/orders']`, `batch['http://host:9000/orders',
 rows]` — and so does any HTTP client

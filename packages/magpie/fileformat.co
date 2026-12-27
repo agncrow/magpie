@@ -1225,26 +1225,35 @@ fn joined_shape[shapes, labels]
 --- `missing_column[kind, width, n]`: a column of `n` missing cells of the
 --- kind — vectors of the width, 1 where it is 0
 fn missing_column[kind, width, n]
-    gap = sys.bytes[shift[n + 7, -3]]
+    return _alike[kind, width, n, sys.bytes[shift[n + 7, -3]]]
+
+--- `plain_column[kind, width]`: a column of one cell, the plainest of its
+--- kind: `0`, `false`, `''`, the first moment of 1970, a vector of zeros
+fn plain_column[kind, width]
+    return _alike[kind, width, 1, push[sys.bytes[0], 1]]
+
+--- `n` cells of the kind, zeros and empty texts, those with a bit in
+--- `held` present and the rest missing
+fn _alike[kind, width, n, held]
     if kind eq 'int'
         zeros = []
         for i in range[n]
             zeros = push[zeros, 0]
-        return ints_column[zeros, gap]
+        return ints_column[zeros, held]
     if kind eq 'float'
         reals = []
         for i in range[n]
             reals = push[reals, 0.0]
-        return floats_column[reals, gap]
+        return floats_column[reals, held]
     if kind eq 'bool'
-        return bools_column[sys.bytes[shift[n + 7, -3]], n, gap]
+        return bools_column[sys.bytes[shift[n + 7, -3]], n, held]
     if kind eq 'moment'
         ms = []
         zones = []
         for i in range[n]
             ms = push[ms, 0]
             zones = push[zones, 0]
-        return moments_column[ms, zones, gap]
+        return moments_column[ms, zones, held]
     if kind eq 'vector'
         w = width
         if w lt 1
@@ -1252,11 +1261,11 @@ fn missing_column[kind, width, n]
         flat = []
         for i in range[n * w]
             flat = push[flat, 0.0]
-        return vectors_column[w, flat, gap]
+        return vectors_column[w, flat, held]
     cut_ends = []
     for i in range[n]
         cut_ends = push[cut_ends, 0]
-    return text_column[sys.bytes[0], cut_ends, gap]
+    return text_column[sys.bytes[0], cut_ends, held]
 
 --- an int column as floats, its missing cells kept
 fn _widened[col]
@@ -1744,6 +1753,11 @@ test frames_of_other_columns_stack_and_a_kind_conflict_is_refused[]
     wide = stacked[vs, ['gone', 'v']]
     assert[wide.ok and len[wide] eq 5 and vector_width[wide.e] eq 2]
     assert[byte[present_of[wide.e, 0, 5], 0] eq 24]
+    --- one plain cell of each kind, there and no missing one
+    for kind in ['int', 'float', 'bool', 'text', 'moment', 'vector']
+        one = plain_column[kind, 2]
+        assert[len[one] eq 1 and cell_kind[one] eq kind and holds_cells[one]]
+    assert[vector_width[plain_column['vector', 2]] eq 2 and vector_width[plain_column['vector', 0]] eq 1]
     w3 = frame.new[]
     w3.e = vectors_column[3, slice[concat[flat, flat], 0, 3], sys.bytes[0]]
     vs = push[vs, w3]

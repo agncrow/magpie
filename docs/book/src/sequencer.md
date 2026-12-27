@@ -52,4 +52,10 @@ log at once. One process writes a log, and any number read it. Where a
 second one writes it all the same, neither loses the other's rows: each
 has a sequencer of its own, which reads what the other flushed before it
 writes, and the rows of a `put` whose place the other took first move to
-the positions after it.
+the positions after it. Two processes may merge a log at once as well:
+one at a time changes the manifest, and the merge that finds its files
+folded by the other folds what is left. A merge refused all the same
+(`… while this one ran`, or `… there is its claim` after a minute and a
+half of waiting) has changed nothing: ask it again. One that is killed
+half-way blocks nobody, and the next merge removes what it left, so
+there is no file to delete by hand.

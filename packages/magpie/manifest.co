@@ -87,12 +87,23 @@ fn number_of[name]
     return int[stem]
 
 --- `part_named[name]`: the name a file of the log is written under before
---- it takes its own — this machine's name and this process's number in it,
---- so two processes writing one log never write one part (they had: a
---- flush's part was named by a count each process begins at 1, and one
---- could link the other's rows as its own)
+--- it takes its own — this machine's name, this process's mark and its
+--- number in it, so two processes writing one log never write one part
+--- (they had: a flush's part was named by a count each process begins at
+--- 1, and one could link the other's rows as its own)
 fn part_named[name]
-    return '.`name`.`machine[]`.`process[]`.part'
+    mark = revise['magpie.mark', Mark[''], _marked]
+    return '.`name`.`machine[]`.`mark.said`.`process[]`.part'
+
+--- a mark no other process has: its machine's name and its number may be
+--- another's too (two containers on the network of one machine have its
+--- name, and each is its own process 1)
+struct Mark [said]
+
+fn _marked[was]
+    if len[was.said] gt 0
+        return was
+    return Mark[slice[hash[random[16], 'sha256'], 0, 8]]
 
 --- `left_over[name]`: whether a file is a part whose writer is gone: named
 --- by this machine, by a process that runs no more (a crash between the
@@ -105,7 +116,8 @@ fn left_over[name]
     pid = int[pieces[len[pieces] - 1]]
     if not pid.ok
         return false
-    if not ends[stem, '.`machine[]`.`pid`']
+    mark = pieces[len[pieces] - 2]
+    if not ends[stem, '.`machine[]`.`mark`.`pid`']
         return false
     return not alive[pid]
 
@@ -245,6 +257,12 @@ fn listed_bytes[m]
 --- process's own, flushed, moved over `manifest`, the directory flushed:
 --- one atomic replacement; answers the manifest's path
 fn write_listed[dir, m]
+    return _written_listed[dir, m, '']
+
+--- the manifest written under this process's claim (its file's path, ''
+--- where none is held): given up where another process took the claim back
+--- meanwhile, as it does with one that stood too long
+fn _written_listed[dir, m, claim]
     made = listed_bytes[m]
     if not made.ok
         return error[made.reason, 'magpie']
@@ -259,6 +277,9 @@ fn write_listed[dir, m]
     if not synced.ok
         removed = rm[part]
         return error['magpie: cannot flush the manifest of \'`dir`\': `synced.reason`', 'magpie']
+    if len[claim] gt 0 and not exists[claim]
+        removed = rm[part]
+        return error['batch: another process changed the manifest of \'`dir`\' while this one did', 'magpie']
     placed = move[part, path]
     if not placed.ok
         removed = rm[part]
@@ -295,6 +316,97 @@ fn same_names[a, b]
 fn _change_of[dir]
     return 'magpie.manifest`canonical[dir]`'
 
+--- this process's claim on the log's manifest, which one process at a
+--- time reads, changes and writes: an empty file (which a full disk still
+--- takes) that stands for the moment of the change. A process writes its
+--- claim first and looks for another's after, so of two that begin at once
+--- each sees the other's: the one whose claim sorts first keeps it and
+--- waits for the other's to go, and that one takes its own back and asks
+--- again, every 5 ms for `most` rounds. Answers the claim's path, to be
+--- removed once the change is made. (Two processes that merged one log at
+--- once had each read the manifest the other was about to write, and each
+--- had removed the other's segment for one a crash left: the log could not
+--- be read any more)
+fn _claimed[dir, most]
+    mine = part_named['changing']
+    path = '`dir`/`mine`'
+    asked = 0
+    theirs = ''
+    while asked lt most
+        made = store[path, sys.bytes['']]
+        if not made.ok
+            return error['magpie: cannot write \'`path`\': `made.reason`', 'magpie']
+        found = _claim_of_another[dir, mine]
+        if not found.ok
+            back = rm[path]
+            return error[found.reason, 'magpie']
+        theirs = found
+        if len[theirs] eq 0
+            cut = crash_at['claimed']
+            return path
+        if theirs lt mine
+            back = rm[path]
+        asked = asked + 1
+        sleep[5]
+    back = rm[path]
+    return error['batch: another process changes the manifest of \'`dir`\': \'`theirs`\' there is its claim', 'magpie']
+
+--- how often a claim is asked for: for a minute and a half, past the
+--- minute a claim is believed for, so one that a process left behind keeps
+--- no other from the log
+fn _claim_rounds[]
+    return 18000
+
+--- the first of the claims other processes hold on the manifest, '' for
+--- none; one that counts no more is removed, which its process, where it
+--- was only held up, finds before it writes
+fn _claim_of_another[dir, mine]
+    found = ls[dir]
+    if not found.ok
+        return error['batch: cannot read \'`dir`\': `found.reason`', 'magpie']
+    lowest = ''
+    for name in found
+        if starts[name, '.changing.'] and ends[name, '.part'] and name ne mine
+            if not _stands[name, _older['`dir`/`name`', '`dir`/`mine`']]
+                back = rm['`dir`/`name`']
+            else
+                if len[lowest] eq 0 or name lt lowest
+                    lowest = name
+    return lowest
+
+--- how many seconds older one claim is than this process's own, just
+--- written: both by the disk's clock, which may be another machine's; 0
+--- where one of them is gone by now, so it is looked at again
+fn _older[path, own]
+    theirs_at = modified[path]
+    own_at = modified[own]
+    if not theirs_at.ok or not own_at.ok
+        return 0.0
+    return float[own_at] - float[theirs_at]
+
+--- whether a claim of that age, in seconds, counts: for a minute, where a
+--- change takes milliseconds (the process that left it may have been
+--- another machine's, or its number be another program's by now); for two
+--- seconds where its process is gone from this machine, since another
+--- user's cannot be told from one that is; and not where it is of a minute
+--- to come, as one is whose clock was set back since
+fn _stands[name, age]
+    if age lt -60.0
+        return false
+    if left_over[name]
+        return age lt 2.0
+    return age lt 60.0
+
+--- `crash_at[step]`: the crash harness's cut: the process ends here where
+--- `CROW_MAGPIE_CRASH` names this step — a merge's `placed` (its segments
+--- placed, the manifest not switched) and `listed` (switched, the inputs
+--- not removed), a manifest's change `claimed` and not made
+fn crash_at[step]
+    asked = env['CROW_MAGPIE_CRASH', '']
+    if asked eq step or asked eq '`step`:1'
+        exit[3]
+    return step
+
 --- `declare[dir, keyed, names, texts]`: the log's manifest written with
 --- its keys and its notes — the first write of a log, or new notes for
 --- one (a note given again is replaced, one not given kept); answers the
@@ -308,10 +420,20 @@ fn declare[dir, keyed, names, texts]
     notes = slice[push[texts, ''], 0, len[texts]]
     return revise[_change_of[said], unlisted[], _declared, said, by, noting, notes]
 
---- the declaration, under the manifest's name (`was` what the last change
---- wrote, which the file is read for again: another process may have
---- written it since)
+--- the declaration, under the manifest's name and this process's claim
+--- (`was` what the last change wrote, which the file is read for again:
+--- another process may have written it since)
 fn _declared[was, dir, keyed, names, texts]
+    claim = _claimed[dir, _claim_rounds[]]
+    if not claim.ok
+        return error[claim.reason, 'magpie']
+    m = _with_declared[dir, keyed, names, texts, claim]
+    back = rm[claim]
+    if not m.ok
+        return error[m.reason, 'magpie']
+    return m
+
+fn _with_declared[dir, keyed, names, texts, claim]
     have = listed[dir]
     if not have.ok
         return error[have.reason, 'magpie']
@@ -320,7 +442,7 @@ fn _declared[was, dir, keyed, names, texts]
     m = Listed[keyed, have.note_names, have.note_texts, have.segments, true]
     for i in range[len[names]]
         m = with_note[m, names[i], texts[i]]
-    placed = write_listed[dir, m]
+    placed = _written_listed[dir, m, claim]
     if not placed.ok
         return error[placed.reason, 'magpie']
     return m
@@ -330,7 +452,9 @@ fn _declared[was, dir, keyed, names, texts]
 --- their first positions — of the manifest as it is now, not as it was
 --- when the merge began: what was declared while it ran stays. Refused
 --- where another merge took one of the inputs meanwhile (a segment listed
---- no more, a batch another segment covers): its rows would be held twice
+--- no more, a batch another segment covers), whose rows would be held
+--- twice, or removed one of the fresh segments, not listed yet, as one a
+--- crash left
 fn replaced[dir, inputs, fresh]
     said = '`dir`'
     --- (the names as a list of text and the segments as a frame, as
@@ -340,6 +464,16 @@ fn replaced[dir, inputs, fresh]
     return revise[_change_of[said], unlisted[], _replaced, said, names, rows]
 
 fn _replaced[was, dir, inputs, fresh]
+    claim = _claimed[dir, _claim_rounds[]]
+    if not claim.ok
+        return error[claim.reason, 'magpie']
+    m = _with_replaced[dir, inputs, fresh, claim]
+    back = rm[claim]
+    if not m.ok
+        return error[m.reason, 'magpie']
+    return m
+
+fn _with_replaced[dir, inputs, fresh, claim]
     m = listed[dir]
     if not m.ok
         return error[m.reason, 'magpie']
@@ -354,6 +488,9 @@ fn _replaced[was, dir, inputs, fresh]
                 there = true
         if (n lt 0 and not there) or (n gte 0 and there)
             return error['batch: another merge of \'`dir`\' took \'`name`\' while this one ran', 'magpie']
+    for i in range[len[fresh]]
+        if not _there_yet['`dir`/`fresh.name[i]`', fresh.bytes[i], fresh.rows[i], fresh.first[i], fresh.last[i]]
+            return error['batch: another merge of \'`dir`\' removed \'`fresh.name[i]`\' while this one ran', 'magpie']
     kept = had
     if len[had] gt 0
         stays = slice[[true], 0, 0]
@@ -364,10 +501,55 @@ fn _replaced[was, dir, inputs, fresh]
     both = push[both, kept]
     both = push[both, fresh]
     now_listed = with_segments[m, sort[frame.stack[both], ['first', 'name']]]
-    placed = write_listed[dir, now_listed]
+    placed = _written_listed[dir, now_listed, claim]
     if not placed.ok
         return error[placed.reason, 'magpie']
     return now_listed
+
+--- whether the segment at the path is the one a merge placed there: once
+--- it is removed its name may be given to another's
+fn _there_yet[path, size, rows, first, last]
+    there = filesize[path]
+    if not there.ok
+        return false
+    if there ne size
+        return false
+    r = fileformat.opened[path]
+    if not r.ok
+        return false
+    return r.footer.rows eq rows and r.footer.first eq first and r.footer.last eq last
+
+--- `dropped[dir, names]`: the segment files the manifest does not name
+--- removed — of `names`, or every one where it is empty: what a merge that
+--- was refused had placed, or what a crash left between placing a segment
+--- and switching the manifest, or between the switch and the removal of
+--- its inputs. Done as a change of the manifest is, so no segment goes
+--- between another merge's look at it and its listing
+fn dropped[dir, names]
+    said = '`dir`'
+    asked = slice[push[names, ''], 0, len[names]]
+    return revise[_change_of[said], unlisted[], _dropped, said, asked]
+
+fn _dropped[was, dir, names]
+    claim = _claimed[dir, _claim_rounds[]]
+    if not claim.ok
+        return error[claim.reason, 'magpie']
+    m = listed[dir]
+    found = ls[dir]
+    if m.ok and found.ok
+        held = slice[['x'], 0, 0]
+        for i in range[len[m.segments]]
+            held = push[held, m.segments.name[i]]
+        for name in found
+            if ends[name, '.segment'] and name not in held and (len[names] eq 0 or name in names)
+                --- (held up for a minute here, this process may have lost
+                --- its claim, and the segment been listed since)
+                if exists[claim]
+                    removed = rm['`dir`/`name`']
+    back = rm[claim]
+    if not m.ok
+        return error[m.reason, 'magpie']
+    return m
 
 --- `catalog_of[dir]`: the manifest's segments as a frame — `name`,
 --- `level`, `number`, `high`, `first`, `last`, `rows`, `bytes`, `ranges`
@@ -431,9 +613,25 @@ test a_merges_switch_keeps_what_was_declared[]
     began = declare[dir, ['id'], nothing, nothing]
     timed = declare[dir, ['id'], ['time'], ['at']]
     texts = frame.new[name = ['S000000000000.segment'], ranges = ['']]
-    fresh = _segments_of[texts.name, push[[], 1], push[[], 0], push[[], 3], push[[], 0], push[[], 9], push[[], 10], push[[], 100], texts.ranges]
-    switched = replaced[dir, ['000000000000.batch', '000000000003.batch'], fresh]
+    held = fileformat.file_of[frame.new[id = [5, 7], _pos = [0, 9]], 2, 0, 9, ['id'], nothing, nothing, false]
+    fresh = _segments_of[texts.name, push[[], 1], push[[], 0], push[[], 3], push[[], 0], push[[], 9], push[[], 2], push[[], len[held]], texts.ranges]
+    --- a segment that is not there is not listed, nor one of its name that
+    --- another merge placed since
+    inputs = ['000000000000.batch', '000000000003.batch']
+    path = '`dir`/S000000000000.segment'
+    assert['another merge of \'`dir`\' removed \'S000000000000.segment\'' in replaced[dir, inputs, fresh].reason]
+    anothers = store[path, fileformat.file_of[frame.new[id = [5, 7], _pos = [0, 8]], 2, 0, 8, ['id'], nothing, nothing, false]]
+    assert[filesize[path] eq len[held] and 'removed' in replaced[dir, inputs, fresh].reason and len[listed[dir].segments] eq 0]
+    wrote = store[path, held]
+    switched = replaced[dir, inputs, fresh]
     assert[switched.ok]
+    --- what the manifest names is not dropped, and of the rest what is named
+    for name in ['S000000000001.segment', 'S000000000002.segment', 'S000000000003.segment']
+        wrote = store['`dir`/`name`', held]
+    some = dropped[dir, ['S000000000000.segment', 'S000000000002.segment']]
+    assert[some.ok and exists[path] and exists['`dir`/S000000000001.segment'] and not exists['`dir`/S000000000002.segment']]
+    rest = dropped[dir, nothing]
+    assert[rest.ok and exists[path] and not exists['`dir`/S000000000001.segment'] and not exists['`dir`/S000000000003.segment']]
     m = listed[dir]
     assert[len[m.segments] eq 1 and note_of[m, 'time'] eq 'at' and note_of[began, 'time'] eq '']
     assert['another merge of' in replaced[dir, ['000000000002.batch'], fresh].reason]
@@ -447,10 +645,51 @@ test a_merges_switch_keeps_what_was_declared[]
 --- name, and the part is a leftover once that writer is gone, no sooner
 test a_part_names_its_writer[]
     part = part_named['manifest']
-    assert[part eq '.manifest.`machine[]`.`process[]`.part' and not left_over[part]]
-    assert[left_over['.S000000000003.segment.`machine[]`.999999999.part']]
-    for name in ['.manifest.elsewhere.999999999.part', '.manifest.part', '.part', '', 'manifest', '000000000001.batch']
+    assert[starts[part, '.manifest.`machine[]`.'] and ends[part, '.`process[]`.part'] and not left_over[part]]
+    --- (one mark for every part of the process)
+    other = part_named['S000000000003.segment']
+    assert[len[part] eq len['.manifest.`machine[]`..`process[]`.part'] + 8 and slice[other, 22, len[other]] eq slice[part, 9, len[part]]]
+    assert[left_over['.S000000000003.segment.`machine[]`.01234567.999999999.part']]
+    for name in ['.manifest.elsewhere.01234567.999999999.part', '.manifest.part', '.part', '.1.part', '', 'manifest', '000000000001.batch']
         assert[not left_over[name]]
+
+--- the manifest is claimed by one process at a time, and a claim that a
+--- process left behind keeps no other from it
+test a_manifest_is_claimed_for_a_change[]
+    dir = 'target/crow_manifest_d'
+    if exists[dir]
+        removed = rm[dir]
+    made = mkdir[dir]
+    mine = part_named['changing']
+    claim = _claimed[dir, 1]
+    assert[claim eq '`dir`/`mine`' and exists[claim]]
+    --- (this process's own is no other's: its threads take turns before)
+    assert[_claimed[dir, 1].ok]
+    --- another's, whether it sorts before this one's or after: refused, and
+    --- no claim of this process's kept
+    for other in ['.changing.!.1.part', '.changing.~.1.part']
+        theirs = store['`dir`/`other`', sys.bytes['']]
+        asked = _claimed[dir, 3]
+        assert[not asked.ok and 'another process changes the manifest of \'`dir`\'' in asked.reason and other in asked.reason]
+        assert[not exists[claim] and exists['`dir`/`other`']]
+        removed = rm['`dir`/`other`']
+    --- one whose process is gone counts for two seconds and is removed
+    --- then, and any other after a minute, whatever program has its number
+    dead = '.changing.`machine[]`.01234567.999999999.part'
+    theirs = store['`dir`/`dead`', sys.bytes['']]
+    assert[not _claimed[dir, 1].ok and _claimed[dir, 2000].ok and not exists['`dir`/`dead`']]
+    assert[_stands[dead, 1.9] and not _stands[dead, 2.1]]
+    assert[_stands[mine, 59.0] and not _stands[mine, 61.0] and _stands['.changing.elsewhere.01234567.1.part', 59.0]]
+    assert[_stands[mine, -59.0] and not _stands[mine, -61.0]]
+    assert['cannot write' in _claimed['`dir`/none', 1].reason and 'cannot read' in _claim_of_another['`dir`/none', mine].reason]
+    assert[_older['`dir`/none', claim] eq 0.0 and _older[claim, claim] eq 0.0]
+    --- a change whose claim was taken back is given up, the manifest as it was
+    nothing = slice[['x'], 0, 0]
+    told = declare[dir, ['id'], nothing, nothing]
+    assert[told.ok and not exists[claim]]
+    late = _written_listed[dir, with_note[told, 'time', 'at'], claim]
+    assert['another process changed the manifest' in late.reason and note_of[listed[dir], 'time'] eq '']
+    assert[len[ls[dir]] eq 1]
 
 --- the names a log's files carry
 test names_say_their_numbers[]

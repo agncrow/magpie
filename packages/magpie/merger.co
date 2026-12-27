@@ -511,14 +511,6 @@ fn key_ranges[path, keyed]
     joined = join[pieces, ',']
     return '{`joined`}'
 
---- the crash harness's cut: the process ends here where
---- `CROW_MAGPIE_CRASH` names this step (`placed`, `listed`)
-fn _crash_at[step]
-    asked = env['CROW_MAGPIE_CRASH', '']
-    if asked eq step or asked eq '`step`:1'
-        exit[3]
-    return step
-
 --- a path's last piece: the file's name
 fn _name_of[path]
     pieces = split[path, '/']
@@ -591,7 +583,7 @@ fn merge_files[dir, paths, every]
         return error[merged.reason, 'magpie']
     if len[merged.written] eq 0
         return error['batch: the merge wrote no segment', 'magpie']
-    placed = _crash_at['placed']
+    placed = manifest.crash_at['placed']
     names = slice[['x'], 0, 0]
     levels = []
     numbers = []
@@ -617,10 +609,9 @@ fn merge_files[dir, paths, every]
     fresh = frame.new[name = names, level = levels, number = numbers, high = highs, first = firsts, last = lasts, rows = counts, bytes = sizes, ranges = ranges]
     switched = manifest.replaced[dir, inputs, fresh]
     if not switched.ok
-        for w in merged.written
-            gone = rm['`dir`/`w.name`']
+        back = manifest.dropped[dir, slice[push[names, ''], 0, len[names]]]
         return error[switched.reason, 'magpie']
-    listed_cut = _crash_at['listed']
+    listed_cut = manifest.crash_at['listed']
     return '`dir`/`merged.written[0].name`'
 
 --- a log of batches, keyed, the text and float columns varied, a key
