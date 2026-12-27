@@ -31,8 +31,9 @@ fn _field[msg, at, n, what]
 
 --- Snappy as Kafka clients write it: xerial's framing — the magic
 --- `\x82SNAPPY\x00`, two ints of version, then blocks each led by its
---- compressed length — or one raw block
-fn _snappy_kafka[v]
+--- compressed length — or one raw block; refused where it holds more
+--- bytes than the most given
+fn _snappy_kafka[v, most]
     magic = sys.bytes[0]
     for b in [130, 83, 78, 65, 80, 80, 89, 0]
         magic = push[magic, int[b]]
@@ -44,13 +45,18 @@ fn _snappy_kafka[v]
             p = p + 4
             if p + size gt len[v]
                 return error['a snappy block is cut short', 'kafka']
-            block = snappy.unsnapped[slice[v, p, p + size], _most_inside[] - len[out]]
+            --- (none left is no bound of 0, which asks for none: the block
+            --- after exactly so many bytes had been read however long)
+            left = most - len[out]
+            if left lt 1
+                return error['snappy: the blocks hold more than `most` bytes', 'kafka']
+            block = snappy.unsnapped[slice[v, p, p + size], left]
             if not block.ok
                 return error['snappy: `block.reason`', 'kafka']
             out = concat[out, block]
             p = p + size
         return out
-    whole = snappy.unsnapped[v, _most_inside[]]
+    whole = snappy.unsnapped[v, most]
     if not whole.ok
         return error['snappy: `whole.reason`', 'kafka']
     return whole
@@ -130,7 +136,7 @@ fn _rows_of[data, rows, inside]
                         return error['records: message `n` does not unzip: `unzipped.reason`', 'kafka']
                     inner = unzipped
                 if codec eq 2
-                    unsnapped_set = _snappy_kafka[value.data]
+                    unsnapped_set = _snappy_kafka[value.data, _most_inside[]]
                     if not unsnapped_set.ok
                         return error['records: message `n`: `unsnapped_set.reason`', 'kafka']
                     inner = unsnapped_set
@@ -362,4 +368,10 @@ test records_are_the_kernels[]
     assert[inflate.gunzipped[inflate.gzip_stored[mine], 10].reason eq 'the stream inflates to more than 10 bytes']
     assert[len[inflate.gunzipped[inflate.gzip_stored[mine], whole]] eq whole]
     assert[starts[snappy.unsnapped[snappy.snappy_literal[mine], 10].reason, 'the snappy block promises']]
+    --- blocks in xerial's framing hold no more together than the most, the
+    --- one after exactly so many bytes too
+    twice = concat[concat[xerial, pack[len[block], 4]], block]
+    assert[same[_snappy_kafka[twice, 2 * whole], concat[mine, mine]]]
+    assert[_snappy_kafka[twice, whole].reason eq 'snappy: the blocks hold more than `whole` bytes']
+    assert[starts[_snappy_kafka[twice, 2 * whole - 1].reason, 'snappy: the snappy block promises']]
     assert[seen eq ['fa902f91a14b9c4d', '309e1cb18f679c9f', '309e1cb18f679c9f', '309e1cb18f679c9f', '309e1cb18f679c9f', '25fc8fe2a82c253f', 'e3b0c44298fc1c14']]

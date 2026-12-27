@@ -33,23 +33,6 @@ use searcher
 use sequencer
 use doors
 
---- the tail: the batch files in a directory, in order
---- (`000000000017.batch`); a segment is named by its counter
---- (`S000000000017.segment`) and the manifest says what it holds
-fn _names[dir]
-    found = ls[dir]
-    if not found.ok
-        return error['no log at \'`dir`\': `found.reason`', 'magpie']
-    names = []
-    for n in found
-        if ends[n, '.batch'] and len[n] eq 18
-            names = push[names, n]
-    return names
-
---- the batch number a batch file's name says
-fn _number[name]
-    return int[slice[name, 0, 12]]
-
 --- whether a batch's number lies inside one of the segments' ranges: a
 --- segment holds its rows, so the batch is stale (left by a merge that
 --- did not get to remove it)
@@ -94,12 +77,16 @@ fn _files_of[dir]
     waiting = sequencer.pending_of[dir]
     if not waiting.ok
         return error[waiting.reason, 'magpie']
-    names = _names[dir]
-    if not names.ok
-        return names
-    segs = manifest.catalog_of[dir]
-    if not segs.ok
-        return error[segs.reason, 'magpie']
+    --- the tail is the batch files of the directory (`000000000017.batch`);
+    --- a segment is named by its counter (`S000000000017.segment`), and the
+    --- manifest says what it holds
+    found = ls[dir]
+    if not found.ok
+        return error['no log at \'`dir`\': `found.reason`', 'magpie']
+    look = manifest.look_at[dir, found]
+    if not look.ok
+        return error[look.reason, 'magpie']
+    segs = look.held.segments
     segments = []
     for i in range[len[segs]]
         segments = push[segments, [segs.number[i] + 0, segs.high[i] + 0]]
@@ -120,9 +107,9 @@ fn _files_of[dir]
         counts = push[counts, segs.rows[i] + 0]
         firsts = push[firsts, segs.first[i] + 0]
         lasts = push[lasts, segs.last[i] + 0]
-    for n in names
-        c = [_number[n], _number[n]]
-        p = '`dir`/`n`'
+    for n in look.numbers
+        c = [n, n]
+        p = '`dir`/`manifest.batch_named[n]`'
         info = fileformat.about[p]
         form = 'batch'
         if _inside[c, segments]
@@ -297,9 +284,15 @@ fn _checked[f, by]
 --- the time column and the narrow columns a first batch names, checked to
 --- be the frame's (and a narrow one to be named with no comma, which the
 --- manifest's list of them is cut at); empty where they are, else why not
-fn _undeclared[f, time, narrow]
-    if len[time] gt 0 and time not in f.columns
-        return 'no column \'`time`\' to be the log\'s time'
+fn _undeclared[dir, f, time, narrow]
+    if len[time] gt 0
+        if time not in f.columns
+            return 'no column \'`time`\' to be the log\'s time'
+        --- (an as-of join by texts is none: told by the first batch, not
+        --- by the join a year of batches later)
+        kind = cell_kind[f.`time`]
+        if (kind eq 'text' or kind eq 'bool' or kind eq 'vector') and _time[dir] ne time
+            return 'column \'`time`\' holds `kind`, and a log\'s time is moments, ints or floats'
     for c in narrow
         if c not in f.columns
             return 'no column \'`c`\' to keep narrow'
@@ -343,7 +336,7 @@ fn batch[dir, f, by = [], flush = true, time = '', narrow = [], stem = false]
     narrowed = push[narrow, '']
     if not checked.ok
         return checked
-    amiss = _undeclared[f, time, narrow]
+    amiss = _undeclared[dir, f, time, narrow]
     if len[amiss] gt 0
         return error[amiss, 'magpie']
     log_dir = _opened[dir]
@@ -382,7 +375,7 @@ fn put[dir, f, by = [], time = '', narrow = [], stem = false]
     narrowed = push[narrow, '']
     if not checked.ok
         return checked
-    amiss = _undeclared[f, time, narrow]
+    amiss = _undeclared[dir, f, time, narrow]
     if len[amiss] gt 0
         return error[amiss, 'magpie']
     log_dir = _opened[dir]
@@ -526,6 +519,20 @@ fn _between[dir, column, lo, hi, upto, columns]
         return frame.new[]
     return _between_rows[paths, column, lo, hi, upto, columns]
 
+--- the rows of `_between`, the files listed again where a merge or a flush
+--- took one meanwhile. (Asked in `latest`, of a variable that held a frame
+--- first: such a one takes no failure, so the first was the answer, and
+--- the files were never listed again)
+fn _in_range[dir, column, lo, hi, upto, columns]
+    rows = _between[dir, column, lo, hi, upto, columns]
+    tries = 0
+    while not rows.ok and tries lt 9 and _gone[rows.reason]
+        tries = tries + 1
+        rows = _between[dir, column, lo, hi, upto, columns]
+    if not rows.ok
+        return error[rows.reason, 'magpie']
+    return rows
+
 --- `latest[dir, upto = -1, columns = [], lo = '', hi = '', equal = []]`:
 --- the newest version of each key (the log's keys, as its first batch declared them)
 --- up to the snapshot — the table the log holds, one row per key; every
@@ -589,13 +596,7 @@ fn latest[dir, upto = -1, columns = [], lo = '', hi = '', equal = []]
     if len[bounds] gt 0
         if len[fixed] eq 0
             return error['a key range needs a keyed log, and the log at \'`dir`\' has no keys', 'magpie']
-        rows = _between[dir, fixed[0], lo_text, hi_text, upto, reading]
-        tries = 0
-        while not rows.ok and tries lt 9 and _gone[rows.reason]
-            tries = tries + 1
-            rows = _between[dir, fixed[0], lo_text, hi_text, upto, reading]
-        if not rows.ok
-            return error[rows.reason, 'magpie']
+        rows = _in_range[dir, fixed[0], lo_text, hi_text, upto, reading]
     else
         rows = scan[dir, 0, upto, reading]
     if not rows.ok
@@ -604,6 +605,9 @@ fn latest[dir, upto = -1, columns = [], lo = '', hi = '', equal = []]
         return rows
     if len[fixed] eq 0
         return rows
+    for k in fixed
+        if k not in rows.columns
+            return error['batch: column \'`k`\' is in none of the files read', 'magpie']
     newest = sort[rows, '_pos', desc = true]
     return sort[frame.unique[newest, fixed], '_pos']
 
@@ -871,7 +875,8 @@ fn _written_in[dir, column, value, after]
 --- `max`, `mean`, `var`, `std`, `first`, `last`) into a column
 --- `of_how`, the partials combined. A row per key in the keys' order:
 --- what `group` answers over `scan` of the same rows, the rows never
---- held as one frame
+--- held as one frame, but for a cell that is no number, which every
+--- aggregate passes over, `count` too
 fn summary[dir, by, of, how, on = [], ops = [], equal = [], lo = '', hi = '', upto = -1]
     if _remote[dir]
         q_by = _joined['by', by]
@@ -928,7 +933,8 @@ fn _time[dir]
 
 --- `prior[dir, f, columns = [], upto = -1]`: the as-of join over the log — for each
 --- row of `f`, which holds the log's keys and a moment in the log's time
---- column (declared at the first batch), the newest row of the log with
+--- column (declared at the first batch), each read as the log's kind
+--- where it is of another, the newest row of the log with
 --- the same keys at or before that moment, by time then by position,
 --- its `columns` (every column of the log the labels lack, when none is
 --- named) beside the label's, missing cells where none precedes: the
@@ -982,12 +988,16 @@ fn _overflow[b]
         return paths
     if len[segments] eq 0
         return paths
-    top = int[max[segments.level]]
-    for level in range[1, top + 1]
-        mine = segments[segments.level eq level]
-        if mine.ok and len[mine] gt 8
-            oldest = frame.head[sort[mine, 'first'], 8]
-            return _paths_of[oldest]
+    --- (the levels that are there, least first, and not every one up to the
+    --- greatest: a manifest damaged on the disk may name any number)
+    before = 0
+    for level in sort[ints_of[segments.level, 0, len[segments]]]
+        if level gt before
+            mine = segments[segments.level eq level]
+            if mine.ok and len[mine] gt 8
+                oldest = frame.head[sort[mine, 'first'], 8]
+                return _paths_of[oldest]
+        before = level
     return paths
 
 --- what a merge, a backup or a follower's pass answers: a path, a count
@@ -1043,9 +1053,10 @@ fn _merged[was, dir, every]
     return Folded[made, was.count]
 
 --- whether a merge was refused for another process's: a file it read was
---- folded, a batch taken, its segment's name given or its segment removed
+--- folded, a batch taken, its segment's name given or its segment removed;
+--- or for a batch its listing had left out
 fn _outrun[reason]
-    return _gone[reason] or 'another merge of ' in reason or 'it was written already' in reason
+    return _gone[reason] or 'another merge of ' in reason or 'it was written already' in reason or 'lies among the files of the merge' in reason
 
 --- the parts of files whose writer is gone — a process of this machine
 --- that runs no more, its part last written ten minutes ago or more
@@ -1570,14 +1581,15 @@ fn _file_from[c, name]
 
 --- `follow[dir, host, port, seconds = 5.0]`: the files a shared log holds
 --- that `dir` lacks, fetched into it (made where it is not yet), each
---- written whole, and the leader's manifest after them; the batches a
---- fetched segment covers let go, as the leader's merge let them go. One
---- pass: a follower that keeps up calls it again, and reads the log by
---- position between calls, as any log is read. Answers how many files
---- came. An error value of kind `'magpie'` where the server cannot be
---- reached within the seconds, or answers other than a log's server does
---- — nothing let go then: the manifest is placed once every segment it
---- names is held
+--- written whole: the segments, the leader's manifest once every segment it
+--- names is held, then the batches it does not cover, in their order — so
+--- the copy is the log up to some position at every moment, also where a
+--- pass is cut short. The batches a fetched segment covers are let go, as
+--- the leader's merge let them go. One pass: a follower that keeps up
+--- calls it again, and reads the log by position between calls, as any
+--- log is read. Answers how many files came. An error value of kind
+--- `'magpie'` where the server cannot be reached within the seconds, or
+--- answers other than a log's server does — nothing let go then
 fn follow[dir, host, port, seconds = 5.0]
     log_dir = _opened[dir]
     if not log_dir.ok
@@ -1592,6 +1604,21 @@ fn follow[dir, host, port, seconds = 5.0]
     if not came.ok
         return error['following \'`host`:`port`\': `came.reason`', 'magpie']
     return came.count
+
+--- a file of the leader's fetched and placed where the follower does not
+--- hold it: 1, or 0 where it does. One it holds is whole, where it holds as
+--- many bytes as the leader's (an older Magpie wrote it in place, and one
+--- stopped as it wrote had left the front of it)
+fn _held_or_fetched[dir, c, name, size]
+    if exists['`dir`/`name`'] and (size lt 0 or _size_of['`dir`/`name`'] eq size)
+        return 0
+    data = _file_from[c, name]
+    if not data.ok
+        return error[data.reason, 'magpie']
+    kept = _placed[dir, name, data]
+    if not kept.ok
+        return error[kept.reason, 'magpie']
+    return 1
 
 --- the pass, under the follower's moves, over an open connection
 fn _followed[was, dir, c]
@@ -1626,25 +1653,24 @@ fn _followed[was, dir, c]
             size = _length_said[pieces[1]]
         names = push[names, name]
         sizes = push[sizes, size]
+    --- the segments first, which no reader sees before the manifest names
+    --- them. (The batches had come before it: a pass cut short between them
+    --- left the ones after a merge beside the older manifest, a gap where
+    --- the segment's rows are, and a reader by position went past it)
     fetched = 0
     for i in range[count_n]
-        name = names[i]
-        --- a file the follower holds is whole, where it holds as many bytes
-        --- as the leader's (an older Magpie wrote it in place, and one
-        --- stopped as it wrote had left the front of it)
-        if name ne 'manifest' and (not exists['`dir`/`name`'] or (sizes[i] gte 0 and _size_of['`dir`/`name`'] ne sizes[i]))
-            data = _file_from[c, name]
-            if not data.ok
-                return error[data.reason, 'magpie']
-            kept = _placed[dir, name, data]
-            if not kept.ok
-                return error[kept.reason, 'magpie']
-            fetched = fetched + 1
-    --- the manifest is taken every time, and last: it may be newer than the
+        if manifest.counter_of[names[i]] gte 0
+            got = _held_or_fetched[dir, c, names[i], sizes[i]]
+            if not got.ok
+                return error[got.reason, 'magpie']
+            fetched = fetched + got
+    --- the manifest is taken every time: it may be newer than the
     --- listing — a merge at the leader between the two — so each segment it
     --- names is fetched before it is placed (placed first, it had marked
     --- the follower's batches stale, and they were let go for a segment the
     --- follower did not hold)
+    lows = []
+    highs = []
     if 'manifest' in names
         data = _file_from[c, 'manifest']
         if not data.ok
@@ -1671,10 +1697,25 @@ fn _followed[was, dir, c]
                 if not kept.ok
                     return error[kept.reason, 'magpie']
                 fetched = fetched + 1
+            lows = push[lows, m.segments.number[i] + 0]
+            highs = push[highs, m.segments.high[i] + 0]
         kept = _placed[dir, 'manifest', data]
         if not kept.ok
             return error[kept.reason, 'magpie']
         fetched = fetched + 1
+    for i in range[count_n]
+        n = manifest.number_of[names[i]]
+        if n gte 0
+            --- (one a segment covers by now may be gone from the leader)
+            covered = false
+            for j in range[len[lows]]
+                if lows[j] lte n and n lte highs[j]
+                    covered = true
+            if not covered
+                got = _held_or_fetched[dir, c, names[i], sizes[i]]
+                if not got.ok
+                    return error[got.reason, 'magpie']
+                fetched = fetched + got
     b = batches[dir]
     if b.ok
         for i in range[len[b]]
@@ -1898,15 +1939,112 @@ fn _records_said[body]
 fn _numbered[n]
     return _http_reply[200, '`n`']
 
---- a refusal as a response: 400, and why, as `{"error": …}`
-fn _refusal[why]
-    return _http_reply[400, encode[map[error = why]]]
+--- a refusal as a response: 400, and why, as `{"error": …}`, a log named
+--- as the client names it (the reason had said where on the server's disk
+--- it lies)
+fn _refusal[root, why]
+    said = replace[why, '\'`root`/', '\'']
+    whole = canonical[root]
+    return _http_reply[400, encode[map[error = replace[said, '\'`whole`/', '\'']]]]
+
+--- the kinds a request names for its columns, `kinds=at:moment,px:float`
+fn _kinds_told[qs]
+    said = _params[qs, 'kinds']
+    if not said.ok
+        return error[said.reason, 'magpie']
+    names = slice[['x'], 0, 0]
+    kinds = slice[['x'], 0, 0]
+    widths = []
+    for one in said
+        --- (the kind after the last colon, since a column's name may hold one)
+        pieces = split[one, ':']
+        at = len[pieces] - 1
+        if at lt 1 or pieces[at] not in ['int', 'float', 'text', 'bool', 'moment', 'vector']
+            return error['\'kinds\' names a column and its kind, as at:moment (int, float, text, bool, moment or vector), not \'`one`\'', 'magpie']
+        names = push[names, join[slice[pieces, 0, at], ':']]
+        kinds = push[kinds, pieces[at]]
+        widths = push[widths, 0]
+    return fileformat.Shape[names, kinds, widths]
+
+--- the columns of the log a request writes; none where it is not made yet
+fn _log_shape[dir]
+    if not exists[dir]
+        return fileformat.no_shape[]
+    held = sequencer.columns_held[dir]
+    if not held.ok
+        return error[held.reason, 'magpie']
+    return held
 
 --- the body's records as a frame
 fn _body_frame[payload]
     if len[payload] eq 0
         return error['the request carries no rows', 'magpie']
     return frame_of_json[payload]
+
+--- the body's records as the rows a log is sent, each column of its kind:
+--- JSON has no moment, writes a float with no fraction as an int, and says
+--- no kind of a column without a value in any row. So a column is read as
+--- the kind the request names, or else as the one the log holds it in
+--- (`fileformat.recast`), or, the log's time column and text, as moments. A
+--- column without a value that neither names is left out: it says nothing,
+--- and the log would hold it as ints from then on. (A log that holds
+--- moments, or text no row of the request had, could not be written
+--- through the door, and one it made held its moments as text)
+fn _rows_in[dir, payload, qs]
+    f = _body_frame[payload]
+    if not f.ok
+        return error[f.reason, 'magpie']
+    told = _kinds_told[qs]
+    if not told.ok
+        return error[told.reason, 'magpie']
+    held = _log_shape[dir]
+    if not held.ok
+        return error[held.reason, 'magpie']
+    time = _param[qs, 'time']
+    kinds = map[]
+    widths = map[]
+    for i in range[len[held.names]]
+        kinds = set[kinds, held.names[i], held.kinds[i]]
+        widths = set[widths, held.names[i], held.widths[i]]
+    for i in range[len[told.names]]
+        kinds = set[kinds, told.names[i], told.kinds[i]]
+    out = frame.new[]
+    for name in f.columns
+        kind = ''
+        if name in kinds
+            kind = kinds[name]
+        if len[kind] eq 0 and name eq time and cell_kind[f.`name`] eq 'text'
+            kind = 'moment'
+        if len[kind] gt 0
+            width = 0
+            if name in widths
+                width = widths[name]
+            recast = fileformat.recast[frame.select[f, [name]], name, kind, width]
+            if not recast.ok
+                return error['batch: `recast.reason`', 'magpie']
+            out.`name` = recast.`name`
+        else
+            if fileformat.holds_cells[f.`name`]
+                out.`name` = f.`name`
+    return out
+
+--- the labels a request asks `prior` of, each column of the kind it names
+fn _labels_in[payload, qs]
+    f = _body_frame[payload]
+    if not f.ok
+        return error[f.reason, 'magpie']
+    told = _kinds_told[qs]
+    if not told.ok
+        return error[told.reason, 'magpie']
+    out = f
+    for i in range[len[told.names]]
+        name = told.names[i]
+        if name in f.columns
+            recast = fileformat.recast[frame.select[f, [name]], name, told.kinds[i], 0]
+            if not recast.ok
+                return error['batch: `recast.reason`', 'magpie']
+            out.`name` = recast.`name`
+    return out
 
 --- the reply to one request of the door: the path names the log under
 --- the root and the verb (`/orders/latest`), the query its arguments,
@@ -1925,41 +2063,51 @@ fn _http_answer[root, r]
     if len[pieces] lt 2
         return _http_reply[404, encode[map[error = 'a path names a log and a verb, as /orders/latest']]]
     verb = pieces[len[pieces] - 1]
-    names = slice[pieces, 0, len[pieces] - 1]
-    for piece in names
-        if len[piece] eq 0 or piece eq '.' or piece eq '..'
+    --- (each decoded by itself, so a `%2F` is no way out of the root; and
+    --- none a file of a log's, whose place a directory would take)
+    names = slice[['x'], 0, 0]
+    for piece in slice[pieces, 0, len[pieces] - 1]
+        name = decode[piece, 'url']
+        if not name.ok
+            return _http_reply[404, encode[map[error = 'a log is named by plain path pieces: `name.reason`']]]
+        if not doors.plain[name] or _of_a_log[name]
             return _http_reply[404, encode[map[error = 'a log is named by plain path pieces']]]
+        names = push[names, name]
     log_path = join[names, '/']
     dir = '`root`/`log_path`'
+    --- (a verb that takes no rows has its query in the body as well, where
+    --- it is too long for a head)
+    if meth eq 'POST' and len[payload] gt 0 and verb not in ['put', 'batch', 'commit', 'prior']
+        q = '`q`&`payload`'
     if verb eq 'head'
         answered_head = head[dir]
         if not answered_head.ok
-            return _refusal[answered_head.reason]
+            return _refusal[root, answered_head.reason]
         return _numbered[answered_head]
     if verb eq 'since'
         answered_since = since[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]
         if not answered_since.ok
-            return _refusal[answered_since.reason]
+            return _refusal[root, answered_since.reason]
         return _framed[answered_since, q]
     if verb eq 'scan'
         answered_scan = scan[dir, _param_int[q, 'from', 0], _param_int[q, 'upto', -1], _params[q, 'columns']]
         if not answered_scan.ok
-            return _refusal[answered_scan.reason]
+            return _refusal[root, answered_scan.reason]
         return _framed[answered_scan, q]
     if verb eq 'latest'
         answered_latest = latest[dir, _param_int[q, 'upto', -1], _params[q, 'columns'], _param[q, 'lo'], _param[q, 'hi'], _params[q, 'equal']]
         if not answered_latest.ok
-            return _refusal[answered_latest.reason]
+            return _refusal[root, answered_latest.reason]
         return _framed[answered_latest, q]
     if verb eq 'lookup'
         answered_lookup = lookup[dir, _params[q, 'on'], _params[q, 'equal'], _params[q, 'columns']]
         if not answered_lookup.ok
-            return _refusal[answered_lookup.reason]
+            return _refusal[root, answered_lookup.reason]
         return _framed[answered_lookup, q]
     if verb eq 'search'
         answered_search = search[dir, _param[q, 'column'], _params[q, 'words'], _param_int[q, 'k', 10], _param_int[q, 'snippet', 0]]
         if not answered_search.ok
-            return _refusal[answered_search.reason]
+            return _refusal[root, answered_search.reason]
         return _framed[answered_search, q]
     if verb eq 'nearest'
         numbers = []
@@ -1967,64 +2115,64 @@ fn _http_answer[root, r]
             numbers = push[numbers, float[piece]]
         answered_nearest = nearest[dir, _param[q, 'column'], numbers, _param_int[q, 'k', 10]]
         if not answered_nearest.ok
-            return _refusal[answered_nearest.reason]
+            return _refusal[root, answered_nearest.reason]
         return _framed[answered_nearest, q]
     if verb eq 'summary'
         answered_summary = summary[dir, _params[q, 'by'], _params[q, 'of'], _params[q, 'how'], _params[q, 'on'], _params[q, 'ops'], _params[q, 'equal'], _param[q, 'lo'], _param[q, 'hi'], _param_int[q, 'upto', -1]]
         if not answered_summary.ok
-            return _refusal[answered_summary.reason]
+            return _refusal[root, answered_summary.reason]
         return _framed[answered_summary, q]
     if verb eq 'batches'
         answered_batches = batches[dir]
         if not answered_batches.ok
-            return _refusal[answered_batches.reason]
+            return _refusal[root, answered_batches.reason]
         return _framed[answered_batches, q]
     if verb eq 'metrics'
         answered_metrics = metrics[dir]
         if not answered_metrics.ok
-            return _refusal[answered_metrics.reason]
+            return _refusal[root, answered_metrics.reason]
         return _framed[answered_metrics, q]
     if meth ne 'POST'
         return _http_reply[404, encode[map[error = 'no such verb: `verb`']]]
     if verb eq 'put' or verb eq 'batch'
-        rows = _body_frame[payload]
+        rows = _rows_in[dir, payload, q]
         if not rows.ok
-            return _refusal[rows.reason]
+            return _refusal[root, rows.reason]
         --- (`flush=false` is a put: its rows wait for the sequencer's flush)
         if verb eq 'put' or lower[_param[q, 'flush']] eq 'false'
             answered_put = put[dir, rows, by = _params[q, 'by'], time = _param[q, 'time'], narrow = _params[q, 'narrow'], stem = _param_so[q, 'stem']]
             if not answered_put.ok
-                return _refusal[answered_put.reason]
+                return _refusal[root, answered_put.reason]
             return _numbered[answered_put]
         answered_batch = batch[dir, rows, by = _params[q, 'by'], time = _param[q, 'time'], narrow = _params[q, 'narrow'], stem = _param_so[q, 'stem']]
         if not answered_batch.ok
-            return _refusal[answered_batch.reason]
+            return _refusal[root, answered_batch.reason]
         return _numbered[answered_batch]
     if verb eq 'commit'
-        rows = _body_frame[payload]
+        rows = _rows_in[dir, payload, q]
         if not rows.ok
-            return _refusal[rows.reason]
+            return _refusal[root, rows.reason]
         answered_commit = commit[dir, rows, seen = _param_int[q, 'seen', -1], columns = _params[q, 'columns'], equal = _params[q, 'equal']]
         if not answered_commit.ok
-            return _refusal[answered_commit.reason]
+            return _refusal[root, answered_commit.reason]
         return _numbered[answered_commit]
     if verb eq 'prior'
-        rows = _body_frame[payload]
+        rows = _labels_in[payload, q]
         if not rows.ok
-            return _refusal[rows.reason]
+            return _refusal[root, rows.reason]
         answered_prior = prior[dir, rows, _params[q, 'columns'], _param_int[q, 'upto', -1]]
         if not answered_prior.ok
-            return _refusal[answered_prior.reason]
+            return _refusal[root, answered_prior.reason]
         return _framed[answered_prior, q]
     if verb eq 'merge'
         made = merge[dir, every = _param_so[q, 'every']]
         if not made.ok
-            return _refusal[made.reason]
+            return _refusal[root, made.reason]
         return _http_reply[200, encode[map[segment = made]]]
     if verb eq 'sync'
         answered_sync = sync[dir]
         if not answered_sync.ok
-            return _refusal[answered_sync.reason]
+            return _refusal[root, answered_sync.reason]
         return _numbered[answered_sync]
     return _http_reply[404, encode[map[error = 'no such verb: `verb`']]]
 
@@ -2040,7 +2188,10 @@ fn _http_answer[root, r]
 --- with status 400. A list whose values hold a comma is given as JSON
 --- under its name and `_json` (`words_json=["red, green"]`), and `put`,
 --- `batch` and `merge` take the options the verbs do by name (`by`,
---- `time`, `narrow`, `stem=true`, `flush=false`, `every=true`). One loop
+--- `time`, `narrow`, `stem=true`, `flush=false`, `every=true`). The rows'
+--- columns are read as the kinds the log holds, or the request names
+--- (`kinds=at:moment,px:float`), since JSON tells no moment and writes
+--- 10.0 as 10. One loop
 --- serves every connection, each polled in
 --- turn, as the Kafka door does, until `rounds` loops have run (forever
 --- with 0); answers how many requests it served. A program in another
@@ -2082,7 +2233,7 @@ fn door[root, port, host = '127.0.0.1', rounds = 0]
                         --- that does not decode, a vector's that is no
                         --- number. Sent as it was, it was no bytes, and the
                         --- client heard nothing)
-                        wire = _refusal[wire.reason]
+                        wire = _refusal[root, wire.reason]
                     if req.last
                         wire = _closing[wire]
                     sent = sys.send[stream_of[c], wire]
@@ -2101,6 +2252,49 @@ fn door[root, port, host = '127.0.0.1', rounds = 0]
 fn _remote[dir]
     return starts[dir, 'http://'] or starts[dir, 'https://']
 
+--- a log's URL as a request writes it: what its path holds that no URL
+--- does, a space or an accented letter, as its bytes in hex, and what is
+--- written so already left as it is. (A log so named was reached by no
+--- URL: its name went as it was, and the door read `%20` as itself)
+fn _log_url[dir]
+    pieces = split[dir, '/']
+    out = slice[pieces, 0, 0]
+    for i in range[len[pieces]]
+        --- (`http:`, nothing, and the host, before the path)
+        if i lt 3
+            out = push[out, pieces[i]]
+        else
+            out = push[out, _in_a_url[pieces[i]]]
+    return join[out, '/']
+
+fn _in_a_url[piece]
+    chars = split[piece, '']
+    out = ''
+    for i in range[len[chars]]
+        c = chars[i]
+        written = c
+        if c eq '%'
+            if not _hex_at[chars, i + 1] or not _hex_at[chars, i + 2]
+                written = '%25'
+        else
+            if c not in '!$&\'()*+,;=:@'
+                written = encode[c, 'url']
+        out = '`out``written`'
+    return out
+
+--- whether the character at a place is a hex digit
+fn _hex_at[chars, i]
+    return i lt len[chars] and lower[chars[i]] in '0123456789abcdef'
+
+--- a door asked for a verb that reads: by GET, or, a query too long for
+--- the head of a request, by POST with the query as its body (a vector of
+--- some thousand numbers had been refused)
+fn _asking[dir, verb, qs]
+    at = _log_url[dir]
+    if len[qs] lt 8000
+        return request['`at`/`verb`?`qs`']
+    return request['`at`/`verb`', 'POST', qs]
+
 --- the reason a door's answer carries, where it is not 200
 fn _door_said[r]
     said = json[r.body]
@@ -2111,7 +2305,7 @@ fn _door_said[r]
 
 --- a door asked by GET, its frame answered
 fn _asked[dir, verb, qs]
-    r = request['`dir`/`verb`?`qs`&empty=columns']
+    r = _asking[dir, verb, '`qs`&empty=columns']
     if not r.ok
         return error[r.reason, 'magpie']
     if r.status ne 200
@@ -2128,7 +2322,7 @@ fn _asked[dir, verb, qs]
 
 --- a door asked for a number by GET
 fn _asked_int[dir, verb, qs]
-    r = request['`dir`/`verb`?`qs`']
+    r = _asking[dir, verb, qs]
     if not r.ok
         return error[r.reason, 'magpie']
     if r.status ne 200
@@ -2138,9 +2332,32 @@ fn _asked_int[dir, verb, qs]
         return error['the door answered no number: `r.body`', 'magpie']
     return n + 0
 
+--- a frame as JSON carries it, and the kinds of its columns that JSON does
+--- not say, as the query names them: a moment goes as its text, and a
+--- column of floats or of vectors that holds an infinity, or a number that
+--- is none, as the texts of its numbers (each had gone as `null`); a
+--- column without a value in any row says no kind at all
+struct Spoken [rows, kinds]
+
+fn _spoken[f]
+    out = f
+    named = slice[['x'], 0, 0]
+    for name in f.columns
+        col = f.`name`
+        kind = cell_kind[col]
+        if kind eq 'moment' or not fileformat.holds_cells[col]
+            named = push[named, '`name`:`kind`']
+        else
+            if (kind eq 'float' or kind eq 'vector') and not fileformat.all_finite[col]
+                named = push[named, '`name`:`kind`']
+                out.`name` = fileformat.written_out[col]
+    return Spoken[out, _joined['kinds', named]]
+
 --- a door sent rows by POST, the number it answers
 fn _sent_int[dir, verb, qs, f]
-    r = request['`dir`/`verb`?`qs`', 'POST', frame_json[f]]
+    told = _spoken[f]
+    at = _log_url[dir]
+    r = request['`at`/`verb`?`qs``told.kinds`', 'POST', frame_json[told.rows]]
     if not r.ok
         return error[r.reason, 'magpie']
     if r.status ne 200
@@ -2152,7 +2369,9 @@ fn _sent_int[dir, verb, qs, f]
 
 --- a door sent rows by POST, the frame it answers
 fn _sent_frame[dir, verb, qs, f]
-    r = request['`dir`/`verb`?`qs`&empty=columns', 'POST', frame_json[f]]
+    told = _spoken[f]
+    at = _log_url[dir]
+    r = request['`at`/`verb`?`qs``told.kinds`&empty=columns', 'POST', frame_json[told.rows]]
     if not r.ok
         return error[r.reason, 'magpie']
     if r.status ne 200
@@ -2166,7 +2385,8 @@ fn _sent_frame[dir, verb, qs, f]
 
 --- a door asked by POST with no rows, the number it answers
 fn _posted_int[dir, verb]
-    r = request['`dir`/`verb`', 'POST', '']
+    at = _log_url[dir]
+    r = request['`at`/`verb`', 'POST', '']
     if not r.ok
         return error[r.reason, 'magpie']
     if r.status ne 200
@@ -2178,7 +2398,8 @@ fn _posted_int[dir, verb]
 
 --- a door asked by POST with no rows, the text it answers (a merge's segment)
 fn _posted_text[dir, verb, qs]
-    r = request['`dir`/`verb`?`qs`', 'POST', '']
+    at = _log_url[dir]
+    r = request['`at`/`verb`?`qs`', 'POST', '']
     if not r.ok
         return error[r.reason, 'magpie']
     if r.status ne 200
@@ -3069,6 +3290,31 @@ test levels_fold_when_they_overflow[]
     assert[head[dir] eq 19]
     gone = rm[dir]
 
+--- a manifest damaged on the disk that still reads as one: a key no file
+--- holds is refused by its name, where the newest rows by it had ended the
+--- program, and a level no merge makes is a level like another, where a
+--- merge had gone through every number up to it
+test a_manifest_of_an_odd_key_and_level[]
+    dir = _scratch['magpie-test-odd-manifest']
+    for n in range[2]
+        a = batch[dir, frame.new[id = [n, 9], qty = [n, n * 10]], by = ['id']]
+        assert[merge[dir].ok]
+    m = manifest.listed[dir]
+    assert[len[m.segments] eq 2]
+    far = m.segments
+    levels = []
+    levels = push[push[levels, 1], 1125899906842624]
+    far.level = ints_column[levels, sys.bytes[0]]
+    placed = manifest.write_listed[dir, manifest.with_segments[m, far]]
+    a = batch[dir, frame.new[id = [5], qty = [50]]]
+    assert[merge[dir].ok and latest[dir].qty eq [0, 1, 10, 50]]
+    m = manifest.listed[dir]
+    m.keys = ['nosuch']
+    placed = manifest.write_listed[dir, m]
+    sequencer.forget_log[dir]
+    assert[latest[dir].reason eq 'batch: column \'nosuch\' is in none of the files read']
+    gone = rm[dir]
+
 --- the table over a range of the first key: the newest version of the
 --- keys within the bounds, through the groups the range covers
 test the_table_reads_by_a_key_range[]
@@ -3213,6 +3459,78 @@ test the_door_takes_the_verbs_options[]
             assert[starts[_ask[root, 'GET', '/log/`asked`', 'of=px&how=sum&from=`odd`&upto=`odd`', ''], 'HTTP/1.1 400']]
         assert[starts[_ask[root, 'POST', '/log/commit', 'columns=id&equal=1&seen=`odd`', '[{"id": 1, "px": 0.3, "text": "x"}]'], 'HTTP/1.1 400']]
     assert[starts[_ask[root, 'POST', '/log/batch', 'flush=false', '[]'], 'HTTP/1.1 400']]
+    --- a query in the body of a POST is one, beside the one of the line
+    found = _ask[root, 'POST', '/log/lookup', 'on=id', 'equal=1&columns=px']
+    assert[starts[found, 'HTTP/1.1 200 OK'] and '"px":' in found and '"text"' not in found]
+    --- a refusal names the log as the client does
+    none = _http_body[root, 'GET', '/nolog/head', '', '']
+    assert['no log at \'nolog\'' in none and root not in none]
+    gone = rm[root]
+
+--- rows come as JSON has them, and are the log's: a moment as text, a float
+--- with no fraction as an int, a column without a value as no kind at all.
+--- Each is read as the kind the request names or the log holds; what is
+--- none of it is refused, and says which
+test the_door_reads_rows_in_the_logs_kinds[]
+    root = _scratch['magpie-test-kinds']
+    dir = '`root`/log'
+    sent = '[{"id":1,"at":"2026-01-01T09:30","px":10,"note":null,"unsaid":null,"qty":5}]'
+    assert[ends[_ask[root, 'POST', '/log/batch', 'by=id&time=at&kinds=px:float,note:text', sent], '\r\n\r\n0']]
+    held = sequencer.columns_held[dir]
+    assert[held.names eq ['at', 'id', 'note', 'px', 'qty'] and held.kinds eq ['moment', 'int', 'text', 'float', 'int']]
+    sent = '[{"id":2,"at":"2026-01-02","px":11.5,"note":"x","qty":6.0},{"id":3,"at":null,"px":null,"note":null,"qty":null}]'
+    assert[ends[_ask[root, 'POST', '/log/put', '', sent], '\r\n\r\n1']]
+    assert[ends[_ask[root, 'POST', '/log/commit', 'seen=9&columns=id&equal=2', '[{"id":2,"px":12,"note":null,"qty":"7"}]'], '\r\n\r\n3']]
+    f = scan[dir]
+    assert[sequencer.columns_held[dir].kinds eq held.kinds and f.px[0] eq 10.0 and f.px[3] eq 12.0 and f.qty[1] eq 6 and f.qty[3] eq 7]
+    assert[millis_of[f.at, 0, 2] eq [1767259800000, 1767312000000] and not f.at[2].ok and not f.note[3].ok]
+    --- (labels by the same way, their columns answered as they were sent)
+    j = _http_body[root, 'POST', '/log/prior', 'columns=qty', '[{"id":"2","at":"2026-01-05"},{"id":1,"at":"2026-01-01"}]']
+    assert[replace[j, ' ', ''] eq '[{"at":"2026-01-05","id":"2","qty":6},{"at":"2026-01-01","id":"1","qty":null}]']
+    said = ['"at":"soon"', '"qty":2.5', '"note":7', '"px":true', '"at":1767259800000']
+    whys = ['holds \'soon\', which is no moment in ISO 8601', 'holds \'2.5\', which is no int', 'holds int, not text', 'holds bool, not float', 'holds int, not moment']
+    for i in range[len[said]]
+        bad = said[i]
+        assert[whys[i] in str[json[_http_body[root, 'POST', '/log/put', '', '[{"id":4,`bad`}]']].error]]
+    for odd in ['at', 'at:time', 'at:', ':']
+        assert['names a column and its kind' in _kinds_told['kinds=`odd`'].reason]
+    told = _kinds_told['kinds_json=["a,b:float","c:d:text"]']
+    assert[told.names eq ['a,b', 'c:d'] and told.kinds eq ['float', 'text']]
+    assert[starts[_ask[root, 'POST', '/log/put', 'kinds_json=5', '[{"id":4}]'], 'HTTP/1.1 400']]
+    assert['holds a frame with columns' in _http_body[root, 'POST', '/new/put', '', '[{"a":null}]'] and not exists['`root`/new']]
+    --- what a program sends: the kinds JSON has no way to say, and the
+    --- numbers it has none for
+    f = frame.new[id = [1, 2], at = [moment[1700000000.25], moment[1700000009.5]], x = [1.0 / 0.0, 2.0], y = [1.0, 2.0], e = [[1.0, 0.0 / 0.0], [2.0, 3.0]]]
+    f.none = fileformat.missing_column['text', 0, 2]
+    spoken = _spoken[f]
+    assert[_params[slice[spoken.kinds, 1, len[spoken.kinds]], 'kinds'] eq ['at:moment', 'x:float', 'e:vector', 'none:text']]
+    assert[spoken.rows.x eq ['inf', '2'] and spoken.rows.y eq f.y and spoken.rows.e eq ['[1,NaN]', '[2,3]']]
+    assert[_spoken[frame.new[id = [1], x = [1.5]]].kinds eq '']
+    a = put['`root`/one', f, by = ['id']]
+    b = _http_body[root, 'POST', '/two/put', 'by=id`spoken.kinds`', frame_json[spoken.rows]]
+    one = _spoken[scan['`root`/one']]
+    two = _spoken[frame.select[scan['`root`/two'], one.rows.columns]]
+    assert[one.kinds eq two.kinds and frame_json[one.rows] eq frame_json[two.rows] and one.rows.x eq ['inf', '2']]
+    --- a log's time is no text, unless a client that has no moments sent it
+    assert[batch['`root`/texts', frame.new[id = [1], day = ['2026-01-01']], by = ['id'], time = 'day'].reason eq 'column \'day\' holds text, and a log\'s time is moments, ints or floats']
+    assert[not exists['`root`/texts']]
+    gone = rm[root]
+
+--- a log is named in a URL as any path is, its odd characters in hex: a
+--- space, an accent, a percent. What is no plain name, however it is
+--- written, is none
+test a_logs_name_goes_through_a_url[]
+    root = _scratch['magpie-test-names']
+    for name in ['my log', 'é/ö ü', 'a+b&c=d', '100%', 'what?', 'a#b', 'clicks:web']
+        spelled = slice[_log_url['http://h:1/`name`'], 11, len[_log_url['http://h:1/`name`']]]
+        for c in split[spelled, '']
+            assert[c not in ' é?#ö']
+        assert[ends[_ask[root, 'POST', '/`spelled`/batch', '', '[{"id":1}]'], '\r\n\r\n0'] and exists['`root`/`name`/000000000000.batch']]
+        assert[_http_body[root, 'GET', '/`spelled`/head', '', ''] eq '0']
+    assert[_log_url['http://h:1/a%20b/100%/x'] eq 'http://h:1/a%20b/100%25/x' and _log_url['http://[::1]:9/orders'] eq 'http://[::1]:9/orders']
+    for odd in ['..', '%2e%2e', '.', '%2E', 'a%2Fb', '..%2Fup', '%2Ftmp', '', '%', '%zz', '%ff', '%00', 'a%0Ab', 'a%5Cb', 'manifest', '000000000001.batch', 'S000000000001.segment']
+        for asked in ['/`odd`/head', '/log/`odd`/head']
+            assert[_http_status[root, 'GET', asked, '', ''] eq 404]
     gone = rm[root]
 
 --- a request is read once it has all come, a second behind it kept, and

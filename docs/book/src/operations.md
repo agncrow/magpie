@@ -42,3 +42,32 @@ listing says `unfinished` while files of the old one are replaced;
 `restore` refuses such a listing, and refuses a directory that holds
 batches or segments the backup does not, since the log there would be
 neither the one nor the other.
+
+## A manifest that is missing
+
+A log's `manifest` file names its keys, its merged segments and its time
+column. Where it is missing, every verb says so, rather than read the
+files as a log without keys. Bring it back from a backup. Where there is
+none and the log was never merged, declare the log anew by the keys that
+the refusal names:
+
+```crow
+use magpie
+use magpie.manifest
+use frame
+
+gone = rm['ex_lost']
+made = mkdir['ex_lost']
+a = magpie.batch['ex_lost', frame.new[id = [1, 2], qty = [10, 20]], by = ['id']]
+b = magpie.batch['ex_lost', frame.new[id = [2, 3], qty = [25, 30]], by = ['id']]
+gone = rm['ex_lost/manifest']
+log[magpie.latest['ex_lost'].reason]
+m = manifest.declare['ex_lost', ['id'], [], []]
+log[magpie.latest['ex_lost'].qty]
+gone = rm['ex_lost']
+```
+
+```text
+magpie: the manifest of 'ex_lost' is missing: its files are keyed by id
+[10, 25, 30]
+```

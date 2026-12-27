@@ -136,8 +136,10 @@ fn nearest_rows[paths, column, query, k]
     --- vector, or a tensor whose rank the caller's types do not say)
     asked = []
     for x in flatten[tensor[query]]
-        if x ne x
-            return error['batch: the query vector holds a value that is no number', 'magpie']
+        --- (an infinity has no cosine with anything: every row had been
+        --- passed over, and no row answered)
+        if x - x ne 0.0
+            return error['batch: the query vector holds \'`x`\', which is no finite number', 'magpie']
         asked = push[asked, float[x]]
     uq = _unit[asked]
     best = []
@@ -335,7 +337,9 @@ test nearest_is_the_kernels[]
     assert[_shown[nearest_rows[odd, 'e', [1.0, 0.0], 1]] eq '1:1']
     assert[_shown[nearest_rows[odd, 'e', [1.0, 0.0], 9]] eq '1:1 8:1 3:0.7071067811865475 2:0']
     unasked = nearest_rows[paths, 'e', [0.0 / 0.0, 1.0], 3]
-    assert[unasked.reason eq 'batch: the query vector holds a value that is no number']
+    assert[unasked.reason eq 'batch: the query vector holds \'NaN\', which is no finite number']
+    unasked = nearest_rows[paths, 'e', [1.0, -1.0 / 0.0], 3]
+    assert[unasked.reason eq 'batch: the query vector holds \'-inf\', which is no finite number']
     wide = nearest_rows[paths, 'e', [1.0, 0.0, 0.0], 3]
     assert[wide.reason eq 'batch: column \'e\' holds vectors of width 2, and the query has 3 numbers']
     by_id = nearest_rows[paths, 'id', [1.0, 0.0], 3]

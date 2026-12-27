@@ -14,6 +14,7 @@
 use math
 use magpie, frame
 use memory
+use magpie.manifest
 
 --- the logs under the root
 fn _nodes[root]
@@ -28,13 +29,22 @@ fn _edges[root]
 fn _back[root]
     return '`root`/back'
 
---- a write's moment in milliseconds: the one handed, or now
+--- a write's moment in milliseconds: the one handed, or now where it is
+--- -1 (any moment before 1970 had been taken for none, and the fact stamped
+--- with now)
 fn _when[at]
-    if at gte 0
+    if at ne -1
         return at
     return int[float[now[]] * 1000.0]
 
---- an edges frame of no rows, with every column an edge has
+--- a nodes frame of no rows, with every column a node has
+fn _no_nodes[]
+    blank = frame.new[id = [''], label = [''], props = [''], gone = [true], at = [0], _pos = [-1]]
+    return blank[blank.gone eq false]
+
+--- an edges frame of no rows, with every column an edge has: what a graph
+--- answers that has no log yet, or one without a row (its first write
+--- failed after the log was made)
 fn _none[]
     blank = frame.new[src = [''], rel = [''], dst = [''], weight = [0.0], source = [''], gone = [true], at = [0], _pos = [-1]]
     return blank[blank.gone eq false]
@@ -109,11 +119,12 @@ fn _kinds_of_both[]
 fn nodes[root, upto = -1]
     d = _nodes[root]
     if not exists[d]
-        blank = frame.new[id = [''], label = [''], props = [''], gone = [true], at = [0], _pos = [-1]]
-        return blank[blank.gone eq false]
+        return _no_nodes[]
     n = magpie.latest[d, upto]
     if not n.ok
         return error[n.reason, 'kg']
+    if len[n] eq 0
+        return _no_nodes[]
     return _live[n]
 
 --- the edges as of a position, the removed left out: the whole graph as
@@ -125,25 +136,35 @@ fn edges[root, upto = -1]
     es = magpie.latest[d, upto]
     if not es.ok
         return error[es.reason, 'kg']
+    if len[es] eq 0
+        return _none[]
     return _live[es]
 
 --- a node's out-edges as of a position, by one relation or all (''):
 --- one key's range of the edges log, read as `latest` reads a range
 fn neighbors[root, id, rel = '', upto = -1]
-    return _run[_edges[root], id, rel, upto]
+    return _run[_edges[root], 'src', id, rel, upto]
 
 --- a node's in-edges, from the reverse log, each as the edge is
 --- written (`src`, `rel`, `dst`)
 fn inbound[root, id, rel = '', upto = -1]
-    return _run[_back[root], id, rel, upto]
+    return _run[_back[root], 'dst', id, rel, upto]
 
-fn _run[d, id, rel, upto]
+--- a node's run of one of the logs, `side` the log's first key
+fn _run[d, side, id, rel, upto]
     if not exists[d]
         return _none[]
     got = magpie.latest[d, upto, lo = id, hi = id]
     if not got.ok
         return error[got.reason, 'kg']
+    if len[got] eq 0
+        return _none[]
     live = _live[got]
+    --- (an empty bound is no bound: a node whose name is empty had
+    --- answered every edge of the graph, and a walk that came to one gone
+    --- on to every node)
+    if len[id] eq 0
+        live = live[live.`side` eq id]
     if rel eq ''
         return live
     return live[live.rel eq rel]
@@ -157,6 +178,8 @@ fn history[root, id, upto = -1]
     got = magpie.lookup[d, ['src'], [id]]
     if not got.ok
         return error[got.reason, 'kg']
+    if len[got] eq 0
+        return _none[]
     if upto lt 0
         return got
     return got[got._pos lte upto]
@@ -194,6 +217,8 @@ fn _hop[root, frontier, rel, upto]
     got = magpie.latest[d, upto, lo = lo, hi = hi]
     if not got.ok
         return error[got.reason, 'kg']
+    if len[got] eq 0
+        return out
     live = _live[got]
     for i in range[len[live]]
         src = str[live.src[i]]
@@ -392,13 +417,20 @@ fn subgraph[root, ids, upto = -1]
     b = []
     rels = []
     weights = []
+    --- (each node once: named twice, its edges had counted twice)
+    asked = map[]
+    each = slice[['x'], 0, 0]
     for id in ids
+        if id not in asked
+            asked = set[asked, id, true]
+            each = push[each, id]
+    for id in each
         es = neighbors[root, id, '', upto]
         if not es.ok
             return error[es.reason, 'kg']
         for i in range[len[es]]
             to_id = str[es.dst[i]]
-            if to_id in ids
+            if to_id in asked
                 a = push[a, id]
                 b = push[b, to_id]
                 rels = push[rels, str[es.rel[i]]]
@@ -439,6 +471,8 @@ fn embed[root, id, v, at = -1]
 --- folds them away; until one, the newest row of each id is the one
 --- read); as of a position with `upto`
 fn similar[root, v, k = 10, upto = -1]
+    if k lt 0
+        return error['similar answers at most k nodes, and k is `k`', 'kg']
     d = _vectors[root]
     blank = frame.new[id = [''], score = [0.0]]
     if not exists[d]
@@ -446,6 +480,8 @@ fn similar[root, v, k = 10, upto = -1]
     newest = magpie.latest[d, upto, ['id', '_pos']]
     if not newest.ok
         return error[newest.reason, 'kg']
+    if len[newest] eq 0
+        return blank[blank.score gt 1.0]
     m = magpie.metrics[d]
     if not m.ok
         return error[m.reason, 'kg']
@@ -467,7 +503,8 @@ fn similar[root, v, k = 10, upto = -1]
 --- `rel`, `dst` and `at` (milliseconds); beside each row the edge's
 --- newest version at or before that moment, with its `columns` (every
 --- column the row lacks when none is named), missing cells where none
---- — Magpie's `prior` over the edges log
+--- — Magpie's `prior` over the edges log. An edge unlinked by then is its
+--- tombstone, `gone` true and its weight 0: name `gone` to tell it
 fn asof[root, f, columns = []]
     return magpie.prior[_edges[root], f, columns]
 
@@ -588,6 +625,12 @@ fn _grandparents[es]
         'grandparent'
     return frame.new[src = src, rel = rels, dst = dst]
 
+--- a rule for the tests that refuses the edges it is handed
+fn _refuses[es]
+    if len[es] gt 0
+        return error['no rule for these', 'mine']
+    return es
+
 test a_rule_derives_edges[]
     root = _fresh['kg-test-rule']
     assert[link[root, 'ann', 'parent', 'bea', 1.0, 'census', 1] eq 0]
@@ -621,4 +664,45 @@ test the_edges_as_of_a_moment[]
     j = asof[root, labels, ['weight', 'gone']]
     assert[j.columns eq ['src', 'rel', 'dst', 'at', 'weight', 'gone']]
     assert[not j.weight[0].ok and j.weight[1] eq 1.0 and j.weight[2] eq 2.0 and j.gone[3] eq true]
+    gone = rm[root]
+
+--- a node whose name is empty has its own edges and no other's, a moment
+--- before 1970 is kept as it is handed, a node named twice counts once, a
+--- graph whose logs hold no row reads as one of no logs, and `similar` is
+--- asked for no fewer than none
+test a_graph_of_odd_names_and_moments[]
+    root = _fresh['kg-test-odd']
+    assert[link[root, 'a', 'to', 'b', 1.0, '', 1] eq 0 and link[root, 'x', 'to', 'y', 1.0, '', 2] eq 1]
+    assert[len[neighbors[root, '']] eq 0 and len[inbound[root, '']] eq 0]
+    assert[link[root, 'b', 'to', '', 1.0, '', 3] eq 2 and link[root, '', 'to', 'c', 1.0, '', 4] eq 3]
+    assert[neighbors[root, ''].dst eq ['c'] and inbound[root, ''].src eq ['b']]
+    assert[walk[root, 'a', 9].id eq ['a', 'b', '', 'c']]
+    assert[link[root, 'curie', 'born_in', 'warsaw', 1.0, '', -3220905600000] eq 4]
+    assert[neighbors[root, 'curie'].at eq [-3220905600000]]
+    among = subgraph[root, ['x', 'a', 'a', 'y', 'b']]
+    assert[among.a eq ['x', 'a'] and among.b eq ['y', 'b']]
+    assert[embed[root, 'a', [1.0, 0.0], 1] eq 0]
+    assert[similar[root, [1.0, 0.0], -1].reason eq 'similar answers at most k nodes, and k is -1']
+    gone = rm[root]
+    --- each log made, and no row in it
+    empty = _fresh['kg-test-empty']
+    for d in ['nodes', 'edges', 'back', 'vectors']
+        by = ['id']
+        if d eq 'edges'
+            by = ['src', 'rel', 'dst']
+        if d eq 'back'
+            by = ['dst', 'rel', 'src']
+        made = mkdir['`empty`/`d`']
+        kept = manifest.declare['`empty`/`d`', by, ['time'], ['at']]
+        assert[kept.ok]
+    assert[len[nodes[empty]] eq 0 and nodes[empty].columns eq ['id', 'label', 'props', 'gone', 'at', '_pos']]
+    assert[len[edges[empty]] eq 0 and len[neighbors[empty, 'a']] eq 0 and len[inbound[empty, 'a', 'to']] eq 0]
+    assert[len[history[empty, 'a', 5]] eq 0 and walk[empty, 'a', 3].id eq ['a'] and len[similar[empty, [1.0, 0.0]]] eq 0]
+    gone = rm[empty]
+
+--- a rule that refuses adds nothing, and its reason is the answer
+test a_rule_that_refuses[]
+    root = _fresh['kg-test-rule2']
+    assert[link[root, 'ann', 'parent', 'bea', 1.0, 'census', 1] eq 0]
+    assert[rule[root, _refuses].reason eq 'no rule for these' and len[edges[root]] eq 1]
     gone = rm[root]

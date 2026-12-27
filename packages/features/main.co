@@ -14,7 +14,9 @@
 --- the same positions. The registry is a log of its own (`define`,
 --- `defined`), with its history.
 use math
+use sys
 use magpie, frame
+use magpie.manifest
 
 --- a feature group: its log, the entity's columns and the event-time
 --- column (milliseconds, or a column of moments)
@@ -190,6 +192,12 @@ fn freshness[g]
     m = magpie.metrics[g.dir]
     if not m.ok
         return error[m.reason, 'features']
+    if m.head[0] lt 0
+        --- (a log made and no row in it, whose first write failed: it has
+        --- no time column to ask of yet, which had ended the program)
+        blank = frame.new[newest = [0], head = [-1], rows = [0]]
+        blank.newest = ints_column[ints_of[blank.newest, 0, 1], push[sys.bytes[0], 0]]
+        return blank
     s = magpie.summary[g.dir, [], [g.time], ['max']]
     if not s.ok
         return error[s.reason, 'features']
@@ -205,9 +213,10 @@ fn freshness[g]
     out.rows = [rows + 0]
     return out
 
---- a write's moment in milliseconds: the one handed, or now
+--- a write's moment in milliseconds: the one handed, or now where it is
+--- -1
 fn _when[at]
-    if at gte 0
+    if at ne -1
         return at
     return int[float[now[]] * 1000.0]
 
@@ -265,6 +274,14 @@ test one_write_is_both_stores[]
     assert[online[g, ['u3']].at eq [119]]
     fr = freshness[g]
     assert[fr.head eq [25] and fr.rows eq [26] and fr.newest eq [119]]
+    gone = rm[g.dir]
+    --- a group whose log holds no row
+    made = mkdir[g.dir]
+    kept = manifest.declare[g.dir, ['user'], ['time'], ['at']]
+    assert[kept.ok]
+    none = freshness[g]
+    assert[none.columns eq fr.columns and none.head eq [-1] and none.rows eq [0] and not none.newest[0].ok]
+    assert[len[history[g]] eq 0 and len[online[g, ['u1']]] eq 0]
     gone = rm[g.dir]
 
 test a_backfill_and_a_stream_answer_the_same_rows[]
@@ -359,10 +376,11 @@ test the_registry_is_a_log[]
     assert[define[reg, 'clicks', g, 'clicks in the trailing day', 'clicks_of', 1000] eq 0]
     assert[define[reg, 'spent', g, 'amount spent in the trailing day', 'spent_of', 1001] eq 1]
     assert[define[reg, 'clicks', g, 'clicks in the trailing day, bots left out', 'clicks_of', 1002] eq 2]
-    d = defined[reg]
-    assert[len[d] eq 2]
+    assert[define[reg, 'old', g, 'of before 1970', '', -5] eq 3 and magpie.lookup[reg, ['feature'], ['old']].at eq [-5]]
+    d = frame.head[defined[reg], 2]
+    assert[len[defined[reg]] eq 3 and len[d] eq 2]
     assert[d.feature eq ['spent', 'clicks']]
     assert[d.meaning eq ['amount spent in the trailing day', 'clicks in the trailing day, bots left out']]
     assert[d.entity eq ['user,day', 'user,day'] and d.moment eq ['at', 'at'] and d.log eq ['features-test-registry-group', 'features-test-registry-group']]
-    assert[len[magpie.scan[reg]] eq 3]
+    assert[len[magpie.scan[reg]] eq 4]
     gone = rm[reg]

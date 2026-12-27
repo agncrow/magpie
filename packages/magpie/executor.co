@@ -840,6 +840,11 @@ fn _grouped_by_cells[df, by, keep]
                 c = by_cells[k][i]
                 if c.form eq 0
                     whole = false
+                --- (a float's -0 is its 0, one group shown as 0: shown as
+                --- the cell that came first, the groups of a -0 were put
+                --- before those of a 0, out of the keys' order)
+                if c.form eq 2 and c.real eq 0.0
+                    c.real = 0.0
                 kc = push[kc, c]
             if whole
                 key = _key_text[kc]
@@ -1121,14 +1126,46 @@ struct Cands [places, wholes, parts, positions, rows]
 
 --- the labels with a column of missing cells per name: the join where
 --- nothing can precede a label
-fn _joined_none[labels, asked]
+fn _joined_none[labels, asked, shape]
     out = labels
-    n = len[labels]
     for w in asked
-        cells = []
-        for i in range[n]
-            cells = push[cells, _none_cell[]]
-        out.`w` = _column_of[cells, 'float']
+        out.`w` = _none_of[shape, w, len[labels]]
+    return out
+
+--- `n` missing cells of the kind the shape has for the column, floats
+--- where it has none
+fn _none_of[shape, name, n]
+    for i in range[len[shape.names]]
+        if shape.names[i] eq name
+            return fileformat.missing_column[shape.kinds[i], shape.widths[i], n]
+    return fileformat.missing_column['float', 0, n]
+
+--- the labels' keys and moments, each in the kind the log holds it in, as
+--- the join compares them: `'7'` is the key 7 where the log's are ints,
+--- and a text is the moment it writes where the log's times are moments
+--- (`fileformat.recast`). An error value for a key or a moment that is
+--- none of the kind, and for a time column of texts, bools or vectors.
+--- (Each had been a label none of whose keys the log held, and the join
+--- answered its columns missing, and nothing said)
+fn _asked_as[labels, keyed, time, kinds]
+    had = kinds[time]
+    if had ne 'moment' and had ne 'int' and had ne 'float'
+        return error['batch: the log\'s time column \'`time`\' holds `had`: an as-of join is by moments, ints or floats', 'magpie']
+    names = keyed
+    if time not in names
+        names = push[names, time]
+    out = frame.select[labels, names]
+    for k in keyed
+        told = fileformat.recast[out, k, kinds[k], 0]
+        if not told.ok
+            return error['batch: the labels\' key `told.reason`', 'magpie']
+        out = told
+    kind = cell_kind[out.`time`]
+    if kind ne 'moment' and kind ne 'int' and kind ne 'float'
+        told = fileformat.recast[out, time, had, 0]
+        if not told.ok
+            return error['batch: the labels\' time `told.reason`', 'magpie']
+        return told
     return out
 
 --- one group's candidates: each row with every key and a moment, its key
@@ -1176,7 +1213,8 @@ fn _cands_of[df, keyed, time, bring, places, latest, latest_part, upto]
     return Cands[mine, wholes, parts, positions, picked]
 
 --- `asof_rows[paths, labels, keyed, time, asked, upto]`: for each row of
---- `labels` — the log's keys (`keyed`) and a moment in its `time` column — the
+--- `labels` — the log's keys (`keyed`) and a moment in its `time` column,
+--- each read as the log's kind where it is of another — the
 --- newest row of the files with the same keys at or before the moment
 --- (by time, then by position), its `asked` columns (every column of
 --- the log not among the labels' when none is named) beside the label's;
@@ -1192,11 +1230,32 @@ fn asof_rows[paths, labels, keyed, time, asked, upto]
             return error['batch: the labels lack the key column \'`k`\'', 'magpie']
     if time not in labels.columns
         return error['batch: the labels lack the time column \'`time`\'', 'magpie']
+    if len[paths] eq 0
+        return _joined_none[labels, asked, fileformat.no_shape[]]
+    --- the log's columns to bring: every one its files hold (a file
+    --- written before the log's columns grew missing the newer ones' cells,
+    --- an int column beside a float one read as floats)
+    shape = sequencer.shape_of[paths]
+    if not shape.ok
+        return error[shape.reason, 'magpie']
+    kinds = _kinds_of[shape]
+    bring = asked
+    if len[asked] eq 0
+        bring = slice[['x'], 0, 0]
+        for name in shape.names
+            if name not in labels.columns and name ne '_pos'
+                bring = push[bring, name]
+    for name in concat[concat[keyed, bring], [time]]
+        if name not in kinds
+            return error['batch: column \'`name`\' is in none of the files read', 'magpie']
+    as_log = _asked_as[labels, keyed, time, kinds]
+    if not as_log.ok
+        return error[as_log.reason, 'magpie']
     nl = len[labels]
     lkeys = []
     for k in keyed
-        lkeys = push[lkeys, _cells_of[labels.`k`]]
-    ltimes = _cells_of[labels.`time`]
+        lkeys = push[lkeys, _cells_of[as_log.`k`]]
+    ltimes = _cells_of[as_log.`time`]
     --- each label's key, as its place among the labels' keys (-1 where it
     --- lacks a key or a moment), and its moment; the latest moment asked of
     --- each key
@@ -1230,31 +1289,13 @@ fn asof_rows[paths, labels, keyed, time, asked, upto]
         label_key = push[label_key, at]
         label_at = push[label_at, m.whole]
         label_part = push[label_part, m.part]
-    if len[paths] eq 0
-        return _joined_none[labels, asked]
-    --- the log's columns to bring: every one its files hold (a file
-    --- written before the log's columns grew missing the newer ones' cells,
-    --- an int column beside a float one read as floats)
-    shape = sequencer.shape_of[paths]
-    if not shape.ok
-        return error[shape.reason, 'magpie']
-    kinds = _kinds_of[shape]
-    bring = asked
-    if len[asked] eq 0
-        bring = slice[['x'], 0, 0]
-        for name in shape.names
-            if name not in labels.columns and name ne '_pos'
-                bring = push[bring, name]
-    for name in concat[concat[keyed, bring], [time]]
-        if name not in kinds
-            return error['batch: column \'`name`\' is in none of the files read', 'magpie']
     --- (the log's columns beside the labels', whichever labels there are:
     --- of no label with a key and a moment, the answer had lacked them. And
     --- labels that hold every column of the log themselves are answered as
     --- they are: rows of no columns are none to pick from, and picking from
     --- them had ended the program)
     if len[latest] eq 0 or len[bring] eq 0
-        return _joined_none[labels, bring]
+        return _joined_none[labels, bring, shape]
     needed = slice[['x'], 0, 0]
     for k in keyed
         needed = push[needed, k]
@@ -1309,7 +1350,7 @@ fn asof_rows[paths, labels, keyed, time, asked, upto]
                 kept = push[kept, part.rows]
                 kept_from = push[kept_from, p]
     if len[cand_key] eq 0
-        return _joined_none[labels, bring]
+        return _joined_none[labels, bring, shape]
     --- the candidates in the order of key, moment and position: a label's
     --- pick is the last of its key's at or before its moment, found by
     --- halving (every label had been held to every candidate of its key,
@@ -1377,14 +1418,12 @@ fn asof_rows[paths, labels, keyed, time, asked, upto]
         if next_place gt 0
             brought = _cells_of[chosen.`name`]
         cells = []
-        kind = 'float'
         for i in range[nl]
             if picks[i] lt 0
                 cells = push[cells, _none_cell[]]
             else
-                kind = kinds[name]
                 cells = push[cells, brought[new_place[picks[i]]]]
-        out.`name` = _column_of[cells, kind]
+        out.`name` = _column_of[cells, kinds[name]]
     return out
 
 fn _fresh[dir]
@@ -1403,6 +1442,42 @@ fn _image[f]
         out = concat[out, sys.bytes[name]]
         out = concat[out, columnchunk.chunk[f.`name`, 0, n, false]]
     return slice[hash[out, 'sha256'], 0, 16]
+
+--- labels whose key or moment is of another kind than the log's are read
+--- as the log's: they had matched nothing, and nothing was said. What is
+--- none of the kind is refused
+test labels_are_read_in_the_logs_kinds[]
+    nothing = slice[['x'], 0, 0]
+    dir = _fresh['target/crow_exec_asof_kinds']
+    early = moment[1767225600.0]
+    late = moment[1767312000.5]
+    f = frame.new[id = [7, 7, 8], x = [1.0, 1.0, 2.5], sym = ['7', '7', 'b'], ts = [early, late, early], px = [1.5, 2.5, 3.5], n = [1, 2, 3]]
+    a = merger.write_batch[dir, 0, 0, f, ['id'], nothing]
+    paths = ['`dir`/000000000000.batch']
+    texts = frame_of_json['[{"id":"7","ts":"2026-01-01"},{"id":"7.0","ts":"2026-01-02T00:00:01Z"},{"id":"8","ts":"2025-12-31T23:59:59Z"},{"id":null,"ts":"2026-01-03"},{"id":"8","ts":null}]']
+    got = asof_rows[paths, texts, ['id'], 'ts', ['n', 'px'], -1]
+    assert[got.columns eq ['id', 'ts', 'n', 'px'] and cell_kind[got.ts] eq 'text' and cell_kind[got.id] eq 'text']
+    assert[ints_of[got.n, 0, 5] eq [1, 2, 0, 0, 0] and byte[present_of[got.n, 0, 5], 0] eq 3]
+    --- a float key for ints, and an int one for floats
+    got = asof_rows[paths, frame.new[id = [7.0, 8.0], ts = [late, late]], ['id'], 'ts', ['n'], -1]
+    assert[got.n eq [2, 3]]
+    got = asof_rows[paths, frame.new[x = [1], ts = [late]], ['x'], 'ts', ['n'], -1]
+    assert[got.n eq [2]]
+    --- (a time of ints or floats is a moment's milliseconds, as it was)
+    got = asof_rows[paths, frame.new[id = [7, 7], ts = [1767312000499, 1767312000500]], ['id'], 'ts', ['n'], -1]
+    assert[got.n eq [1, 2]]
+    refused = asof_rows[paths, frame.new[id = [7.5], ts = [late]], ['id'], 'ts', ['n'], -1]
+    assert[refused.reason eq 'batch: the labels\' key column \'id\' holds \'7.5\', which is no int']
+    refused = asof_rows[paths, frame.new[sym = [7], ts = [late]], ['sym'], 'ts', ['n'], -1]
+    assert[refused.reason eq 'batch: the labels\' key column \'sym\' holds int, not text']
+    refused = asof_rows[paths, frame.new[id = [7], ts = ['soon']], ['id'], 'ts', ['n'], -1]
+    assert[starts[refused.reason, 'batch: the labels\' time column \'ts\' holds \'soon\', which is no moment']]
+    refused = asof_rows[paths, frame.new[id = [7], ts = [true]], ['id'], 'ts', ['n'], -1]
+    assert[refused.reason eq 'batch: the labels\' time column \'ts\' holds bool, not moment']
+    --- a log whose time is text has none to join by
+    refused = asof_rows[paths, frame.new[id = [7], sym = ['7']], ['id'], 'sym', ['n'], -1]
+    assert[refused.reason eq 'batch: the log\'s time column \'sym\' holds text: an as-of join is by moments, ints or floats']
+    gone = rm[dir]
 
 --- the kernel's answers of a summary over two files
 test summary_is_the_kernels[]
@@ -1445,6 +1520,20 @@ test summary_is_the_kernels[]
         assert['`count`' eq ask[2]]
     got = summary_of[['`odd`/000000000000.batch'], nothing, ['id'], ['count'], nothing, nothing, nothing, '0.0', '9.0', -1]
     assert[got.id_count[0] eq 3]
+    --- a group of zeros shows 0, whichever sign its first row holds, and so
+    --- stands in its keys' order
+    signs = _fresh['target/crow_exec_summary_zero']
+    k = manifest.declare[signs, ['m'], nothing, nothing]
+    xs = []
+    for x in [0.0, -0.0, 2.0, -0.0, -1.5]
+        xs = push[xs, x]
+    zeros = frame.new[m = [3, 1, 5, 4, 0], v = [1, 2, 4, 5, 7]]
+    zeros.x = floats_column[xs, sys.bytes[0]]
+    a = merger.write_batch[signs, 0, 0, zeros, ['m'], nothing]
+    got = summary_of[['`signs`/000000000000.batch'], ['x', 'm'], ['v'], ['sum'], nothing, nothing, nothing, '', '', -1]
+    assert[got.m eq [0, 1, 3, 4, 5] and got.v_sum eq [7, 2, 1, 5, 4]]
+    for i in range[1, 4]
+        assert[same[ieee[got.x[i], 8, little = true], sys.bytes[8]]]
     none = summary_of[paths, ['sym'], ['vol'], ['sum'], ['day'], ['gt'], ['9'], '', '', -1]
     assert[len[none] eq 0]
     median = summary_of[paths, ['sym'], ['px'], ['median'], nothing, nothing, nothing, '', '', -1]
@@ -1547,6 +1636,11 @@ test asof_is_the_kernels[]
     full = frame.new[sym = ['s1', 's9'], ts = [5, 100], px = [7.5, 8.5]]
     same = asof_rows[paths, full, ['sym'], 'ts', nothing, -1]
     assert[same.columns eq full.columns and same.px eq [7.5, 8.5] and same.sym eq ['s1', 's9']]
+    --- a column no label found a row of keeps the log's kind (it had come
+    --- back as floats, and the rows were refused where the log took them)
+    lone = frame.new[sym = ['s9'], ts = [5]]
+    for asked in [asof_rows[paths, lone, ['sym'], 'ts', ['_pos'], -1], asof_rows[paths, frame.new[sym = ['s1'], ts = [5]], ['sym'], 'ts', ['_pos'], -1], asof_rows[paths, frame.head[lone, 0], ['sym'], 'ts', ['_pos'], -1]]
+        assert[cell_kind[asked._pos] eq 'int' and not fileformat.holds_cells[asked._pos]]
     unkeyed = asof_rows[paths, labels, nothing, 'ts', nothing, -1]
     assert[unkeyed.reason eq 'batch: an as-of join needs the log\'s keys']
     other = asof_rows[paths, labels, ['day'], 'ts', nothing, -1]

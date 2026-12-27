@@ -139,12 +139,158 @@ fn counter_of[name]
     return int[stem]
 
 --- `listed[dir]`: the log's manifest, `found` false where it has none
---- yet; an error value of kind `'magpie'` where the file cannot be read
+--- yet; an error value of kind `'magpie'` where the file cannot be read,
+--- or is missing from a log that had one (`_lost`)
 fn listed[dir]
     path = '`dir`/manifest'
     if not exists[path]
-        return unlisted[]
+        lost = _lost[dir]
+        --- (looked for again: another process may have made the log between
+        --- the two)
+        if not exists[path]
+            if len[lost.why] gt 0
+                return error['magpie: the manifest of \'`dir`\' is missing: `lost.why`', 'magpie']
+            return unlisted[]
     return listed_at[dir, path]
+
+--- what says that a log without a manifest had one (`why`, empty where
+--- nothing does): the keys its files were written by, whether they are all
+--- it lost, or a segment's rows too, and whether it has a file at all
+struct Lost [why, keys, whole, held]
+
+--- what a log that has no manifest lost. Its keys are declared before its
+--- first row is written, and a merge names its segment there before it
+--- removes what it folded: so where the newest file names keys, or a
+--- segment holds rows that no batch does, the manifest was there and is
+--- gone, or is still to come (a copy or a restore under way places it
+--- after the segments). Such a log was read as one of no keys and no
+--- segments: every version of a row was a row of its own, and a merged log
+--- was empty
+fn _lost[dir]
+    keyed = slice[['x'], 0, 0]
+    why = ''
+    whole = true
+    held = false
+    found = ls[dir]
+    if not found.ok
+        return Lost[why, keyed, whole, held]
+    batches = []
+    segments = []
+    for name in sort[found]
+        if number_of[name] gte 0
+            batches = push[batches, name]
+        if counter_of[name] gte 0
+            segments = push[segments, name]
+    --- (a file that cannot be read says nothing: the one before it is asked)
+    asked = concat[segments, batches]
+    k = len[asked]
+    while k gt 0 and len[keyed] eq 0
+        k = k - 1
+        r = fileformat.opened['`dir`/`asked[k]`']
+        if r.ok
+            held = true
+            keyed = r.footer.key_names
+            --- (one of the newest batch is every batch's answer)
+            if len[keyed] eq 0 and number_of[asked[k]] gte 0
+                k = len[segments]
+    if len[keyed] gt 0
+        why = 'its files are keyed by `key_words[keyed]`'
+    if len[segments] gt 0
+        firsts = []
+        lasts = []
+        for name in batches
+            r = fileformat.opened['`dir`/`name`']
+            if r.ok
+                firsts = push[firsts, r.footer.first]
+                lasts = push[lasts, r.footer.last]
+        for name in segments
+            r = fileformat.opened['`dir`/`name`']
+            if r.ok
+                --- (a merge that was cut short before it named its segment
+                --- left what it folded beside it)
+                if whole and not (_within[r.footer.first, firsts, lasts] and _within[r.footer.last, firsts, lasts])
+                    whole = false
+                    why = '\'`name`\' there holds rows that no batch does'
+    return Lost[why, keyed, whole, held]
+
+--- whether a position lies in one of the ranges
+fn _within[at, firsts, lasts]
+    for i in range[len[firsts]]
+        if firsts[i] lte at and at lte lasts[i]
+            return true
+    return false
+
+--- a log as one look at its directory finds it: the numbers of its batch
+--- files, least first, and its manifest
+struct Look [numbers, held]
+
+--- `look_at[dir, found]`: the batch files and the manifest of the log at
+--- `dir`, `found` what `ls` said of the directory. A listing of some
+--- hundred files is of no one moment: a file added while it is made may be
+--- left out of it, and the one added after be in it. The numbers are given
+--- one after another, so where one is missing the directory is listed once
+--- more, and the log answered up to the last number of the first look: the
+--- files up to it were all there before the second began. (Beside files
+--- that came one a millisecond, a reader by position went past the rows of
+--- one it was not shown, and never read them; a merge covered its number,
+--- and the next one removed it.) A number still missing is a file removed
+--- by hand, and the log is read without it. The manifest is read after the
+--- listing: a merge switches it before it removes what it folded, so a
+--- batch is found in the one or in the other
+fn look_at[dir, found]
+    numbers = _numbers_in[found]
+    held = listed[dir]
+    if not held.ok
+        return error[held.reason, 'magpie']
+    if not _gapped[numbers, held.segments]
+        return Look[numbers, held]
+    top = numbers[len[numbers] - 1]
+    again = ls[dir]
+    if not again.ok
+        return error['batch: cannot read \'`dir`\': `again.reason`', 'magpie']
+    held_now = listed[dir]
+    if not held_now.ok
+        return error[held_now.reason, 'magpie']
+    up_to = _no_numbers[]
+    for n in _numbers_in[again]
+        if n lte top
+            up_to = push[up_to, n]
+    return Look[up_to, held_now]
+
+--- a list of ints, none yet
+fn _no_numbers[]
+    none = []
+    none = push[none, 0]
+    return slice[none, 0, 0]
+
+--- the numbers of the batch files among some names, least first
+fn _numbers_in[found]
+    out = _no_numbers[]
+    for name in found
+        n = number_of[name]
+        if n gte 0
+            out = push[out, n]
+    return sort[out]
+
+--- whether a number before the last of the batch files' is neither a
+--- file's nor in a segment
+fn _gapped[numbers, segments]
+    k = len[segments]
+    ordered = sort[segments, 'number']
+    lows = ints_of[ordered.number, 0, k]
+    highs = ints_of[ordered.high, 0, k]
+    at = 0
+    j = 0
+    for n in numbers
+        while j lt k and lows[j] lte at
+            if highs[j] gte at
+                at = highs[j] + 1
+            j = j + 1
+        if n gt at
+            return true
+        if n eq at
+            at = n + 1
+    return false
 
 --- `listed_at[dir, path]`: the manifest of the log at `dir` as the file at
 --- `path` holds it (its own, or one a follower was handed and has not
@@ -166,6 +312,17 @@ fn listed_at[dir, path]
         return error[raw.reason, 'magpie']
     n = len[raw]
     none = sys.bytes[0]
+    for name in segment_columns[]
+        kind = 'int'
+        if name eq 'name' or name eq 'ranges'
+            kind = 'text'
+        held = cell_kind[raw.`name`]
+        if held ne kind
+            return error['magpie: the manifest of \'`dir`\' holds `held` in \'`name`\', not `kind`', 'magpie']
+        if kind eq 'int'
+            for v in ints_of[raw.`name`, 0, n]
+                if not fileformat.countable[v]
+                    return error['magpie: the manifest of \'`dir`\' names `v` in \'`name`\', which counts nothing', 'magpie']
     names = text_column[text_bytes_of[raw.name, 0, n], text_ends_of[raw.name, 0, n], none]
     ranges = text_column[text_bytes_of[raw.ranges, 0, n], text_ends_of[raw.ranges, 0, n], none]
     segments = _segments_of[names, ints_of[raw.level, 0, n], ints_of[raw.number, 0, n], ints_of[raw.high, 0, n], ints_of[raw.first, 0, n], ints_of[raw.last, 0, n], ints_of[raw.rows, 0, n], ints_of[raw.bytes, 0, n], ranges]
@@ -410,7 +567,9 @@ fn crash_at[step]
 --- `declare[dir, keyed, names, texts]`: the log's manifest written with
 --- its keys and its notes — the first write of a log, or new notes for
 --- one (a note given again is replaced, one not given kept); answers the
---- manifest. Refused where the log is keyed otherwise
+--- manifest. Refused where the log is keyed otherwise. A log whose
+--- manifest is gone is declared anew by the keys its files name, where no
+--- segment went with it
 fn declare[dir, keyed, names, texts]
     said = '`dir`'
     --- (each a list of text, said here: a parameter handed on through
@@ -433,8 +592,22 @@ fn _declared[was, dir, keyed, names, texts]
         return error[m.reason, 'magpie']
     return m
 
+--- the manifest a declaration is added to: the log's, or none for one that
+--- lost it and is told the keys its files were written by. (Files written
+--- by no keys lie in no order of any: declared keyed, they had been merged
+--- as if they did)
+fn _declared_on[dir, keyed]
+    if not exists['`dir`/manifest']
+        lost = _lost[dir]
+        if lost.held and lost.whole
+            if same_names[lost.keys, keyed]
+                return unlisted[]
+            if len[lost.keys] eq 0
+                return error['batch: the log at \'`dir`\' is keyed by nothing, not by `key_words[keyed]`', 'magpie']
+    return listed[dir]
+
 fn _with_declared[dir, keyed, names, texts, claim]
-    have = listed[dir]
+    have = _declared_on[dir, keyed]
     if not have.ok
         return error[have.reason, 'magpie']
     if have.found and not same_names[have.keys, keyed]
@@ -627,7 +800,7 @@ test a_merges_switch_keeps_what_was_declared[]
     assert[switched.ok]
     --- what the manifest names is not dropped, and of the rest what is named
     for name in ['S000000000001.segment', 'S000000000002.segment', 'S000000000003.segment']
-        wrote = store['`dir`/`name`', held]
+        laid = store['`dir`/`name`', held]
     some = dropped[dir, ['S000000000000.segment', 'S000000000002.segment']]
     assert[some.ok and exists[path] and exists['`dir`/S000000000001.segment'] and not exists['`dir`/S000000000002.segment']]
     rest = dropped[dir, nothing]
@@ -702,3 +875,120 @@ test names_say_their_numbers[]
     assert[counter_of['000000000017.batch'] eq -1]
     assert[key_words[slice[['x'], 0, 0]] eq 'nothing']
     assert[key_words[['a', 'b', 'c']] eq 'a, b and c']
+
+--- a look at a log finds every batch file up to the last it saw: one a
+--- listing left out is found by a second, one a segment covers is not
+--- missed, and one removed by hand is read past
+test a_look_finds_every_batch[]
+    nothing = slice[['x'], 0, 0]
+    dir = 'target/crow_manifest_look'
+    if exists[dir]
+        gone_dir = rm[dir]
+    made = mkdir[dir]
+    m = declare[dir, nothing, nothing, nothing]
+    for n in range[6]
+        kept = store['`dir`/`batch_named[n]`', sys.bytes['']]
+    whole = ls[dir]
+    assert[look_at[dir, whole].numbers eq [0, 1, 2, 3, 4, 5]]
+    --- a listing that left some out, in the middle and at its beginning;
+    --- what came after its last is for the next look
+    assert[look_at[dir, ['manifest', batch_named[4], batch_named[0], batch_named[1]]].numbers eq [0, 1, 2, 3, 4]]
+    assert[look_at[dir, [batch_named[2], 'notes.batch']].numbers eq [0, 1, 2]]
+    assert[look_at[dir, [batch_named[0], batch_named[1]]].numbers eq [0, 1]]
+    assert[len[look_at[dir, ['manifest']].numbers] eq 0]
+    --- one removed by hand
+    taken = rm['`dir`/`batch_named[1]`']
+    assert[look_at[dir, [batch_named[0], batch_named[3]]].numbers eq [0, 2, 3]]
+    --- the numbers a segment covers are its own, whichever comes first
+    two = frame.new[name = [segment_named[2], segment_named[1]], level = [1, 1], number = [2, 0], high = [3, 1], first = [20, 0], last = [39, 19], rows = [20, 20], bytes = [9, 9], ranges = ['{}', '{}']]
+    placed = write_listed[dir, with_segments[m, two]]
+    for n in [0, 2, 3]
+        taken = rm['`dir`/`batch_named[n]`']
+    seen = look_at[dir, [batch_named[4]]]
+    assert[seen.numbers eq [4] and len[seen.held.segments] eq 2 and not _gapped[seen.numbers, seen.held.segments]]
+    assert[look_at[dir, [batch_named[5]]].numbers eq [4, 5]]
+    --- (one the merge that folded it had not removed yet)
+    assert[not _gapped[[1, 4], two] and _gapped[[1, 5], two]]
+    gone_dir = rm[dir]
+
+--- a log whose manifest is gone says so, where its files tell that it had
+--- one: they name the keys it was written by, or a segment holds rows that
+--- no batch does; and it is declared anew by those keys alone
+test a_lost_manifest_is_told[]
+    nothing = slice[['x'], 0, 0]
+    dir = 'target/crow_manifest_lost'
+    if exists[dir]
+        gone_dir = rm[dir]
+    made = mkdir[dir]
+    path = '`dir`/manifest'
+    assert[not listed[dir].found]
+    m = declare[dir, ['day', 'id'], ['time'], ['at']]
+    rows = frame.new[day = ['a', 'b'], id = [1, 2], _pos = [0, 1]]
+    kept = store['`dir`/`batch_named[0]`', fileformat.file_of[rows, 2, 0, 1, ['day', 'id'], nothing, nothing, false]]
+    assert[listed[dir].keys eq ['day', 'id']]
+    taken = rm[path]
+    why = 'magpie: the manifest of \'`dir`\' is missing: its files are keyed by day and id'
+    assert[listed[dir].reason eq why and catalog_of[dir].reason eq why and look_at[dir, ls[dir]].reason eq why]
+    --- (a newer file that cannot be read says nothing)
+    torn = store['`dir`/`batch_named[1]`', sys.bytes['torn']]
+    assert[listed[dir].reason eq why]
+    taken = rm['`dir`/`batch_named[1]`']
+    for other in [['id'], ['id', 'day'], nothing]
+        assert[declare[dir, other, nothing, nothing].reason eq why and not exists[path]]
+    back = declare[dir, ['day', 'id'], nothing, nothing]
+    assert[back.ok and listed[dir].keys eq ['day', 'id'] and note_of[listed[dir], 'time'] eq '']
+    --- a segment whose rows no batch holds went with it
+    kept = store['`dir`/`segment_named[1]`', fileformat.file_of[rows, 2, 5, 6, ['day', 'id'], nothing, nothing, false]]
+    taken = rm[path]
+    why = 'magpie: the manifest of \'`dir`\' is missing: \'S000000000001.segment\' there holds rows that no batch does'
+    assert[listed[dir].reason eq why and declare[dir, ['day', 'id'], nothing, nothing].reason eq why]
+    gone_dir = rm[dir]
+    --- a log of no keys that never had a manifest has none to lose, a merge
+    --- cut short before it wrote one among them
+    made = mkdir[dir]
+    for n in range[2]
+        kept = store['`dir`/`batch_named[n]`', fileformat.file_of[rows, 2, n * 2, n * 2 + 1, nothing, nothing, nothing, false]]
+    assert[listed[dir].ok and not listed[dir].found]
+    --- (and is given no keys by a later write: its files lie in no order)
+    assert[declare[dir, ['id'], nothing, nothing].reason eq 'batch: the log at \'`dir`\' is keyed by nothing, not by id' and not exists[path]]
+    assert[declare[dir, nothing, ['time'], ['id']].ok and note_of[listed[dir], 'time'] eq 'id']
+    taken = rm[path]
+    kept = store['`dir`/`segment_named[1]`', fileformat.file_of[rows, 2, 0, 3, nothing, nothing, nothing, false]]
+    assert[listed[dir].ok and not listed[dir].found]
+    taken = rm['`dir`/`batch_named[0]`']
+    assert['S000000000001.segment' in listed[dir].reason]
+    gone_dir = rm[dir]
+
+--- a manifest with any of its bytes changed, as a failing disk may hand it
+--- back, is refused with its reason, or read; and one whose segment is of
+--- a level or a number that nothing counts to is refused
+test a_damaged_manifest_ends_no_program[]
+    nothing = slice[['x'], 0, 0]
+    dir = 'target/crow_manifest_damage'
+    if exists[dir]
+        gone_dir = rm[dir]
+    made = mkdir[dir]
+    m = declare[dir, ['id'], ['time'], ['at']]
+    listed_two = frame.new[name = [segment_named[1], segment_named[2]], level = [1, 1], number = [0, 3], high = [2, 5], first = [0, 30], last = [29, 59], rows = [30, 28], bytes = [900, 880], ranges = ['{"id":[1,9]}', '{"id":[2,8]}']]
+    placed = write_listed[dir, with_segments[m, listed_two]]
+    path = '`dir`/manifest'
+    good = file[path]
+    held = listed[dir]
+    assert[held.ok and len[held.segments] eq 2 and held.segments.high eq [2, 5]]
+    refused = 0
+    for at in range[len[good]]
+        was = byte[good, at]
+        torn = set[good, at, 255 - was]
+        if at % 3 eq 1
+            torn = set[good, at, was + 1 - 2 * (was % 2)]
+        kept = store[path, torn]
+        if not listed[dir].ok
+            refused = refused + 1
+    assert[refused gt 200]
+    far = listed_two
+    levels = []
+    levels = push[push[levels, 1], 1152921504606846976]
+    far.level = ints_column[levels, sys.bytes[0]]
+    placed = write_listed[dir, with_segments[m, far]]
+    assert[listed[dir].reason eq 'magpie: the manifest of \'`dir`\' names 1152921504606846976 in \'level\', which counts nothing']
+    gone_dir = rm[dir]

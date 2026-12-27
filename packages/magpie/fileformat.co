@@ -576,6 +576,8 @@ fn _piece[data, at]
         return error[got.reason, 'magpie']
     n = got[0]
     at = got[1]
+    if not _holds[data, n]
+        return error['a name of `n` bytes in `len[data]`', 'magpie']
     s = _short[data, at, n]
     if s gt 0
         return error['the file ends `s` bytes early', 'magpie']
@@ -617,12 +619,27 @@ fn _bound[data, at]
         return Bounded[Bound[4, 0, 0.0, p.s], p.at]
     return error['no bound is of kind `kind`', 'magpie']
 
---- an entry read back from a block
+--- `countable[v]`: whether an int read from a file can be what a log
+--- counts by — a position, a batch's number, a level, rows, bytes: 0 or
+--- more, and under 2^53. Damaged bytes may spell any: one near 2^63, the
+--- next after it asked for, is no int any more
+fn countable[v]
+    return v gte 0 and v lt 9007199254740992
+
+--- whether bytes can hold as many things as a count read from them says,
+--- a byte each at the least: a damaged count may be past 2^63, a negative
+--- int, or billions
+fn _holds[data, n]
+    return n gte 0 and n lte len[data]
+
+--- an entry read back from a block. (An offset is read signed: one past
+--- 2^63, which damaged bytes may spell, is a negative place, and no place
+--- of a file: read unsigned, it ended the program)
 fn _entry[data, at]
     s = _short[data, at, 24]
     if s gt 0
         return error['the file ends `s` bytes early', 'magpie']
-    chunk_off = unpack[data, at, 8, little = true, signed = false]
+    chunk_off = unpack[data, at, 8, little = true]
     chunk_len = unpack[data, at + 8, 4, little = true, signed = false]
     rows = unpack[data, at + 12, 4, little = true, signed = false]
     absent = unpack[data, at + 16, 4, little = true, signed = false]
@@ -641,7 +658,7 @@ fn _entry[data, at]
     s = _short[data, at, 13]
     if s gt 0
         return error['the file ends `s` bytes early', 'magpie']
-    bloom_off = unpack[data, at, 8, little = true, signed = false]
+    bloom_off = unpack[data, at, 8, little = true]
     bloom_len = unpack[data, at + 8, 4, little = true, signed = false]
     flag = byte[data, at + 12]
     at = at + 13
@@ -656,11 +673,11 @@ fn _entry[data, at]
         s = _short[data, at, 32]
         if s gt 0
             return error['the file ends `s` bytes early', 'magpie']
-        tok_off = unpack[data, at, 8, little = true, signed = false]
+        tok_off = unpack[data, at, 8, little = true]
         tok_len = unpack[data, at + 8, 4, little = true, signed = false]
         docs = unpack[data, at + 12, 4, little = true, signed = false]
         wcount = unpack[data, at + 16, 4, little = true, signed = false]
-        index_off = unpack[data, at + 20, 8, little = true, signed = false]
+        index_off = unpack[data, at + 20, 8, little = true]
         index_len = unpack[data, at + 28, 4, little = true, signed = false]
         at = at + 32
     e = Entry[chunk_off, chunk_len, rows, absent, distinct, lo.b, hi.b, bloom_off, bloom_len, indexed, tok_off, tok_len, docs, wcount, index_off, index_len]
@@ -675,13 +692,18 @@ fn _footer[data, path]
     version = byte[data, 0]
     if version gt 2
         return error['magpie: \'`path`\' was written in format `version`, and this Crow reads format 2 — read it with the Crow that wrote it, or a newer one', 'magpie']
-    rows = unpack[data, 1, 8, little = true, signed = false]
+    rows = unpack[data, 1, 8, little = true]
     first = unpack[data, 9, 8, little = true]
     last = unpack[data, 17, 8, little = true]
+    --- (a file of no rows says -1 of its last position)
+    if not countable[rows] or not (first eq -1 or countable[first]) or not (last eq -1 or countable[last])
+        return error['`bad``rows` rows at the positions `first` to `last`', 'magpie']
     at = 25
     nk = bitpack.read_var[data, at]
     if not nk.ok
         return error['`bad``nk.reason`', 'magpie']
+    if not _holds[data, nk[0]]
+        return error['`bad``nk[0]` keys in `len[data]` bytes', 'magpie']
     at = nk[1]
     key_names = []
     for i in range[nk[0]]
@@ -693,6 +715,8 @@ fn _footer[data, path]
     nn = bitpack.read_var[data, at]
     if not nn.ok
         return error['`bad``nn.reason`', 'magpie']
+    if not _holds[data, nn[0]]
+        return error['`bad``nn[0]` notes in `len[data]` bytes', 'magpie']
     at = nn[1]
     note_names = []
     note_texts = []
@@ -709,6 +733,8 @@ fn _footer[data, path]
     ng = bitpack.read_var[data, at]
     if not ng.ok
         return error['`bad``ng.reason`', 'magpie']
+    if not _holds[data, ng[0]]
+        return error['`bad``ng[0]` groups in `len[data]` bytes', 'magpie']
     at = ng[1]
     groups = []
     for i in range[ng[0]]
@@ -720,6 +746,8 @@ fn _footer[data, path]
     nc = bitpack.read_var[data, at]
     if not nc.ok
         return error['`bad``nc.reason`', 'magpie']
+    if not _holds[data, nc[0]]
+        return error['`bad``nc[0]` columns in `len[data]` bytes', 'magpie']
     at = nc[1]
     columns = []
     for i in range[nc[0]]
@@ -733,8 +761,10 @@ fn _footer[data, path]
         kind = _kind_word[byte[data, at]]
         if kind eq ''
             return error['`bad`no column kind is numbered `byte[data, at]`', 'magpie']
+        if p.s eq '_pos' and kind ne 'int'
+            return error['`bad`the positions are held as `kind`', 'magpie']
         indexed = byte[data, at + 1] ne 0
-        block_off = unpack[data, at + 2, 8, little = true, signed = false]
+        block_off = unpack[data, at + 2, 8, little = true]
         block_len = unpack[data, at + 10, 4, little = true, signed = false]
         at = at + 14
         columns = push[columns, Meta[p.s, kind, indexed, block_off, block_len]]
@@ -824,7 +854,9 @@ fn entries[r, c]
     for g in range[len[f.groups]]
         got = _entry[data, at]
         if not got.ok
-            return error[got.reason, 'magpie']
+            return error['magpie: \'`r.path`\', column \'`m.name`\': `got.reason`', 'magpie']
+        if got.e.rows ne f.groups[g]
+            return error['magpie: \'`r.path`\', column \'`m.name`\': `got.e.rows` rows in a group of `f.groups[g]`', 'magpie']
         ents = push[ents, got.e]
         at = got.at
     return ents
@@ -884,6 +916,8 @@ fn index_bytes[r, e]
     data = _region[r, e.index_off, e.index_len]
     if not data.ok
         return error['magpie: cannot read \'`r.path`\' at `e.index_off`: `data.reason`', 'magpie']
+    if postings.rows_in[data] ne e.rows
+        return error['magpie: \'`r.path`\': an index of `postings.rows_in[data]` rows over a group of `e.rows`', 'magpie']
     return data
 
 --- `chunk_of[r, c, e]`: column `c`'s cells over one group, decoded from
@@ -893,17 +927,22 @@ fn chunk_of[r, c, e]
     data = _region[r, e.chunk_off, e.chunk_len]
     if not data.ok
         return error['magpie: cannot read \'`r.path`\' at `e.chunk_off`: `data.reason`', 'magpie']
+    if columnchunk.rows_in[data] ne e.rows
+        return error['magpie: \'`r.path`\', column \'`m.name`\': `columnchunk.rows_in[data]` cells in a group of `e.rows` rows', 'magpie']
     col = columnchunk.unchunk[data, m.cells]
     if not col.ok
         return error['magpie: \'`r.path`\', column \'`m.name`\': `col.reason`', 'magpie']
     return col
 
 --- one group's frame from the chunks read for it (`pieces`, group-major,
---- `n` columns each)
-fn _frame_of[pieces, gi, names, kinds, path]
+--- `n` columns each), `counts` the groups' rows
+fn _frame_of[pieces, gi, names, kinds, counts, path]
     f = frame.new[]
     n = len[names]
     for ci in range[n]
+        held = columnchunk.rows_in[pieces[gi * n + ci]]
+        if held ne counts[gi]
+            return error['magpie: \'`path`\', column \'`names[ci]`\': `held` cells in a group of `counts[gi]` rows', 'magpie']
         col = columnchunk.unchunk[pieces[gi * n + ci], kinds[ci]]
         if not col.ok
             return error['magpie: \'`path`\', column \'`names[ci]`\': `col.reason`', 'magpie']
@@ -965,7 +1004,11 @@ fn groups_by[r, groups, cols, ents]
     if len[groups] eq 0
         return empty_of[r, cols]
     pieces = []
+    counts = []
     for g in groups
+        if g lt 0 or g gte len[r.footer.groups]
+            return error['magpie: \'`r.path`\' has no group `g`', 'magpie']
+        counts = push[counts, r.footer.groups[g]]
         for ci in range[len[cols]]
             es = ents[ci]
             if g lt 0 or g gte len[es]
@@ -982,7 +1025,7 @@ fn groups_by[r, groups, cols, ents]
         kinds = push[kinds, r.footer.columns[c].cells]
     path = r.path
     parts = for gi in range[len[groups]]
-        _frame_of[pieces, gi, names, kinds, path]
+        _frame_of[pieces, gi, names, kinds, counts, path]
     plain = []
     labels = slice[['x'], 0, 0]
     for p in parts
@@ -1274,6 +1317,233 @@ fn _widened[col]
     for v in ints_of[col, 0, n]
         reals = push[reals, float[v]]
     return floats_column[reals, present_of[col, 0, n]]
+
+--- a column's texts, an empty one where a cell is missing
+fn _texts_of[col]
+    n = len[col]
+    cell_bytes = text_bytes_of[col, 0, n]
+    out = slice[['x'], 0, 0]
+    begin = 0
+    for stop in text_ends_of[col, 0, n]
+        out = push[out, sys.text[slice[cell_bytes, begin, stop], '?']]
+        begin = stop
+    return out
+
+--- texts as a column, a cell missing where `held` has no bit for it
+fn _column_of_texts[texts, held]
+    parts = []
+    cut_ends = []
+    at = 0
+    for t in texts
+        b = sys.bytes[t]
+        parts = push[parts, b]
+        at = at + len[b]
+        cut_ends = push[cut_ends, at]
+    if at eq 0
+        return text_column[sys.bytes[0], cut_ends, held]
+    return text_column[concat[parts], cut_ends, held]
+
+--- a cell of a column that is no value of a kind, said: its text, sixty
+--- characters of a longer one
+fn _no_such[name, t, why]
+    shown = t
+    if len[t] gt 60
+        head_of = slice[t, 0, 60]
+        shown = '`head_of`…'
+    return error['column \'`name`\' holds \'`shown`\', which is no `why`', 'magpie']
+
+--- `recast[df, name, kind, width]`: the frame with the column's cells read
+--- as another kind, as a client that has JSON alone sends them: a text as
+--- the value it writes (a number, `true`, a moment in ISO 8601, a list of
+--- numbers), an int as a float, a float with no fraction as an int, and a
+--- column that holds no cell as missing cells, vectors of the width (1
+--- where it is 0); the frame as it is where the column has the kind. An
+--- error value of kind `'magpie'` for a cell that is no value of the kind
+--- (`column 'qty' holds 'x', which is no int`), and for a column whose
+--- kind is not read as the one asked (`column 'sym' holds int, not text`:
+--- a number is no text)
+fn recast[df, name, kind, width]
+    col = df.`name`
+    had = cell_kind[col]
+    if had eq kind
+        return df
+    n = len[df]
+    out = df
+    if not holds_cells[col]
+        out.`name` = missing_column[kind, width, n]
+        return out
+    held = present_of[col, 0, n]
+    if had eq 'int' and kind eq 'float'
+        out.`name` = _widened[col]
+        return out
+    if had eq 'float' and kind eq 'int'
+        reals = floats_of[col, 0, n]
+        wholes = []
+        for i in range[n]
+            whole = 0
+            if _present[held, i]
+                x = reals[i]
+                if not (x gte -9223372036854775808.0 and x lt 9223372036854775807.0)
+                    return _no_such[name, '`x`', 'int']
+                if floor[x] ne x
+                    return _no_such[name, '`x`', 'int']
+                whole = int[x]
+            wholes = push[wholes, whole]
+        out.`name` = ints_column[wholes, held]
+        return out
+    if had ne 'text' or kind eq 'text'
+        return error['column \'`name`\' holds `had`, not `kind`', 'magpie']
+    return _read_texts[df, name, kind]
+
+--- a column of texts read as a kind, those that are present
+fn _read_texts[df, name, kind]
+    texts = _texts_of[df.`name`]
+    n = len[texts]
+    held = present_of[df.`name`, 0, n]
+    out = df
+    if kind eq 'int'
+        wholes = []
+        for i in range[n]
+            whole = 0
+            if _present[held, i]
+                m = int[_no_fraction[trim[texts[i]]]]
+                if not m.ok
+                    return _no_such[name, texts[i], 'int']
+                if m gt 9223372036854775807 or m lt -9223372036854775808
+                    return _no_such[name, texts[i], 'int of 64 bits']
+                whole = wrap[m]
+            wholes = push[wholes, whole]
+        out.`name` = ints_column[wholes, held]
+        return out
+    if kind eq 'float'
+        reals = []
+        for i in range[n]
+            real = 0.0
+            if _present[held, i]
+                x = float[trim[texts[i]]]
+                if not x.ok
+                    return _no_such[name, texts[i], 'number']
+                real = x
+            reals = push[reals, real]
+        out.`name` = floats_column[reals, held]
+        return out
+    if kind eq 'bool'
+        flags = sys.bytes[shift[n + 7, -3]]
+        for i in range[n]
+            if _present[held, i]
+                t = trim[texts[i]]
+                if t ne 'true' and t ne 'false'
+                    return _no_such[name, texts[i], 'bool']
+                if t eq 'true'
+                    flags = set[flags, shift[i, -3], bitor[byte[flags, shift[i, -3]], shift[1, bitand[i, 7]]]]
+        out.`name` = bools_column[flags, n, held]
+        return out
+    if kind eq 'moment'
+        --- (each read alone and written whole again: a column of texts read
+        --- at once takes a time without its seconds for none)
+        spelled = slice[['x'], 0, 0]
+        for i in range[n]
+            t = ''
+            if _present[held, i]
+                m = moment[texts[i]]
+                if not m.ok
+                    return _no_such[name, texts[i], 'moment in ISO 8601 (\'2026-07-14T13:30:00Z\')']
+                t = '`m`'
+            spelled = push[spelled, t]
+        out.`name` = moment[_column_of_texts[spelled, held]]
+        return out
+    w = 0
+    flat = []
+    for i in range[n]
+        if _present[held, i]
+            row = _numbers_in[texts[i]]
+            if len[row] eq 0
+                return _no_such[name, texts[i], 'list of numbers']
+            if w gt 0 and len[row] ne w
+                return error['column \'`name`\' holds vectors of width `w` and of width `len[row]`', 'magpie']
+            w = len[row]
+    for i in range[n]
+        if _present[held, i]
+            for x in _numbers_in[texts[i]]
+                flat = push[flat, x]
+        else
+            for j in range[w]
+                flat = push[flat, 0.0]
+    out.`name` = vectors_column[w, flat, held]
+    return out
+
+--- a number's text without a fraction of zeros: `7` of `7.0`
+fn _no_fraction[t]
+    parts = split[t, '.']
+    if len[parts] eq 2 and len[parts[1]] gt 0 and len[replace[parts[1], '0', '']] eq 0
+        return parts[0]
+    return t
+
+--- the numbers of a list written as text (`[1,2.5,nan]`), none where it is
+--- no list of numbers
+fn _numbers_in[t]
+    none = slice[[0.0], 0, 0]
+    s = trim[t]
+    if not starts[s, '['] or not ends[s, ']']
+        return none
+    out = none
+    for piece in split[slice[s, 1, len[s] - 1], ',']
+        x = float[trim[piece]]
+        if not x.ok
+            return none
+        out = push[out, x + 0.0]
+    return out
+
+--- `written_out[col]`: a column of floats or of vectors as text, each
+--- number as Crow writes it: what `recast` reads back the same, with the
+--- numbers JSON has none for (`inf`, `-inf`, `nan`) among them
+fn written_out[col]
+    n = len[col]
+    held = present_of[col, 0, n]
+    texts = slice[['x'], 0, 0]
+    if cell_kind[col] eq 'vector'
+        flat = vectors_of[col, 0, n]
+        w = vector_width[col]
+        for i in range[n]
+            t = ''
+            if _present[held, i]
+                pieces = slice[['x'], 0, 0]
+                for j in range[w]
+                    x = flat[i * w + j]
+                    pieces = push[pieces, '`x`']
+                inner = join[pieces, ',']
+                t = '[`inner`]'
+            texts = push[texts, t]
+        return _column_of_texts[texts, held]
+    reals = floats_of[col, 0, n]
+    for i in range[n]
+        t = ''
+        if _present[held, i]
+            x = reals[i]
+            t = '`x`'
+        texts = push[texts, t]
+    return _column_of_texts[texts, held]
+
+--- `all_finite[col]`: whether every number a column of floats or of
+--- vectors holds is one JSON can write: no infinity, and none that is no
+--- number
+fn all_finite[col]
+    n = len[col]
+    held = present_of[col, 0, n]
+    if cell_kind[col] eq 'vector'
+        return _finite_in[vectors_of[col, 0, n], held, vector_width[col]]
+    return _finite_in[floats_of[col, 0, n], held, 1]
+
+--- whether the numbers, `w` to a cell, are finite in every cell present
+fn _finite_in[nums, held, w]
+    at = 0
+    for x in nums
+        if x - x ne 0.0
+            cell = int[floor[float[at] / float[w]]]
+            if _present[held, cell]
+                return false
+        at = at + 1
+    return true
 
 --- whether the frame has the shape already: its columns, in order, each
 --- of the shape's kind, vectors of its width
@@ -1708,6 +1978,57 @@ test a_torn_or_foreign_file_is_refused_with_its_reason[]
     assert[opened[newer].reason eq 'magpie: \'target/crow_file_test/newer.batch\' was written in format 9, and this Crow reads format 2 — read it with the Crow that wrote it, or a newer one']
     assert[find[opened['`dir`/nosuch.batch'].reason, 'cannot read'].ok]
 
+--- a frame of one column, as JSON gives it
+fn _of_json[cells]
+    return frame_of_json['[{"c":`cells`}]']
+
+--- what JSON sends for another kind is read as that kind, cell by cell,
+--- its missing cells kept, and what is no value of the kind is refused,
+--- naming the column and the cell
+test a_column_is_read_as_another_kind[]
+    f = frame_of_json['[{"n":1,"x":2.0,"t":"7","m":"2026-01-01T09:30","b":"true","v":"[1, 2.5]","none":null},{"n":null,"x":null,"t":null,"m":null,"b":null,"v":null,"none":null},{"n":-3,"x":-4.0,"t":"-8.0","m":"2026-01-02T00:00:00.5+05:30","b":"false","v":"[nan,-inf]","none":null}]']
+    held = push[sys.bytes[0], 5]
+    r = recast[f, 'n', 'float', 0]
+    assert[r.n[0] eq 1.0 and r.n[2] eq -3.0 and cell_kind[r.n] eq 'float' and same[present_of[r.n, 0, 3], held]]
+    r = recast[f, 'x', 'int', 0]
+    assert[ints_of[r.x, 0, 3] eq [2, 0, -4] and same[present_of[r.x, 0, 3], held]]
+    r = recast[f, 't', 'int', 0]
+    assert[ints_of[r.t, 0, 3] eq [7, 0, -8] and same[present_of[r.t, 0, 3], held]]
+    r = recast[f, 't', 'float', 0]
+    assert[floats_of[r.t, 0, 3][2] eq -8.0 and cell_kind[r.t] eq 'float']
+    r = recast[f, 'b', 'bool', 0]
+    assert[bools_of[r.b, 0, 3] eq [true, false, false] and same[present_of[r.b, 0, 3], held]]
+    r = recast[f, 'm', 'moment', 0]
+    assert[millis_of[r.m, 0, 3] eq [1767259800000, 0, 1767292200500] and same[present_of[r.m, 0, 3], held]]
+    assert[str[r.m[2]] eq '2026-01-02T00:00:00.500+05:30']
+    r = recast[f, 'v', 'vector', 0]
+    assert[vector_width[r.v] eq 2 and vectors_of[r.v, 0, 3][1] eq 2.5 and same[present_of[r.v, 0, 3], held]]
+    assert[not all_finite[r.v] and all_finite[f.x]]
+    --- (written out, a number JSON has none for is read back)
+    f.c = written_out[r.v]
+    assert[_same_frames[frame.rename[frame.select[recast[f, 'c', 'vector', 0], ['c']], 'c', 'v'], frame.select[r, ['v']]]]
+    f.c = written_out[floats_column[slice[_floats[1.0 / 0.0, 0.1, 0.0 / 0.0, 0.0, 0.0], 0, 3], held]]
+    r = recast[f, 'c', 'float', 0]
+    assert[floats_of[r.c, 0, 3][0] eq 1.0 / 0.0 and not all_finite[r.c] and same[present_of[r.c, 0, 3], held]]
+    --- a column without a cell is missing cells of any kind, and one that
+    --- has the kind is as it was
+    for kind in ['int', 'float', 'bool', 'text', 'moment', 'vector']
+        r = recast[f, 'none', kind, 2]
+        assert[cell_kind[r.none] eq kind and len[r] eq 3 and not holds_cells[r.none]]
+    assert[_same_frames[recast[f, 't', 'text', 0], f] and _same_frames[recast[f, 'n', 'int', 0], f]]
+    for asked in [['2.5', 'int'], ['"x"', 'int'], ['"9223372036854775808"', 'int of 64 bits'], ['9223372036854775808', 'int'], ['"7."', 'int'], ['""', 'float'], ['"yes"', 'bool'], ['"soon"', 'moment in ISO 8601'], ['"1767225600000"', 'moment in ISO 8601'], ['"[]"', 'list of numbers'], ['"[1,\\"a\\"]"', 'list of numbers'], ['[1,null]', 'list of numbers']]
+        kind = split[asked[1], ' '][0]
+        if kind eq 'list'
+            kind = 'vector'
+        r = recast[_of_json[asked[0]], 'c', kind, 0]
+        why = asked[1]
+        if kind eq 'float'
+            why = 'number'
+        assert[starts[r.reason, 'column \'c\' holds \''] and 'which is no `why`' in r.reason]
+    for asked in [['1', 'text'], ['true', 'int'], ['1', 'moment'], ['[1,2]', 'float']]
+        had = cell_kind[_of_json[asked[0]].c]
+        assert[recast[_of_json[asked[0]], 'c', asked[1], 0].reason eq 'column \'c\' holds `had`, not `asked[1]`']
+
 --- frames of other columns stack, each fitted to the columns they hold
 --- together: a column one lacks is missing cells there, ints beside
 --- floats widen, a column of vectors whose cells are all missing takes the
@@ -1762,3 +2083,78 @@ test frames_of_other_columns_stack_and_a_kind_conflict_is_refused[]
     w3.e = vectors_column[3, slice[concat[flat, flat], 0, 3], sys.bytes[0]]
     vs = push[vs, w3]
     assert[stacked[vs, ['gone', 'v', 'w3']].reason eq 'magpie: column \'e\' holds vectors of width 2 in \'v\' and of width 3 in \'w3\'']
+
+--- whether every part of an opened file reads: its groups, its filters,
+--- its indexes and each word's postings
+fn _reads_whole[r]
+    got = groups_of[r, range[len[r.footer.groups]], wanted[r, slice[['x'], 0, 0]]]
+    if not got.ok
+        return false
+    for c in range[len[r.footer.columns]]
+        ents = entries[r, c]
+        if not ents.ok
+            return false
+        for e in ents
+            if e.bloom_len gt 0
+                sieve = value_filter[r, e]
+                if not sieve.ok
+                    return false
+            if e.indexed
+                words_sieve = token_filter[r, e]
+                if not words_sieve.ok
+                    return false
+                blob = index_bytes[r, e]
+                if not blob.ok
+                    return false
+                ix = postings.parsed[blob]
+                if not ix.ok
+                    return false
+                for w in range[len[ix.terms]]
+                    posted = postings.blocks_of[ix, w]
+                    if not posted.ok
+                        return false
+    return true
+
+--- a file with any of its bytes changed, as a failing disk may hand it
+--- back, is refused with its reason, or read: a count of four billion rows
+--- is not gone through, and a place past 2^63 is no place (each had ended
+--- the program that read it, or kept it busy for good)
+test a_damaged_file_ends_no_program[]
+    nothing = slice[['x'], 0, 0]
+    made = file_of[_frame[], 3, 0, 4, ['id'], ['name'], nothing, true]
+    dir = 'target/crow_file_damage'
+    made_dir = mkdir[dir]
+    path = '`dir`/one.batch'
+    kept = store[path, made]
+    r = opened_whole[path]
+    assert[r.ok and _reads_whole[r]]
+    whole = 0
+    refused = 0
+    for at in range[len[made]]
+        was = byte[made, at]
+        torn = set[made, at, 255 - was]
+        if at % 3 eq 1
+            torn = set[made, at, bitxor[was, 1]]
+        kept = store[path, torn]
+        r = opened_whole[path]
+        fine = false
+        if r.ok
+            fine = _reads_whole[r]
+        if fine
+            whole = whole + 1
+        else
+            refused = refused + 1
+    assert[refused gt 200]
+    assert[whole + refused eq len[made]]
+    --- what each says: a group of rows its column has not, a position no log
+    --- counts to
+    kept = store[path, made]
+    r = opened_whole[path]
+    e = entries[r, 0]
+    kept = store[path, set[made, e[0].chunk_off + 2, 9]]
+    odd = opened_whole[path]
+    assert[groups_of[odd, range[2], wanted[odd, nothing]].reason eq 'magpie: \'`path`\', column \'id\': 9 cells in a group of 3 rows']
+    foot = len[made] - 12 - unpack[made, len[made] - 12, 4, little = true, signed = false]
+    kept = store[path, set[made, foot + 24, 127]]
+    assert['has an unreadable footer: 5 rows at the positions 0 to ' in opened_whole[path].reason]
+    gone = rm[dir]

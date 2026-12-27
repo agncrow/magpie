@@ -41,7 +41,8 @@ answers its position; `retire[root, id, at = -1]` writes its tombstone.
 `link[root, src, rel, dst, weight = 1.0, origin = '', at = -1]` writes an
 edge forward and back and answers its position in `edges`;
 `unlink[root, src, rel, dst, at = -1]` its tombstone in both. `at` is
-the moment the fact holds from; -1 is now. A write is a Magpie `put`:
+the moment the fact holds from, in milliseconds since 1970, one before
+it a negative number; -1 is now. A write is a Magpie `put`:
 visible to the process at once, durable at the log's next flush (or at
 once with `sync[dir]` of the log).
 
@@ -78,10 +79,12 @@ log): the graph as it stood then; -1 is now. A read skips tombstones.
   triple, and a variable appears once in a triple.
 - `subgraph[root, ids, upto = -1]`: the edges among the nodes, as a
   frame of `a`, `b`, `rel`, `weight` — what the `graph` package's
-  `of_edges` takes, an `Edge[a, b, weight]` per row.
+  `of_edges` takes, an `Edge[a, b, weight]` per row; a node named twice
+  counts once.
 - `asof[root, f, columns = []]`: the edges as they stood at each row's
   moment — `f` holds `src`, `rel`, `dst` and `at` — Magpie's `prior`
-  over the edges log.
+  over the edges log. An edge unlinked by then is its tombstone, `gone`
+  true and its weight 0, so name `gone` among the columns.
 - `embed[root, id, v, at = -1]`: a node's embedding written to the
   `vectors` log (a column of vectors, keyed by the id; a node
   re-embedded has a newer version); `similar[root, v, k = 10, upto =
@@ -105,8 +108,8 @@ who = kg.match['people', ['?x', '?x'], ['knows', 'works_at'], ['?y', 'acme']]
 
 `main.co`'s test blocks: the two logs and their tombstones, a read as of
 a position, a node's history, a walk and a path against a graph drawn
-by hand, the patterns' joins, a rule's edges, a subgraph, and the edges
-as of a moment; `example.co` runs interpreted and compiled under `./test.sh` with
+by hand, the patterns' joins, a rule's edges, a subgraph, the edges
+as of a moment, and odd names and moments; `example.co` runs interpreted and compiled under `./test.sh` with
 one output.
 
 ## License

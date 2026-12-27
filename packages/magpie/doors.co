@@ -1,6 +1,7 @@
 --- What Magpie's doors share (`use magpie.doors`): a connection read
---- without waiting, how long a door waits for a new one, and the names a
---- client may give a log. A door serves every connection from one loop,
+--- without waiting, how long a door waits for a new one, the names a
+--- client may give a log, and a list it writes as JSON. A door serves
+--- every connection from one loop,
 --- each polled in turn, so nothing it does for one may wait on it. The
 --- tests are the module's own, and tests/doors.py, which drives each door
 --- from outside
@@ -56,11 +57,16 @@ fn heard[c]
 
 --- `plain[name]`: whether a name a client gave is one directory's name,
 --- and so no path out of a door's root (`../store`, `/etc`, an empty one,
---- which is the root itself)
+--- which is the root itself), nor one with a character that shows as
+--- none
 fn plain[name]
     if len[name] eq 0 or name eq '.' or name eq '..'
         return false
-    return '/' not in name and '\\' not in name and '\n' not in name
+    held = sys.bytes[name]
+    for i in range[len[held]]
+        if byte[held, i] lt 32 or byte[held, i] eq 127
+            return false
+    return '/' not in name and '\\' not in name
 
 --- `listed[given]`: a JSON list of texts, numbers and bools as a list of
 --- text, a number as Crow writes it (`1.0` as `1`); an error value for
@@ -96,6 +102,7 @@ test a_logs_name_is_one_directory[]
     assert[plain['orders'] and plain['orders.v1'] and plain['clicks:web'] and plain['..a']]
     assert[not plain[''] and not plain['.'] and not plain['..']]
     assert[not plain['../up'] and not plain['a/b'] and not plain['/tmp'] and not plain['a\\b']]
+    assert[plain['a b'] and plain['é'] and not plain['a\nb'] and not plain['a\tb'] and not plain[sys.text[sys.bytes[1]]]]
 
 --- a door waits no time while requests come, and five milliseconds a
 --- turn once none has for a while

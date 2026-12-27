@@ -233,6 +233,8 @@ fn _read_plain_text[data, at, n]
     if at + 1 gt len[data]
         return error['the file ends 1 bytes early', 'magpie']
     width = byte[data, at]
+    if width gt 32
+        return error['a text\'s length takes at most 32 bits, not `width`', 'magpie']
     count = _packed_bytes[n, width]
     lens = bitpack.unpacked[data, at + 1, n, width]
     if not lens.ok
@@ -245,7 +247,25 @@ fn _read_plain_text[data, at, n]
     begin = at + 1 + count
     if begin + total gt len[data]
         return error['the file ends `begin + total - len[data]` bytes early', 'magpie']
-    return Plain[slice[data, begin, begin + total], cuts, begin + total]
+    held = slice[data, begin, begin + total]
+    if not _are_texts[held, cuts]
+        return error['a text cell is no UTF-8', 'magpie']
+    return Plain[held, cuts, begin + total]
+
+--- whether bytes cut at the ends given are texts: UTF-8 whole, and no cut
+--- inside a character. (Asked before a column is made of them, which ends
+--- the program where they are none)
+fn _are_texts[held, cuts]
+    whole = sys.text[held]
+    if not whole.ok
+        return false
+    n = len[held]
+    if n eq len[whole]
+        return true
+    for c in cuts
+        if c lt n and bitand[byte[held, c], 192] eq 128
+            return false
+    return true
 
 --- a text column's chunk: a dictionary where the distinct values are at
 --- most half the cells (4), plain lengths and bytes otherwise (3)
@@ -375,6 +395,14 @@ fn chunk[col, from, to, narrow]
 fn header[]
     return 14
 
+--- `rows_in[data]`: how many rows a chunk's bytes say they hold, -1 where
+--- they are too short to say: asked before a chunk is decoded, since one
+--- damaged on the disk may promise four billion rows of no bits
+fn rows_in[data]
+    if len[data] lt 14
+        return -1
+    return unpack[data, 2, 4, little = true, signed = false]
+
 --- `unchunk[data, kind]`: the column a chunk's bytes hold, its missing
 --- cells marked, `kind` the column's as the file's footer says (`int`,
 --- `float`, `text`, `bool`, `moment`, `vector`); an error value of kind
@@ -434,6 +462,8 @@ fn unchunk[data, kind]
             if len[payload] lt 4
                 return error['the file ends `4 - len[payload]` bytes early', 'magpie']
             nd = unpack[payload, 0, 4, little = true, signed = false]
+            if nd gt n
+                return error['a dictionary of `nd` texts for `n` cells', 'magpie']
             dict_read = _read_plain_text[payload, 4, nd]
             if not dict_read.ok
                 return dict_read
@@ -441,6 +471,8 @@ fn unchunk[data, kind]
             if at + 1 gt len[payload]
                 return error['the file ends 1 bytes early', 'magpie']
             width = byte[payload, at]
+            if width gt 32
+                return error['a text cell\'s code takes at most 32 bits, not `width`', 'magpie']
             codes = bitpack.unpacked[payload, at + 1, n, width]
             if not codes.ok
                 return error[codes.reason, 'magpie']
@@ -472,6 +504,9 @@ fn unchunk[data, kind]
         offs = _decode_ints[byte[payload, ms.at], payload, ms.at + 1, n]
         if not offs.ok
             return offs
+        for z in offs.vals
+            if z lte -1440 or z gte 1440
+                return error['a moment\'s offset is minutes within a day, not `z`', 'magpie']
         return moments_column[ms.vals, offs.vals, present]
     if kind eq 'vector'
         if enc ne 8 and enc ne 9
@@ -479,6 +514,8 @@ fn unchunk[data, kind]
         if len[payload] lt 4
             return error['the file ends `4 - len[payload]` bytes early', 'magpie']
         w = unpack[payload, 0, 4, little = true, signed = false]
+        if w lt 1 or w gt len[payload]
+            return error['vectors of `w` numbers in `len[payload]` bytes', 'magpie']
         per = 8
         if enc eq 9
             per = 4
@@ -634,3 +671,48 @@ test a_cell_past_its_dictionary_is_refused[]
     assert[unchunk[whole, 'text'].ok]
     torn = set[whole, len[whole] - 1, 255]
     assert[unchunk[torn, 'text'].reason eq 'a text cell names value 3 of 3']
+
+--- a chunk with any of its bytes changed, as a failing disk may hand it
+--- back, is refused, or read as so many cells of its kind: what it counts,
+--- where it points and what its texts spell are asked before they are used
+--- (a length of 64 bits, a text that is no UTF-8 or cut inside a character
+--- and an offset of days had each ended the program)
+test a_damaged_chunk_ends_no_program[]
+    none = sys.bytes[0]
+    gap = _second_missing[]
+    long = []
+    for i in range[40]
+        long = push[long, i % 3 * 1000000007]
+    names = frame.new[plain = ['Apple', 'bänana', 'cherry', 'durian', 'elder'], few = ['a', 'é', 'a', 'a', 'é']]
+    truths = push[none, 21]
+    cols = []
+    cols = push[cols, ints_column[_ints[3, 1, 2, 1000000, -7], gap]]
+    cols = push[cols, ints_column[_ints[100, 101, 102, 103, 104], none]]
+    cols = push[cols, ints_column[long, none]]
+    cols = push[cols, floats_column[_floats[1.5, -2.25, 0.0, 3.0, 0.5], gap]]
+    cols = push[cols, bools_column[truths, 5, gap]]
+    cols = push[cols, moments_column[_ints[0, 1000, 2000, 3000, 4000], _ints[0, 60, 0, -300, 0], none]]
+    cols = push[cols, vectors_column[2, concat[_floats[1.0, 0.0, 0.0, 1.0, 0.5], _floats[0.5, 2.0, 3.0, -1.0, 4.0]], none]]
+    cols = push[cols, names.plain]
+    cols = push[cols, names.few]
+    read_back = 0
+    refused = 0
+    for col in cols
+        n = len[col]
+        kind = cell_kind[col]
+        whole = chunk[col, 0, n, false]
+        for at in range[len[whole]]
+            for v in [0, 1, 127, 128, 255]
+                torn = set[whole, at, v]
+                if rows_in[torn] eq n
+                    got = unchunk[torn, kind]
+                    if got.ok
+                        assert[len[got] eq n]
+                        read_back = read_back + 1
+                    else
+                        refused = refused + 1
+    assert[read_back gt 500 and refused gt 500]
+    --- a text cut inside a character is no text
+    halved = chunk[names.few, 0, 5, false]
+    accent = find[halved, sys.bytes['é']]
+    assert[accent gt 0 and unchunk[set[halved, accent, 97], 'text'].reason eq 'a text cell is no UTF-8']

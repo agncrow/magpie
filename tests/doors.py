@@ -185,6 +185,44 @@ NO_REQUESTS = [
 DOOR = "use magpie\n\nserved = magpie.door['store', {port}]\nlog[served]\n"
 CLIENT = "use magpie\nuse frame\n\nd = 'http://127.0.0.1:{port}/orders'\nlog[magpie.head[d]]\nlog[magpie.batch[d, frame.new[id = [3], qty = [30]]]]\nlog[magpie.latest[d].qty]\nlog[magpie.lookup[d, ['id'], ['2'], ['qty']].qty]\nlog[magpie.latest[d, equal = ['3']].qty]\nlog[magpie.summary[d, [], ['qty'], ['sum']].qty_sum]\nlog[magpie.since[d, 1, 2].qty]\nlog[magpie.put[d, frame.new[id = [4], qty = [40]]]]\nlog[magpie.sync[d] gte 1]\nlog[len[magpie.merge[d]] gt 0]\nlog[magpie.batches[d].form]\nlog[magpie.lookup[d, ['nosuch'], ['1']].kind]\ne = 'http://127.0.0.1:{port}/notes'\nlog[magpie.batch[e, frame.new[id = [1, 2], note = ['red, green', 'the tables']], by = ['id'], stem = true]]\nlog[magpie.batch[e, frame.new[id = [1], note = ['blue']]]]\nlog[len[magpie.merge[e, every = true]] gt 0]\nlog[len[magpie.scan[e]]]\nlog[magpie.lookup[e, ['note'], ['red, green']].id]\nlog[magpie.search[e, 'note', ['red, green']].id]\nlog[magpie.search[e, 'note', ['table']].id]\nfor none in [magpie.latest[e, equal = ['9']], magpie.lookup[e, ['note'], ['no such']], magpie.since[e, 90], magpie.search[e, 'note', ['nowhere']]]\n    log['`len[none]` `none.columns`']\n"
 
+# rows sent to a log by its URL and the same rows written to one in a
+# directory: moments, numbers JSON has none for, columns without a value,
+# a log's name no URL has the characters for; a query too long for a head
+KINDS = """use magpie
+use frame
+use sys
+use magpie.fileformat
+use magpie.columnchunk
+
+u = 'http://127.0.0.1:{port}/by url/é'
+early = moment[1700000000.25]
+late = moment[1700000009.5]
+f = frame.new[id = [1, 2, 3], at = [early, late, early], px = [1.0, 2.0, 1.0 / 0.0], note = ['a', '', 'c'], e = [[1.0, 0.0], [0.5, 0.0 / 0.0], [0.0, 1.0]]]
+g = frame.new[id = [4, 5]]
+for name in ['at', 'px', 'note', 'e']
+    g.`name` = fileformat.missing_column[cell_kind[f.`name`], 0, 2]
+for rows in [f, g]
+    log[magpie.put[u, rows, by = ['id'], time = 'at'] eq magpie.put['kept', rows, by = ['id'], time = 'at']]
+log[magpie.commit[u, frame.head[f, 1], seen = 9, columns = ['id'], equal = ['1']] eq magpie.commit['kept', frame.head[f, 1], seen = 9, columns = ['id'], equal = ['1']]]
+log[magpie.sync[u] eq magpie.sync['kept']]
+a = magpie.scan['store/by url/é']
+b = magpie.scan['kept']
+for name in b.columns
+    x = a.`name`
+    y = b.`name`
+    cells = columnchunk.chunk[x, 0, 6, false]
+    log['`name` `cell_kind[x]` `cell_kind[x] eq cell_kind[y] and same[cells, columnchunk.chunk[y, 0, 6, false]]`']
+labels = frame.new[id = [1, 5, 9], at = [late, late, late], when = [early, early, early]]
+log[frame_json[magpie.prior[u, labels, ['px', 'note']]] eq frame_json[magpie.prior['kept', labels, ['px', 'note']]]]
+wide = []
+for i in range[3072]
+    wide = push[wide, 0.0123456789 * (i % 7) + 0.1]
+rows = frame.new[id = [1]]
+rows.e = [wide]
+log[magpie.batch['http://127.0.0.1:{port}/wide', rows, by = ['id']]]
+log[magpie.nearest['http://127.0.0.1:{port}/wide', 'e', wide].id]
+"""
+
 
 def http_door(interpreted):
     name = f'the verbs reach the {mode(interpreted)} door over HTTP'
@@ -224,6 +262,25 @@ def http_door(interpreted):
         whole_row = http(port, 'POST', '/shapes/prior', '[{"id": 1, "at": 9, "e": [2.0, 2.0]}]')
         if made != (200, '0') or whole_row != (200, '[{"at":9,"e":[2.0,2.0],"id":1}]'):
             return check(name, False, f'a join of whole rows: {made}, {whole_row}')
+        # rows are read in the kinds the log holds, or the request names: a
+        # time as text, a price without a fraction, a value no row has; and
+        # so are a label's key and time
+        ticks = [
+            http(port, 'POST', '/ticks/batch?by=id&time=at&kinds=px:float,note:text', '[{"id": 1, "at": "2026-01-01T09:30", "px": 10, "note": null, "unsaid": null}]'),
+            http(port, 'POST', '/ticks/put', '[{"id": 2, "at": "2026-01-02", "px": 11.5, "note": "x"}, {"id": 3.0, "at": null, "px": 12, "note": null}]'),
+            http(port, 'GET', '/ticks/latest'),
+            http(port, 'POST', '/ticks/prior?columns=px', '[{"id": "2", "at": "2026-01-05"}, {"id": 3, "at": "2026-01-05"}]'),
+            http(port, 'POST', '/ticks/put', '[{"id": 4, "at": "soon"}]'),
+        ]
+        told = [
+            (200, '0'),
+            (200, '1'),
+            (200, '[{"_pos":0,"at":"2026-01-01T09:30:00Z","id":1,"note":null,"px":10.0},{"_pos":1,"at":"2026-01-02","id":2,"note":"x","px":11.5},{"_pos":2,"at":null,"id":3,"note":null,"px":12.0}]'),
+            (200, '[{"at":"2026-01-05","id":"2","px":11.5},{"at":"2026-01-05","id":"3","px":null}]'),
+            (400, '{"error":"batch: column \'at\' holds \'soon\', which is no moment in ISO 8601 (\'2026-07-14T13:30:00Z\')"}'),
+        ]
+        if ticks != told:
+            return check(name, False, f'rows in the log\'s kinds: {ticks}, wanted {told}')
         # what is no request is refused, and the door answers the next
         for sent, want in NO_REQUESTS:
             got = raw(port, sent)
@@ -246,6 +303,10 @@ def http_door(interpreted):
         code, out, err = run(d, not interpreted, 'client.co')
         want = "1\n2\n[10, 20, 30]\n[20]\n[30]\n[60]\n[20, 30]\n3\ntrue\ntrue\n['segment']\nmagpie\n0\n2\ntrue\n3\n[1]\n[1]\n[2]\n0 ['_pos', 'id', 'note']\n0 ['_pos', 'id', 'note']\n0 []\n0 ['_pos', 'id', 'note', 'score']\n"
         check(name, out == want, f'the client printed {out!r}, wanted {want!r}: {err[-400:]}')
+        write(d, 'kinds.co', KINDS.replace('{port}', str(port)))
+        code, out, err = run(d, not interpreted, 'kinds.co')
+        want = 'true\ntrue\ntrue\ntrue\nid int true\nat moment true\npx float true\nnote text true\ne vector true\n_pos int true\ntrue\n0\n[1]\n'
+        check(f'rows sent by URL are the rows a directory holds ({mode(interpreted)} door)', out == want, f'the client printed {out!r}, wanted {want!r}: {err[-600:]}')
     finally:
         stop(door)
         shutil.rmtree(d, ignore_errors=True)
@@ -321,6 +382,72 @@ def astray(interpreted):
         shutil.rmtree(d, ignore_errors=True)
 
 
+GROWS = "use magpie\nuse frame\n\nfn two[n]\n    return magpie.batch['log', frame.new[id = [n * 2, n * 2 + 1], qty = [n, n]], by = ['id']]\n\nfor n in range[2]\n    b = two[n]\nearly = shell['cp -R log early']\nfor n in range[2, 4]\n    b = two[n]\nm = magpie.merge['log']\nfor n in range[4, 6]\n    b = two[n]\nlog[len[magpie.batches['log']]]\n"
+KEEPS_UP = "use magpie\nuse frame\n\nfn seen[dir]\n    rows = magpie.since[dir, 0]\n    if not rows.ok\n        return rows.reason\n    at = sort[rows, '_pos']._pos\n    return '`at[0]` to `at[len[at] - 1]`, `len[at]` rows'\n\nfor dir in ['copy', 'copy', 'copy', 'copy', 'copy', 'late', 'late']\n    got = magpie.follow[dir, '127.0.0.1', {port}]\n    said = seen[dir]\n    log['`got.ok`: `said`']\n"
+
+
+def cut_follow(interpreted):
+    """A follower whose passes are cut short, the connection closed after a
+    file or two, holds the log up to some position after each, no row
+    missing before it: the batches written after a merge had come before
+    the manifest that names the merge's segment, and a reader by position
+    went past the rows between. A first pass cut before the manifest came
+    is told as a log that lacks it."""
+    name = f'a follower cut short holds the log up to a position ({mode(interpreted)})'
+    d = fresh('cut-follow')
+    l = socket.socket()
+    l.bind(('127.0.0.1', 0))
+    l.listen(4)
+    port = l.getsockname()[1]
+    # the log each connection is served, and how many files before it is closed
+    passes = [('early', 99), ('log', 1), ('log', 1), ('log', 2), ('log', 99), ('log', 1), ('log', 99)]
+
+    def serve():
+        for folder, files in passes:
+            try:
+                c, _ = l.accept()
+            except OSError:
+                return
+            at = os.path.join(d, folder)
+            held = b''
+            try:
+                while True:
+                    while b'\n' not in held:
+                        more = c.recv(4096)
+                        if not more:
+                            raise OSError('closed')
+                        held += more
+                    line, held = held.split(b'\n', 1)
+                    if line == b'list':
+                        # as a leader lists them: a segment, the batches after it, the manifest
+                        names = sorted((n for n in os.listdir(at) if not n.startswith('.')), key=lambda n: (n == 'manifest', not n.startswith('S'), n))
+                        c.sendall(f'{len(names)}\n'.encode() + b''.join(f'{n} {os.path.getsize(os.path.join(at, n))}\n'.encode() for n in names))
+                        continue
+                    if files == 0:
+                        break
+                    files -= 1
+                    with open(os.path.join(at, line.decode()[4:]), 'rb') as f:
+                        data = f.read()
+                    c.sendall(f'{len(data)}\n'.encode() + data)
+            except OSError:
+                pass
+            c.close()
+
+    try:
+        write(d, 'grows.co', GROWS)
+        code, out, err = run(d, True, 'grows.co')
+        if code != 0 or out != '3\n':
+            return check(name, False, f'the log: {code} {out!r} {err[-400:]}')
+        threading.Thread(target=serve, daemon=True).start()
+        write(d, 'keeps_up.co', KEEPS_UP.replace('{port}', str(port)))
+        code, out, err = run(d, interpreted, 'keeps_up.co')
+        want = "true: 0 to 3, 4 rows\nfalse: 0 to 3, 4 rows\nfalse: 0 to 7, 8 rows\nfalse: 0 to 9, 10 rows\ntrue: 0 to 11, 12 rows\nfalse: magpie: the manifest of 'late' is missing: 'S000000000001.segment' there holds rows that no batch does\ntrue: 0 to 11, 12 rows\n"
+        check(name, code == 0 and out == want, f'{code} {out!r}, wanted {want!r}: {err[-400:]}')
+    finally:
+        l.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 # ── one log written by several processes ────────────────────────────
 
 FIRST_ROW = "use magpie\nuse frame\n\nfirst = magpie.batch['log', frame.new[id = ['x'], what = ['count'], n = [0]], by = ['id']]\nlog[first]\n"
@@ -361,6 +488,36 @@ def counted(interpreted):
         shutil.rmtree(d, ignore_errors=True)
 
 
+BESIDE = "use magpie\nuse frame\n\nfn round_of[i]\n    ids = []\n    ats = []\n    ns = []\n    words = []\n    es = []\n    for k in range[20]\n        ids = push[ids, k]\n        ats = push[ats, i]\n        ns = push[ns, i]\n        words = push[words, 'row `k` of round `i`']\n        es = push[es, [float[k], 1.0]]\n    return frame.new[id = ids, at = ats, n = ns, word = words, e = es]\n\nfn odd[f, many, least]\n    if len[f] ne many\n        return '`len[f]` rows, not `many`'\n    for i in range[many]\n        if f.n[i] ne f.n[0] or f.n[i] lt least\n            return 'a row of round `f.n[i]` beside `f.n[0]`, round `least` read before'\n    return ''\n\nwho = args[][0]\nif who eq 'first'\n    b = magpie.batch['log', round_of[0], by = ['id'], time = 'at']\n    log[b.ok]\nif who eq 'writer'\n    for i in range[1, 121]\n        b = magpie.batch['log', round_of[i]]\n        if not b.ok\n            log['a batch: `b.reason`']\n        if i % 2 eq 0\n            m = magpie.merge['log']\n            if not m.ok\n                log['a merge: `m.reason`']\n    w = write['end', 'yes']\nif who eq 'reader'\n    rounds = 0\n    least = 0\n    labels = frame.new[id = [3, 11], at = [1000, 1000]]\n    while not exists['end'] and rounds lt 100000\n        rounds = rounds + 1\n        a = magpie.latest['log']\n        if not a.ok\n            log['latest: `a.reason`']\n        else\n            why = odd[a, 20, least]\n            if len[why] gt 0\n                log['latest: `why`']\n            else\n                least = a.n[0] + 0\n            s = magpie.since['log', a._pos[0] + 0]\n            if not s.ok\n                log['since: `s.reason`']\n            else\n                if len[s] lt 20\n                    log['since: `len[s]` rows']\n        r = magpie.latest['log', lo = '5', hi = '9']\n        if not r.ok\n            log['latest of a range: `r.reason`']\n        else\n            why = odd[r, 5, least]\n            if len[why] gt 0\n                log['latest of a range: `why`']\n        g = magpie.summary['log', ['id'], ['n'], ['max']]\n        if not g.ok\n            log['summary: `g.reason`']\n        else\n            why = odd[frame.new[n = g.n_max], 20, least]\n            if len[why] gt 0\n                log['summary: `why`']\n        x = magpie.lookup['log', ['id'], ['7']]\n        if not x.ok\n            log['lookup: `x.reason`']\n        else\n            if len[x] eq 0\n                log['lookup: no rows']\n            else\n                if x.n[len[x] - 1] lt least\n                    log['lookup: round `x.n[len[x] - 1]` after `least`']\n        j = magpie.prior['log', labels, ['n']]\n        if not j.ok\n            log['prior: `j.reason`']\n        else\n            why = odd[j, 2, least]\n            if len[why] gt 0\n                log['prior: `why`']\n        h = magpie.search['log', 'word', ['round'], 5]\n        if not h.ok\n            log['search: `h.reason`']\n        else\n            if len[h] ne 5\n                log['search: `len[h]` rows']\n        c = magpie.nearest['log', 'e', [3.0, 1.0], 4]\n        if not c.ok\n            log['nearest: `c.reason`']\n        else\n            if len[c] ne 4\n                log['nearest: `len[c]` rows']\n        o = magpie.latest['log', equal = ['7']]\n        if not o.ok\n            log['latest of one key: `o.reason`']\n        else\n            why = odd[o, 1, least]\n            if len[why] gt 0\n                log['latest of one key: `why`']\n        t = magpie.metrics['log']\n        if not t.ok\n            log['metrics: `t.reason`']\n    if rounds lt 5\n        log['only `rounds` rounds read']\nif who ne 'first'\n    log['ended']\n"
+
+
+def beside(interpreted):
+    """Two processes that read a log by every verb while a third writes it
+    and merges after every second batch: no read is refused, and each is
+    the log as it was at one moment, no older than the read before. A
+    merge removes the files it folded, so a read may find one gone and
+    lists the files again: `latest` over a range of keys had not, and was
+    refused."""
+    name = f'readers beside a writer that merges are answered whole ({mode(interpreted)})'
+    d = fresh('beside')
+    try:
+        write(d, 'beside.co', BESIDE)
+        command = args_of(True, 'beside.co')
+        first = subprocess.run(command + ['first'], cwd=d, capture_output=True, text=True)
+        if first.returncode != 0 or first.stdout != 'true\n':
+            return check(name, False, f'the first rows: {first.returncode} {first.stdout!r} {first.stderr[-400:]}')
+        if not interpreted:
+            made = subprocess.run([CROW, 'build', 'beside.co'], cwd=d, env=dict(os.environ, CROW_BUILD_PROFILE='dev'), capture_output=True, text=True)
+            if made.returncode != 0:
+                return check(name, False, f'the build: {made.returncode} {made.stderr[-600:]}')
+            command = [os.path.join(d, 'beside')]
+        parts = [subprocess.Popen(command + [who], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for who in ('writer', 'reader', 'reader')]
+        said = [(p.communicate(), p.returncode) for p in parts]
+        check(name, all(code == 0 and out == 'ended\n' for (out, _), code in said), f'the writer and the readers: {said!r}'[:1200])
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 FOLDS = "use magpie\nuse frame\n\nif args[][0] eq 'writer'\n    for i in range[60]\n        b = magpie.batch['log', frame.new[id = ['`i`'], what = ['batch'], n = [i]]]\n        if not b.ok\n            log['a batch: `b.reason`']\n    w = write['end', 'yes']\nelse\n    for i in range[20000]\n        if not exists['end']\n            m = magpie.merge['log']\n            if not m.ok\n                if 'while this one ran' not in m.reason\n                    log['a merge: `m.reason`']\n            sleep[1]\nlog['ended']\n"
 FOLDED = "use magpie\nuse frame\n\nrows = magpie.since['log', 0]\nlog[len[rows]]\nlog[sort[rows, '_pos']._pos eq range[61]]\nm = magpie.merge['log']\nlog[m.ok]\nb = magpie.batches['log']\nlog[len[b[b.form eq 'batch']]]\nlog[len[magpie.latest['log']]]\n"
 
@@ -394,6 +551,36 @@ def folded(interpreted):
         want = '61\ntrue\ntrue\n0\n61\n'
         check(name, code == 0 and out == want, f'{code} {out!r}, wanted {want!r}: {err[-400:]}')
     finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# ── a write the disk refuses ────────────────────────────────────────
+
+REFUSED = "use magpie\nuse frame\n\nfn wrote[n]\n    b = magpie.batch['log', frame.new[id = [n], qty = [n * 10]], by = ['id']]\n    return b.ok\n\nlog[wrote[1]]\nshut = shell['chmod 555 log']\nlog[wrote[2]]\nlog[magpie.latest['log'].id]\nsleep[1200]\nlog[magpie.latest['log'].id]\nopened = shell['chmod 755 log']\nlog[wrote[3]]\nlog[magpie.latest['log'].id]\nlog[wrote[4]]\nlog[magpie.sync['log'] gt 0]\nlog[magpie.latest['log'].id]\n"
+AFTER_REFUSED = "use magpie\n\nlog[magpie.since['log', 0].id]\nlog[magpie.latest['log'].qty]\n"
+
+
+def refused(interpreted):
+    """A batch refused because the disk takes no file is in no read after,
+    then or once the disk takes files again, and the write after it is
+    kept: a compiled program had flushed the refused rows a moment later
+    and let the next batch's go."""
+    name = f'a batch the disk refuses comes back in no read and costs no later one ({mode(interpreted)})'
+    if os.geteuid() == 0:
+        print(f'  skip  {name}: root writes where no one may')
+        return
+    d = fresh('refused')
+    try:
+        write(d, 'refused.co', REFUSED)
+        write(d, 'after.co', AFTER_REFUSED)
+        code, out, err = run(d, interpreted, 'refused.co')
+        want = 'true\nfalse\n[1]\n[1]\ntrue\n[1, 3]\ntrue\ntrue\n[1, 3, 4]\n'
+        if code != 0 or out != want:
+            return check(name, False, f'{code} {out!r}, wanted {want!r}: {err[-400:]}')
+        code, out, err = run(d, True, 'after.co')
+        check(name, code == 0 and out == '[1, 3, 4]\n[10, 30, 40]\n', f'read by another program: {code} {out!r}: {err[-400:]}')
+    finally:
+        subprocess.run(['chmod', '-R', 'u+w', d])
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -692,10 +879,13 @@ def checks():
         http_door(interpreted)
         shared(interpreted)
         astray(interpreted)
+        cut_follow(interpreted)
         redis_door(interpreted)
         kafka_wire(interpreted)
         counted(interpreted)
+        beside(interpreted)
         folded(interpreted)
+        refused(interpreted)
         cut_claim(interpreted)
     cut_put(True)
     cut_put(False)

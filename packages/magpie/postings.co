@@ -149,8 +149,17 @@ fn _present[present, i]
         return true
     return bitand[byte[present, shift[i, -3]], shift[1, bitand[i, 7]]] ne 0
 
+--- `rows_in[data]`: how many rows an index's bytes say they hold, -1 where
+--- they are too short to say: asked before they are parsed, since bytes
+--- damaged on the disk may promise four billion rows of no bits
+fn rows_in[data]
+    if len[data] lt 5
+        return -1
+    return unpack[data, 0, 4, little = true, signed = false]
+
 --- `parsed[data]`: an index read back from its bytes; an error value of
---- kind `'magpie'` where they are cut short
+--- kind `'magpie'` where they are cut short, or a count in them is more
+--- than they can hold
 fn parsed[data]
     total = len[data]
     if total lt 5
@@ -165,6 +174,8 @@ fn parsed[data]
     nt = bitpack.read_var[data, at]
     if not nt.ok
         return nt
+    if nt[0] lt 0 or nt[0] gt total
+        return error['an index of `nt[0]` words in `total` bytes', 'magpie']
     at = nt[1]
     dict = []
     dfs = []
@@ -174,6 +185,8 @@ fn parsed[data]
         size = bitpack.read_var[data, at]
         if not size.ok
             return size
+        if size[0] lt 0 or size[0] gt total
+            return error['a word of `size[0]` bytes in `total`', 'magpie']
         at = size[1]
         if at + size[0] + 16 gt total
             return error['the file ends `at + size[0] + 16 - total` bytes early', 'magpie']
@@ -274,9 +287,12 @@ fn within[ix, word, edits]
     return out
 
 --- `blocks_of[ix, term]`: a term's postings, block by block; an error
---- value of kind `'magpie'` where the blob ends early
+--- value of kind `'magpie'` where the blob ends early, or they name a row
+--- the group lacks or a place past a row's last word
 fn blocks_of[ix, term]
     off = ix.offs[term]
+    if off lt 0 or off gt len[ix.blob]
+        return error['the index postings lie outside the index', 'magpie']
     stop = off + ix.lens[term]
     if stop gt len[ix.blob]
         return error['the index postings end early', 'magpie']
@@ -297,6 +313,8 @@ fn blocks_of[ix, term]
             delta = bitpack.read_var[ix.blob, at]
             if not delta.ok
                 return delta
+            if delta[0] lt 0 or delta[0] gte len[ix.lengths]
+                return error['the index posts a row its group lacks', 'magpie']
             row = last_row + delta[0]
             if row gte len[ix.lengths]
                 return error['the index posts a row its group lacks', 'magpie']
@@ -314,7 +332,11 @@ fn blocks_of[ix, term]
                 step = bitpack.read_var[ix.blob, at]
                 if not step.ok
                     return step
+                if step[0] lt 0 or step[0] gte ix.lengths[row]
+                    return error['the index posts a word past its text\'s end', 'magpie']
                 p = last_p + step[0]
+                if p gte ix.lengths[row]
+                    return error['the index posts a word past its text\'s end', 'magpie']
                 last_p = p
                 positions = push[positions, p]
                 at = step[1]

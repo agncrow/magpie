@@ -82,7 +82,7 @@ struct Last [position]
 --- a key's newest row, as the image holds it
 struct Newest [row]
 
---- the logs this process holds tails of: their directories
+--- the logs whose puts wait for a flush, by their directories
 struct Tails [dirs]
 
 --- a cell of a key: its form (1 an int, 2 a float, 3 a bool, 4 text, 6 a
@@ -93,7 +93,7 @@ struct Cell [form, whole, real, word]
 --- claims its flushes and its calls that wait were given
 struct Reached [count]
 
---- the name the list of tails is held under
+--- the name the list of logs that wait for a flush is held under
 fn _tails_name[]
     return 'magpie.tails'
 
@@ -115,10 +115,8 @@ fn _unread[name]
 struct Live [paths, number]
 
 --- the batch files and segments of the log: the manifest's segments, and
---- every batch file a segment does not cover. The directory is listed
---- before the manifest is read: a merge switches the manifest to its
---- segment and then removes the batches it folded, so a batch listed here
---- is on the disk or in a segment the manifest names (the manifest read
+--- every batch file a segment does not cover (`manifest.look_at`: the
+--- directory is listed before the manifest is read. The manifest read
 --- first, a merge on another thread between the two had left neither: the
 --- log read as empty, its next position went back to 0, and the number a
 --- segment already covers was given to a batch, which no reader sees and
@@ -127,9 +125,10 @@ fn _live_of[dir]
     found = ls[dir]
     if not found.ok
         return error['batch: cannot read \'`dir`\': `found.reason`', 'magpie']
-    m = manifest.listed[dir]
-    if not m.ok
-        return error[m.reason, 'magpie']
+    look = manifest.look_at[dir, found]
+    if not look.ok
+        return error[look.reason, 'magpie']
+    m = look.held
     paths = slice[['x'], 0, 0]
     lows = []
     highs = []
@@ -140,17 +139,15 @@ fn _live_of[dir]
         highs = push[highs, m.segments.high[i] + 0]
         if highs[i] gt top
             top = highs[i]
-    for name in found
-        n = manifest.number_of[name]
+    for n in look.numbers
         if n gt top
             top = n
-        if n gte 0
-            covered = false
-            for i in range[len[lows]]
-                if lows[i] lte n and n lte highs[i]
-                    covered = true
-            if not covered
-                paths = push[paths, '`dir`/`name`']
+        covered = false
+        for i in range[len[lows]]
+            if lows[i] lte n and n lte highs[i]
+                covered = true
+        if not covered
+            paths = push[paths, '`dir`/`manifest.batch_named[n]`']
     return Live[paths, top + 1]
 
 --- a file of the log as a refusal names it: the log as the program named
@@ -641,6 +638,15 @@ fn _held_newest[dir, rows, keyed, s]
             at = at + 1
     return n
 
+--- a frame's column of floats with each -0 its 0, its missing cells
+--- kept: the sum is over the numbers alone, whole, since one over a
+--- column that lacks a cell ends the program
+fn _one_zero[f, name, n]
+    whole = frame.select[f, [name]]
+    whole.`name` = floats_column[floats_of[f.`name`, 0, n], sys.bytes[0]]
+    whole.`name` = whole.`name` + 0.0
+    return floats_column[floats_of[whole.`name`, 0, n], present_of[f.`name`, 0, n]]
+
 --- the tail with rows appended: the next positions given as they
 --- arrive, the image and its positions kept current where it is built,
 --- the log's columns grown by any the rows bring; `answer` the first
@@ -684,7 +690,7 @@ fn _taken[held, f, said, id]
         --- (a float's -0 is its 0: held apart, the two were two keys to
         --- the merge and the table, and one to a read of the key)
         if cell_kind[numbered.`k`] eq 'float'
-            numbered.`k` = numbered.`k` + 0.0
+            numbered.`k` = _one_zero[numbered, k, n]
     --- (the image's columns grown with the log's, its rows fitted to them.
     --- A key's last position is held only beside the image: written at
     --- every put and read by nothing until the image is built, it had held
@@ -794,24 +800,29 @@ fn _kinds_of_writes[]
     return plain.next + checked.next + placed.next
 
 --- a log's tail ready for a write: the last flush's failure answered (an
---- error value, once), the log noted among the tails a flush goes over;
---- answers the name the tail is held under
+--- error value, once); answers the name the tail is held under
 fn _writing[dir]
     name = canonical[dir]
     clear = _failed_flush[name, dir]
     if not clear.ok
         return error[clear.reason, 'magpie']
-    revised = revise[_tails_name[], Tails[slice[['x'], 0, 0]], _noted, name]
     return name
 
 --- what a put answers: its refusal, or the first position its rows got,
---- a flush of them asked for
-fn _wrote[t]
+--- a flush of them asked for. (The log is noted once its rows are
+--- pending: noted before, a flush that ran between the two had found
+--- none, and taken the log off the list)
+fn _wrote[t, name]
     if len[t.refused] gt 0
         return error[t.refused, 'magpie']
     cut = _cut_pending[]
+    listed = _asked_to_flush[name]
     work = later[_flush_all]
     return t.answer
+
+--- a log put on the list of those a flush goes over
+fn _asked_to_flush[name]
+    return len[revise[_tails_name[], Tails[slice[['x'], 0, 0]], _noted, name].dirs]
 
 --- whether the rows a waiting call appended were handed back to it:
 --- another process wrote the log before a flush placed them. (Asked of the
@@ -856,7 +867,7 @@ fn put_rows[dir, f]
     --- and a parameter handed on through `revise` is typed by what it is
     --- handed, which a caller's parameter may not yet be)
     said = '`dir`'
-    return _wrote[revise[name, _unread[name], _appended, f, said, 0]]
+    return _wrote[revise[name, _unread[name], _appended, f, said, 0], name]
 
 --- `batch_rows[dir, f]`: the rows appended as `put_rows` appends them, and
 --- flushed: on the disk when it answers their first position. Rows that
@@ -951,11 +962,19 @@ fn batch_at[dir, f, expected]
         return -1
     return t.answer
 
---- the list of tails with a log's
+--- the list with a log on it
 fn _noted[known, name]
     if name in known.dirs
         return known
     return Tails[push[known.dirs, name]]
+
+--- the list with a log off it
+fn _taken_off[known, name]
+    out = slice[['x'], 0, 0]
+    for other in known.dirs
+        if other ne name
+            out = push[out, other]
+    return Tails[out]
 
 --- a claim no other flush of the process, and no other call that waits
 --- for its rows, was given
@@ -1205,12 +1224,19 @@ fn _flush_one[name, id]
             return written
     return _outrun[name]
 
---- every tail's pending rows flushed: the work a put asks for (a failure
---- is kept by the tail, for its next put or flush to answer)
+--- the pending rows of every log on the list flushed, each taken off it
+--- first, so a put meanwhile puts its log on it again: the work a put asks
+--- for. A failure is kept by the tail, for its next put or flush to answer,
+--- and its log stays on the list, to be tried again with the next put of any
+--- log. (Every log the process ever wrote had been gone over at every put:
+--- with eight hundred of them a put took three times as long)
 fn _flush_all[]
     known = recall[_tails_name[], Tails[slice[['x'], 0, 0]]]
     for name in known.dirs
+        off = revise[_tails_name[], Tails[slice[['x'], 0, 0]], _taken_off, name]
         done = _flush_one[name, 0]
+        if not done.ok
+            back = _asked_to_flush[name]
     return len[known.dirs]
 
 --- `flush_rows[dir]`: what is pending written as one batch file and
@@ -1512,6 +1538,18 @@ fn last_position[dir, asked]
     found = recall['`name`/#last/`key`', Last[-1]]
     return found.position
 
+--- `columns_held[dir]`: the columns the log holds, its files' and its
+--- pending rows' (`_pos` left out), as a `fileformat.Shape`: what the next
+--- rows are held to. An error value of kind `'magpie'` where its files
+--- disagree or one cannot be read
+fn columns_held[dir]
+    name = canonical[dir]
+    said = '`dir`'
+    t = revise[name, _unread[name], _ready, said]
+    if len[t.refused] gt 0
+        return error[t.refused, 'magpie']
+    return t.shape
+
 --- `shape_of[paths]`: the columns the files and the pending rows the
 --- paths name hold together (`fileformat.joined_shape`, each named by its
 --- path) — a reader answers in them whichever rows it finds, so a file
@@ -1799,6 +1837,16 @@ test rows_a_merge_folded_send_the_reader_back[]
     rows = pending_at['`zeros`/.pending@0-2']
     assert[str[rows.k[0]] eq str[rows.k[1]]]
     assert[newest_row[zeros, ['0']].v eq [2]]
+    --- (beside a missing key, which had ended the program)
+    some = []
+    for x in [-0.0, 0.0, 2.5]
+        some = push[some, x]
+    lacking = frame.new[v = [4, 5, 6]]
+    lacking.k = floats_column[some, push[sys.bytes[0], 5]]
+    assert[put_rows[zeros, lacking] eq 3 and newest_row[zeros, ['0']].v eq [4] and newest_row[zeros, ['2.5']].v eq [6]]
+    done = flush_rows[zeros]
+    rows = pending_at['`zeros`/.pending@3-5']
+    assert[rows.v eq [4, 6, 5] and str[rows.k[0]] eq '0' and not rows.k[2].ok]
     gone = rm[zeros]
 
 --- the tail read again keeps its image and its index where the log is as
@@ -2040,6 +2088,38 @@ test a_failed_write_keeps_nothing[]
     assert[r.footer.first eq 4 and r.footer.last eq 8]
     gone = rm[dir]
 
+--- a flush goes over the logs whose puts wait for one, and no other: it
+--- had gone over every log the process ever wrote, at every put. One whose
+--- flush failed waits on, until a flush of it is written
+test a_flush_goes_over_the_logs_that_wait[]
+    none = slice[['x'], 0, 0]
+    dirs = slice[['x'], 0, 0]
+    for i in range[3]
+        dir = _scratch['target/crow_tail_w`i`']
+        dirs = push[dirs, dir]
+        assert[put_rows[dir, frame.new[id = [i], qty = [10]]] eq 0]
+        done = flush_rows[dir]
+        assert[canonical[dir] not in recall[_tails_name[], Tails[none]].dirs]
+    dir = dirs[0]
+    name = canonical[dir]
+    t = revise[name, _unread[name], _appended, frame.new[id = [7], qty = [70]], dir, 0]
+    listed = _asked_to_flush[name]
+    listed = _asked_to_flush[name]
+    held = recall[_tails_name[], Tails[none]].dirs
+    assert[len[held] eq len[_taken_off[Tails[held], name].dirs] + 1]
+    --- (a directory under the name of the file its flush writes)
+    taken = _next_claim[]
+    flush = taken + 1
+    part = manifest.part_named['flush-`flush`']
+    made = mkdir['`dir`/`part`']
+    done = _flush_all[]
+    assert[name in recall[_tails_name[], Tails[none]].dirs and pending_of[dir] eq [1, 1, 1]]
+    done = _flush_all[]
+    assert[name not in recall[_tails_name[], Tails[none]].dirs and pending_of[dir] eq [0, -1, -1]]
+    assert[exists['`dir`/000000000001.batch']]
+    for dir in dirs
+        gone = rm[dir]
+
 --- a flush that stopped held its claim for good, and every batch after it
 --- waited for ever: it is waited for as long as told, its claim let go,
 --- and the log written again; the rows of the call that waited are let go
@@ -2085,7 +2165,12 @@ test a_put_keeps_each_columns_kind_and_the_columns_grow[]
     assert[put_rows[dir, frame.new[id = [4], note = ['d'], qty = [40], flag = [true]]] eq 3]
     assert[newest_row[dir, ['4']].columns eq ['id', 'note', 'qty', 'flag', '_pos']]
     assert[newest_row[dir, ['1']].columns eq ['id', 'note', 'qty', 'flag', '_pos']]
+    --- (the log's columns, as the next rows are held to them, the pending
+    --- ones' among them)
+    held = columns_held[dir]
+    assert[held.names eq ['id', 'note', 'qty', 'flag'] and held.kinds eq ['int', 'text', 'int', 'bool']]
     done = flush_rows[dir]
+    assert[columns_held[dir].names eq held.names and columns_held[dir].kinds eq held.kinds]
     total = 0
     for p in ls[dir]
         if manifest.number_of[p] gte 0
@@ -2101,4 +2186,5 @@ test a_put_keeps_each_columns_kind_and_the_columns_grow[]
     refused = put_rows[old, frame.new[id = [3], pnl = [3.5]]]
     assert[refused.reason eq 'batch: the log at \'target/crow_tail_o\' takes no rows while its files disagree: column \'pnl\' holds text in \'target/crow_tail_o/000000000000.batch\' and float in \'target/crow_tail_o/000000000001.batch\'']
     assert[newest_row[old, ['1']].reason eq 'magpie: column \'pnl\' holds text in \'target/crow_tail_o/000000000000.batch\' and float in \'target/crow_tail_o/000000000001.batch\'']
+    assert['takes no rows while its files disagree' in columns_held[old].reason]
     rm[old]

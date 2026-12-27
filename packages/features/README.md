@@ -102,8 +102,9 @@ group's rows with a `score`, the best first.
 ## Freshness and the registry
 
 `freshness[g]` answers a frame of one row: `head` (the log's last
-position), `rows` and `newest` (the time column's largest value
-written), from the log's figures and a summary pushed below the reader.
+position, -1 for none), `rows` and `newest` (the time column's largest
+value written, missing where the group has no rows), from the log's
+figures and a summary pushed below the reader.
 `define[dir, feature, g, meaning, computed = '', at = -1]` registers a
 feature — its name, its group's log, entity and time column, what it
 means and which function computes it — in the registry log at `dir`,
