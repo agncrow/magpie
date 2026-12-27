@@ -1,5 +1,6 @@
 --- The repository's root: the book's programs (crow test --book) and the
---- parity programs reach the package through crow_modules/magpie, a link
---- to packages/magpie, as a program that installs it does.
+--- parity programs reach the packages through crow_modules/magpie and
+--- crow_modules/kg, links to packages/magpie and packages/kg, as a
+--- program that installs them does.
 name = 'magpie_repository'
 deps = map[magpie = 'packages/magpie']

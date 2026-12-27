@@ -1,0 +1,59 @@
+--- An edge linked and unlinked by two threads at once stands the same way
+--- in both of a graph's logs, the edges and the edges in reverse. Compiled,
+--- the threads race: each write was two puts with nothing held between
+--- them, so one log could take the link last and the other the unlink, and
+--- a node's in-edges answered an edge its out-edges did not. Under
+--- `crow run -i` the threads run one after another.
+use magpie, frame, memory
+use kg
+
+--- whether a thread is done
+struct Done [yes]
+
+fn links[root, who, n]
+    for i in range[n]
+        p = kg.link[root, 'a', 'knows', 'b']
+        if not p.ok
+            log[p.reason]
+    remember['done.`who`', Done[true]]
+    return 0
+
+fn unlinks[root, who, n]
+    for i in range[n]
+        p = kg.unlink[root, 'a', 'knows', 'b']
+        if not p.ok
+            log[p.reason]
+    remember['done.`who`', Done[true]]
+    return 0
+
+g = 'parity-437'
+gone = rm[g]
+made = mkdir[g]
+later[links, g, 'l', 200]
+later[unlinks, g, 'u', 200]
+left = 2
+turns = 0
+while left gt 0 and turns lt 6000
+    left = 0
+    for who in ['l', 'u']
+        done = recall['done.`who`', Done[false]]
+        if not done.yes
+            left = left + 1
+    if left gt 0
+        sleep[10]
+        turns = turns + 1
+log['threads not done: `left`']
+ahead = magpie.scan['`g`/edges']
+behind = magpie.scan['`g`/back']
+log['writes: `len[ahead]` and `len[behind]`']
+apart = 0
+earlier = 0
+for i in range[len[ahead]]
+    if ahead.gone[i] ne behind.gone[i] or ahead.at[i] ne behind.at[i]
+        apart = apart + 1
+    if i gt 0
+        if ahead.at[i] lt ahead.at[i - 1]
+            earlier = earlier + 1
+log['places at which the two logs differ: `apart`']
+log['writes stamped earlier than the one before them: `earlier`']
+gone = rm[g]

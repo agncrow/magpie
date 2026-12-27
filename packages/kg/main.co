@@ -13,6 +13,7 @@
 --- takes them; a `rule` derives edges and links them back.
 use math
 use magpie, frame
+use memory
 
 --- the logs under the root
 fn _nodes[root]
@@ -67,17 +68,41 @@ fn link[root, src, rel, dst, weight = 1.0, origin = '', at = -1]
 fn unlink[root, src, rel, dst, at = -1]
     return _edge[root, src, rel, dst, 0.0, '', true, at]
 
+--- the position an edge took
+struct Linked [position]
+
 fn _edge[root, src, rel, dst, weight, origin, gone, at]
+    fwd = frame.new[src = [src], rel = [rel], dst = [dst], weight = [weight], source = [origin], gone = [gone]]
+    rev = frame.new[dst = [dst], rel = [rel], src = [src], weight = [weight], source = [origin], gone = [gone]]
+    made = revise['#kg`canonical[root]`', Linked[-1], _both, root, fwd, rev, at]
+    if not made.ok
+        return error[made.reason, 'magpie']
+    return made.position
+
+--- the edge written forward and back under one lock, the graph's own:
+--- two threads that linked and unlinked one edge at once had written it
+--- in one order forward and in the other back, and it stayed in one log
+--- and out of the other. Its moment is taken under the lock too, so an
+--- edge later in the logs is no earlier in time
+fn _both[was, root, fwd, rev, at]
     t = _when[at]
-    fwd = frame.new[src = [src], rel = [rel], dst = [dst], weight = [weight], source = [origin], gone = [gone], at = [t]]
-    rev = frame.new[dst = [dst], rel = [rel], src = [src], weight = [weight], source = [origin], gone = [gone], at = [t]]
-    p = magpie.put[_edges[root], fwd, by = ['src', 'rel', 'dst'], time = 'at']
+    ahead = fwd
+    ahead.at = [t]
+    behind = rev
+    behind.at = [t]
+    p = magpie.put[_edges[root], ahead, by = ['src', 'rel', 'dst'], time = 'at']
     if not p.ok
-        return p
-    q = magpie.put[_back[root], rev, by = ['dst', 'rel', 'src'], time = 'at']
+        return error[p.reason, 'magpie']
+    q = magpie.put[_back[root], behind, by = ['dst', 'rel', 'src'], time = 'at']
     if not q.ok
-        return q
-    return p
+        return error[q.reason, 'magpie']
+    return Linked[p]
+
+--- `_both` called with the kinds its lock hands it: a program that links
+--- nothing calls it nowhere else, and a function handed as a value takes
+--- its kinds from its calls
+fn _kinds_of_both[]
+    return _both[Linked[0], '', frame.new[], frame.new[], 0].position
 
 --- the nodes as of a position (every one with -1): the newest row of
 --- each id, the retired left out; no rows before the first node
@@ -306,9 +331,14 @@ fn _triple[root, s, r, o, upto]
         names = push[names, _name[o]]
     if len[cols] eq 0
         return error['a triple of three constants binds nothing: `s` `r` `o`', 'kg']
-    out = select[es, cols]
+    --- (each column put under its variable's name in a frame of its own:
+    --- renamed one at a time where they stood, `?dst` for a subject had
+    --- met the column `dst` not renamed yet, and one of the two was lost)
+    out = frame.new[]
     for i in range[len[cols]]
-        out = rename[out, cols[i], names[i]]
+        name = names[i]
+        col = cols[i]
+        out.`name` = es.`col`
     return out
 
 --- the bindings of a pattern over the graph as of a position: three
@@ -532,6 +562,12 @@ test a_match_joins_the_triples[]
     assert[of_alice.columns eq ['r', 'y'] and of_alice.r eq ['knows', 'works_at'] and of_alice.y eq ['bob', 'acme']]
     at_acme = sort[match[root, ['?who'], ['works_at'], ['acme']], 'who']
     assert[at_acme.columns eq ['who'] and at_acme.who eq ['alice', 'carol']]
+    --- variables named as the edges' own columns are, the other way round
+    turned = sort[match[root, ['?dst'], ['knows'], ['?src']], 'dst']
+    assert[turned.columns eq ['dst', 'src'] and turned.dst eq ['alice', 'bob'] and turned.src eq ['bob', 'carol']]
+    round = match[root, ['?rel'], ['?dst'], ['acme']]
+    assert[sort[round, 'rel'].rel eq ['alice', 'carol'] and round.dst eq ['works_at', 'works_at']]
+    assert[match[root, ['?dst'], ['hates'], ['?src']].columns eq ['dst', 'src']]
     assert[match[root, ['?x'], ['knows'], ['?x']].kind eq 'kg']
     assert[match[root, ['?x', '?z'], ['knows', 'knows'], ['?y', '?w']].kind eq 'kg']
     assert[match[root, ['alice'], ['knows'], ['bob']].kind eq 'kg']
