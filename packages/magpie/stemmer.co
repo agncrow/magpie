@@ -8,45 +8,58 @@
 --- part's own: `crow test packages/magpie/stemmer.co`, held to the kernel
 --- through its test-only row until the kernel goes.
 use sys
+use bits
+
+--- whether a letter is a, e, i, o or u
+fn _vowel[c]
+    return c eq 97 or c eq 101 or c eq 105 or c eq 111 or c eq 117
 
 --- whether letter `i` of the word is a consonant: a `y` is one after a
---- vowel and at the start
+--- vowel and at the start. A run of `y`s takes turns from its first,
+--- which the letter before the run decides — found by walking back, not
+--- by a call for each: a text of forty thousand `y`s had run a search
+--- out of the stack
 fn _consonant[w, i]
     c = byte[w, i]
-    if c eq 97 or c eq 101 or c eq 105 or c eq 111 or c eq 117
+    if _vowel[c]
         return false
-    if c eq 121
-        if i eq 0
-            return true
-        return not _consonant[w, i - 1]
-    return true
+    if c ne 121
+        return true
+    from = i
+    while from gt 0 and byte[w, from - 1] eq 121
+        from = from - 1
+    first = from eq 0 or _vowel[byte[w, from - 1]]
+    if bitand[i - from, 1] eq 0
+        return first
+    return not first
 
 --- the measure of the word's first `end` letters: how many times a run
---- of vowels is followed by a run of consonants
+--- of vowels is followed by a run of consonants. Read in one pass, each
+--- letter's kind from the one's before it
 fn _measure[w, end]
     m = 0
-    i = 0
-    while i lt end and _consonant[w, i]
-        i = i + 1
-    going = true
-    while going
-        while i lt end and not _consonant[w, i]
-            i = i + 1
-        if i gte end
-            going = false
-        else
+    before = false
+    for i in range[end]
+        c = byte[w, i]
+        here = not _vowel[c]
+        if c eq 121
+            here = not before
+        if i gt 0 and here and not before
             m = m + 1
-            while i lt end and _consonant[w, i]
-                i = i + 1
-            if i gte end
-                going = false
+        before = here
     return m
 
 --- whether the first `end` letters hold a vowel
 fn _has_vowel[w, end]
+    before = false
     for i in range[end]
-        if not _consonant[w, i]
+        c = byte[w, i]
+        here = not _vowel[c]
+        if c eq 121
+            here = not before
+        if not here
             return true
+        before = here
     return false
 
 --- whether the word ends in a doubled consonant
@@ -190,6 +203,13 @@ test porters_examples_stem_as_the_paper_says[]
     stems = ['caress', 'poni', 'ti', 'caress', 'cat', 'feed', 'agre', 'plaster', 'bled', 'motor', 'sing', 'conflat', 'troubl', 'size', 'hop', 'tan', 'fall', 'hiss', 'fizz', 'fail', 'file', 'happi', 'sky', 'relat', 'condit', 'ration', 'valenc', 'hesit', 'digit', 'conform', 'radic', 'differ', 'vile', 'analog', 'vietnam', 'predic', 'oper', 'feudal', 'decis', 'hope', 'callous', 'formal', 'sensit', 'sensibl', 'triplic', 'form', 'formal', 'electr', 'electr', 'hope', 'good', 'reviv', 'allow', 'infer', 'airlin', 'gyroscop', 'adjust', 'defens', 'irrit', 'replac', 'adjust', 'depend', 'adopt', 'homolog', 'commun', 'activ', 'angular', 'homolog', 'effect', 'bowdler', 'probat', 'rate', 'ceas', 'control', 'roll', 'run', 'gener', 'the', 'a', 'Fox', '2026']
     for i in range[len[samples]]
         assert[stem[samples[i]] eq stems[i]]
+    --- a `y` after a vowel or at the start is a consonant, after a
+    --- consonant a vowel, and in a run of them by turns
+    assert[stem['syzygy'] eq 'syzygi' and stem['yyying'] eq 'yy' and stem['toyed'] eq 'toi' and stem['yyed'] eq 'yy']
+    many = slice[['x'], 0, 0]
+    for i in range[20000]
+        many = push[many, 'y']
+    assert[len[stem[join[many, '']]] eq 20000]
     text = 'the quick brown foxes jumped over the lazily sleeping dogs while hopping and running generalizations about relational conditionals'
     seen = []
     for w in split[text, ' ']

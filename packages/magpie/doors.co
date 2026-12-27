@@ -1,0 +1,76 @@
+--- What Magpie's doors share (`use magpie.doors`): a connection read
+--- without waiting, how long a door waits for a new one, and the names a
+--- client may give a log. A door serves every connection from one loop,
+--- each polled in turn, so nothing it does for one may wait on it. The
+--- tests are the module's own, and tests/doors.py, which drives each door
+--- from outside
+use sys
+
+--- the wait of a read that is not to wait: as short as one can be (0
+--- waits for ever)
+fn brief[]
+    return 0.000001
+
+--- how long a door waits for a new connection, by how many turns have
+--- passed since anything came: not at all at first, then longer by a
+--- tenth of a millisecond a turn, up to five. (A door that waited five at
+--- every turn had answered a client's requests, sent one after another's
+--- reply, at a hundred and fifty a second)
+fn patience[quiet]
+    if quiet lt 20
+        return brief[]
+    if quiet lt 70
+        return float[quiet - 20] * 0.0001 + 0.0001
+    return 0.005
+
+--- what a connection holds: its bytes, and whether it is closed for more
+struct Heard [data, closed]
+
+--- `heard[c]`: what a connection holds and what has arrived on it since,
+--- read without waiting, 8 MB at most a turn, so one client's long
+--- request keeps no other waiting. `closed` where the client is done
+--- sending and nothing more came: what it sent before is answered first.
+--- An error value where it is closed and holds no byte
+fn heard[c]
+    have = leftover[c]
+    parts = []
+    parts = push[parts, have]
+    came = 0
+    over = false
+    while came lt 8388608
+        got = sys.recv[stream_of[c], 1048576, brief[]]
+        if not got.ok
+            if not starts[got.reason, 'no data']
+                over = true
+            break
+        if len[got] eq 0
+            over = true
+            break
+        parts = push[parts, got]
+        came = came + len[got]
+    if came gt 0
+        return Heard[concat[parts], false]
+    if over and len[have] eq 0
+        return error['closed', 'magpie']
+    return Heard[have, over]
+
+--- `plain[name]`: whether a name a client gave is one directory's name,
+--- and so no path out of a door's root (`../store`, `/etc`, an empty one,
+--- which is the root itself)
+fn plain[name]
+    if len[name] eq 0 or name eq '.' or name eq '..'
+        return false
+    return '/' not in name and '\\' not in name and '\n' not in name
+
+--- a name is one directory's, or none
+test a_logs_name_is_one_directory[]
+    assert[plain['orders'] and plain['orders.v1'] and plain['clicks:web'] and plain['..a']]
+    assert[not plain[''] and not plain['.'] and not plain['..']]
+    assert[not plain['../up'] and not plain['a/b'] and not plain['/tmp'] and not plain['a\\b']]
+
+--- a door waits no time while requests come, and five milliseconds a
+--- turn once none has for a while
+test a_quiet_door_waits_longer[]
+    assert[patience[1] lt 0.0001 and patience[19] lt 0.0001]
+    assert[patience[30] gt patience[21] and patience[69] lte 0.0051]
+    assert[patience[70] eq 0.005 and patience[100000] eq 0.005]

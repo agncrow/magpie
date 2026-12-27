@@ -13,6 +13,7 @@
 --- by its number, a segment `S000000000003.segment` by its counter.
 use sys
 use frame
+use memory
 use fileformat
 
 --- a log's manifest: its keys, its notes (their names in order, and their
@@ -62,9 +63,9 @@ fn _twelve[n]
 fn batch_named[number]
     return '`_twelve[number]`.batch'
 
---- `segment_named[counter]`: a segment's name by its counter
-fn segment_named[counter]
-    return 'S`_twelve[counter]`.segment'
+--- `segment_named[number]`: a segment's name by its number
+fn segment_named[number]
+    return 'S`_twelve[number]`.segment'
 
 --- whether a text is twelve digits
 fn _digits[s]
@@ -85,6 +86,36 @@ fn number_of[name]
         return -1
     return int[stem]
 
+--- `part_named[name]`: the name a file of the log is written under before
+--- it takes its own — this machine's name and this process's number in it,
+--- so two processes writing one log never write one part (they had: a
+--- flush's part was named by a count each process begins at 1, and one
+--- could link the other's rows as its own)
+fn part_named[name]
+    return '.`name`.`machine[]`.`process[]`.part'
+
+--- `left_over[name]`: whether a file is a part whose writer is gone: named
+--- by this machine, by a process that runs no more (a crash between the
+--- write and the link leaves one, a segment's of up to a gigabyte)
+fn left_over[name]
+    if not starts[name, '.'] or not ends[name, '.part']
+        return false
+    stem = slice[name, 0, len[name] - 5]
+    pieces = split[stem, '.']
+    pid = int[pieces[len[pieces] - 1]]
+    if not pid.ok
+        return false
+    if not ends[stem, '.`machine[]`.`pid`']
+        return false
+    return not alive[pid]
+
+--- `gone[reason]`: whether a refusal says a listed file is no longer
+--- there — a merge on another thread or in another process folded it
+--- between the listing and the read — so the listing is read once more
+--- (error 2 is a missing file's number on every system Crow runs on)
+fn gone[reason]
+    return '(os error 2)' in reason or 'a merge folded them' in reason
+
 --- `counter_of[name]`: the counter a segment's name says, -1 for another
 --- file
 fn counter_of[name]
@@ -101,7 +132,15 @@ fn listed[dir]
     path = '`dir`/manifest'
     if not exists[path]
         return unlisted[]
-    r = fileformat.opened[path]
+    return listed_at[dir, path]
+
+--- `listed_at[dir, path]`: the manifest of the log at `dir` as the file at
+--- `path` holds it (its own, or one a follower was handed and has not
+--- placed yet)
+fn listed_at[dir, path]
+    --- (read whole at once: a writer moves a new manifest over it, and the
+    --- footer of one read with the chunks of the next was no manifest)
+    r = fileformat.opened_whole[path]
     if not r.ok
         return error['magpie: the manifest of \'`dir`\': `r.reason`', 'magpie']
     cols = fileformat.wanted[r, segment_columns[]]
@@ -202,23 +241,27 @@ fn listed_bytes[m]
             blocks = push[blocks, sys.bytes[0]]
     return fileformat.finish[out, blocks, groups, cols, 0, -1, m.keys, m.note_names, m.note_texts]
 
---- `write_listed[dir, m]`: the manifest written — to `.manifest.part`,
---- flushed, moved over `manifest`, the directory flushed: one atomic
---- replacement; answers the manifest's path
+--- `write_listed[dir, m]`: the manifest written — to a part of this
+--- process's own, flushed, moved over `manifest`, the directory flushed:
+--- one atomic replacement; answers the manifest's path
 fn write_listed[dir, m]
     made = listed_bytes[m]
     if not made.ok
         return error[made.reason, 'magpie']
     path = '`dir`/manifest'
-    part = '`dir`/.manifest.part'
+    part_name = part_named['manifest']
+    part = '`dir`/`part_name`'
     written = store[part, made]
     if not written.ok
+        removed = rm[part]
         return error['magpie: cannot write the manifest of \'`dir`\': `written.reason`', 'magpie']
     synced = flushed[part]
     if not synced.ok
+        removed = rm[part]
         return error['magpie: cannot flush the manifest of \'`dir`\': `synced.reason`', 'magpie']
     placed = move[part, path]
     if not placed.ok
+        removed = rm[part]
         return error['magpie: cannot place the manifest of \'`dir`\': `placed.reason`', 'magpie']
     --- (best effort, as the kernel's: the directory's flush can fail where
     --- the name was placed)
@@ -236,15 +279,43 @@ fn key_words[named]
     front = join[slice[named, 0, n - 1], ', ']
     return '`front` and `named[n - 1]`'
 
+--- `same_names[a, b]`: whether two lists name the same columns in the
+--- same order (compared name by name: joined by commas, `['a,b']` had
+--- been `['a', 'b']`)
+fn same_names[a, b]
+    if len[a] ne len[b]
+        return false
+    for i in range[len[a]]
+        if a[i] ne b[i]
+            return false
+    return true
+
+--- the name a log's manifest is changed under: one thread at a time reads
+--- it, changes it and writes it, so neither of two changes is lost
+fn _change_of[dir]
+    return 'magpie.manifest`canonical[dir]`'
+
 --- `declare[dir, keyed, names, texts]`: the log's manifest written with
 --- its keys and its notes — the first write of a log, or new notes for
 --- one (a note given again is replaced, one not given kept); answers the
 --- manifest. Refused where the log is keyed otherwise
 fn declare[dir, keyed, names, texts]
+    said = '`dir`'
+    --- (each a list of text, said here: a parameter handed on through
+    --- `revise` is typed by what it is handed)
+    by = slice[push[keyed, ''], 0, len[keyed]]
+    noting = slice[push[names, ''], 0, len[names]]
+    notes = slice[push[texts, ''], 0, len[texts]]
+    return revise[_change_of[said], unlisted[], _declared, said, by, noting, notes]
+
+--- the declaration, under the manifest's name (`was` what the last change
+--- wrote, which the file is read for again: another process may have
+--- written it since)
+fn _declared[was, dir, keyed, names, texts]
     have = listed[dir]
     if not have.ok
         return error[have.reason, 'magpie']
-    if have.found and join[have.keys, ','] ne join[keyed, ',']
+    if have.found and not same_names[have.keys, keyed]
         return error['batch: the log at \'`dir`\' is keyed by `key_words[have.keys]`, not by `key_words[keyed]`', 'magpie']
     m = Listed[keyed, have.note_names, have.note_texts, have.segments, true]
     for i in range[len[names]]
@@ -253,6 +324,50 @@ fn declare[dir, keyed, names, texts]
     if not placed.ok
         return error[placed.reason, 'magpie']
     return m
+
+--- `replaced[dir, inputs, fresh]`: a merge's switch — the files named
+--- `inputs` let go, the segments `fresh` holds listed, in the order of
+--- their first positions — of the manifest as it is now, not as it was
+--- when the merge began: what was declared while it ran stays. Refused
+--- where another merge took one of the inputs meanwhile (a segment listed
+--- no more, a batch another segment covers): its rows would be held twice
+fn replaced[dir, inputs, fresh]
+    said = '`dir`'
+    --- (the names as a list of text and the segments as a frame, as
+    --- `declare` says its lists)
+    names = slice[push[inputs, ''], 0, len[inputs]]
+    rows = frame.head[fresh, len[fresh]]
+    return revise[_change_of[said], unlisted[], _replaced, said, names, rows]
+
+fn _replaced[was, dir, inputs, fresh]
+    m = listed[dir]
+    if not m.ok
+        return error[m.reason, 'magpie']
+    had = m.segments
+    for name in inputs
+        n = number_of[name]
+        there = false
+        for i in range[len[had]]
+            if n lt 0 and had.name[i] eq name
+                there = true
+            if n gte 0 and had.number[i] lte n and n lte had.high[i]
+                there = true
+        if (n lt 0 and not there) or (n gte 0 and there)
+            return error['batch: another merge of \'`dir`\' took \'`name`\' while this one ran', 'magpie']
+    kept = had
+    if len[had] gt 0
+        stays = slice[[true], 0, 0]
+        for i in range[len[had]]
+            stays = push[stays, had.name[i] not in inputs]
+        kept = had[stays]
+    both = []
+    both = push[both, kept]
+    both = push[both, fresh]
+    now_listed = with_segments[m, sort[frame.stack[both], ['first', 'name']]]
+    placed = write_listed[dir, now_listed]
+    if not placed.ok
+        return error[placed.reason, 'magpie']
+    return now_listed
 
 --- `catalog_of[dir]`: the manifest's segments as a frame — `name`,
 --- `level`, `number`, `high`, `first`, `last`, `rows`, `bytes`, `ranges`
@@ -275,7 +390,7 @@ test a_manifest_is_the_kernels[]
     nothing = slice[['x'], 0, 0]
     dir = 'target/crow_manifest_b'
     if exists[dir]
-        gone = rm[dir]
+        removed = rm[dir]
     made = mkdir[dir]
     assert[not listed[dir].found]
     keyed = ['day', 'symbol']
@@ -302,6 +417,40 @@ test a_manifest_is_the_kernels[]
     wrong = declare[dir, ['id'], nothing, nothing]
     assert[not wrong.ok]
     assert[wrong.reason eq 'batch: the log at \'target/crow_manifest_b\' is keyed by day and symbol, not by id']
+
+--- a merge's switch is made on the manifest as it is then: what was
+--- declared while the merge ran stays (the manifest had been written from
+--- the copy the merge began with), and a merge one of whose files another
+--- has taken is refused, its rows held once
+test a_merges_switch_keeps_what_was_declared[]
+    nothing = slice[['x'], 0, 0]
+    dir = 'target/crow_manifest_c'
+    if exists[dir]
+        removed = rm[dir]
+    made = mkdir[dir]
+    began = declare[dir, ['id'], nothing, nothing]
+    timed = declare[dir, ['id'], ['time'], ['at']]
+    texts = frame.new[name = ['S000000000000.segment'], ranges = ['']]
+    fresh = _segments_of[texts.name, push[[], 1], push[[], 0], push[[], 3], push[[], 0], push[[], 9], push[[], 10], push[[], 100], texts.ranges]
+    switched = replaced[dir, ['000000000000.batch', '000000000003.batch'], fresh]
+    assert[switched.ok]
+    m = listed[dir]
+    assert[len[m.segments] eq 1 and note_of[m, 'time'] eq 'at' and note_of[began, 'time'] eq '']
+    assert['another merge of' in replaced[dir, ['000000000002.batch'], fresh].reason]
+    assert['another merge of' in replaced[dir, ['S000000000007.segment'], fresh].reason]
+    assert[len[listed[dir].segments] eq 1]
+    --- a column's name may hold a comma: two names are not that one
+    assert[not same_names[['a,b'], ['a', 'b']] and same_names[['a', 'b'], ['a', 'b']] and same_names[nothing, nothing]]
+    assert['is keyed by id, not by' in declare[dir, ['id,at'], nothing, nothing].reason]
+
+--- a file is written under a part of its writer's own before it takes its
+--- name, and the part is a leftover once that writer is gone, no sooner
+test a_part_names_its_writer[]
+    part = part_named['manifest']
+    assert[part eq '.manifest.`machine[]`.`process[]`.part' and not left_over[part]]
+    assert[left_over['.S000000000003.segment.`machine[]`.999999999.part']]
+    for name in ['.manifest.elsewhere.999999999.part', '.manifest.part', '.part', '', 'manifest', '000000000001.batch']
+        assert[not left_over[name]]
 
 --- the names a log's files carry
 test names_say_their_numbers[]

@@ -9,15 +9,18 @@
 --- sys layer; the per-byte half (a message set to a frame and back, the
 --- checksums) is magpie.recordsets' (`message_rows`, `message_set`). The door
 --- serves every connection from one loop, polling each in turn, so both
---- modes run it the same way. One member per consumer group is served
---- in full; a second member joining makes the generation move, and the
---- first hears so at its heartbeat and joins again. The tests are the
---- part's own: `crow test packages/magpie/kafka.co`.
+--- modes run it the same way. A member joining or leaving a consumer
+--- group, or one silent for longer than its session, makes the group's
+--- generation move, and the others hear so at their heartbeats and join
+--- again. The tests are the part's own: `crow test
+--- packages/magpie/kafka.co`.
 use sys
 use magpie
 use recordsets
+use doors
 use frame
 use math
+use memory
 
 --- the wire's readers: a string (int16 length, -1 none), a bytes field
 --- (int32 length), and where each ends
@@ -69,6 +72,122 @@ fn _request[api, version, correlation, body]
     payload = concat[[pack[api, 2], pack[version, 2], pack[correlation, 4], _wstr['crow'], body]]
     return concat[pack[len[payload], 4], payload]
 
+--- a request's body by its api and version, as marks: `2`, `4` and `8`
+--- an int of so many bytes, `s` a string, `b` bytes, `(…)` an array of
+--- what is between; `-` for a request the door does not answer
+fn _layout[api, version]
+    if api eq 18
+        return ''
+    if version lt 0
+        return '-'
+    if api eq 0 and version lte 2
+        return '24(s(4b))'
+    if api eq 1 and version lte 2
+        return '444(s(484))'
+    if api eq 1 and version eq 3
+        return '4444(s(484))'
+    if api eq 2 and version eq 0
+        return '4(s(484))'
+    if api eq 2 and version eq 1
+        return '4(s(48))'
+    if api eq 3 and version lte 2
+        return '(s)'
+    if api eq 8 and version eq 0
+        return 's(s(48s))'
+    if api eq 8 and version eq 1
+        return 's4s(s(488s))'
+    if api eq 8 and version eq 2
+        return 's4s8(s(48s))'
+    if api eq 9 and version lte 1
+        return 's(s(4))'
+    if api eq 10 and version eq 0
+        return 's'
+    if api eq 11 and version eq 0
+        return 's4ss(sb)'
+    if api eq 11 and version eq 1
+        return 's44ss(sb)'
+    if api eq 12 and version eq 0
+        return 's4s'
+    if api eq 13 and version eq 0
+        return 'ss'
+    if api eq 14 and version eq 0
+        return 's4s(sb)'
+    return '-'
+
+--- where an array's marks close, from where they open
+fn _closed_at[marks, i]
+    depth = 0
+    j = i
+    while j lt len[marks]
+        mark = slice[marks, j, j + 1]
+        if mark eq '('
+            depth = depth + 1
+        if mark eq ')'
+            depth = depth - 1
+            if depth eq 0
+                return j
+        j = j + 1
+    return j
+
+--- where bytes laid out by the marks end, from a position; -1 where they
+--- are cut short, or a length among them is none (a request cut short had
+--- been read past its end, which stopped the door)
+fn _end_of[b, at, marks]
+    n = len[b]
+    pos = at
+    i = 0
+    while i lt len[marks]
+        mark = slice[marks, i, i + 1]
+        if mark eq '('
+            shut = _closed_at[marks, i]
+            inner = slice[marks, i + 1, shut]
+            if pos + 4 gt n
+                return -1
+            count = unpack[b, pos, 4]
+            pos = pos + 4
+            if count lt -1
+                return -1
+            k = 0
+            while k lt count
+                pos = _end_of[b, pos, inner]
+                if pos lt 0
+                    return -1
+                k = k + 1
+            i = shut + 1
+        else
+            width = 0
+            if mark eq 's'
+                width = 2
+            if mark eq 'b'
+                width = 4
+            if width gt 0
+                if pos + width gt n
+                    return -1
+                size = unpack[b, pos, width]
+                if size lt -1
+                    return -1
+                pos = pos + width
+                if size gt 0
+                    pos = pos + size
+            else
+                pos = pos + int[mark]
+            if pos gt n
+                return -1
+            i = i + 1
+    return pos
+
+--- whether a request is whole: its header, and its body as its api and
+--- version lay it out (one the door does not answer is let by, and
+--- refused by its name)
+fn _whole[req]
+    head_end = _end_of[req, 0, '224s']
+    if head_end lt 0
+        return false
+    marks = _layout[unpack[req, 0, 2], unpack[req, 2, 2]]
+    if marks eq '-'
+        return true
+    return _end_of[req, head_end, marks] gte 0
+
 --- the error codes the door answers
 fn _unknown_topic[]
     return 3
@@ -99,15 +218,21 @@ fn _answer_api_versions[version]
         return concat[body, pack[0, 4]]
     return body
 
+--- whether a topic may have the name: one directory's under the root (it
+--- had been a path as the client wrote it, `../store`), 249 letters at
+--- most, and not one the doors keep their own rows in
+fn _named[topic]
+    return doors.plain[topic] and len[topic] lte 249 and topic not in ['_offsets', '_groups', '_kv']
+
 --- the topics under the root: every directory whose name starts with no
---- underscore (the door's own logs do)
+--- underscore (the door's own logs do) and no dot
 fn _topics[root]
     names = ls[root]
     if not names.ok
         return []
     out = []
     for n in names
-        if not starts[n, '_'] and not ('.' in n)
+        if not starts[n, '_'] and not starts[n, '.'] and _named[n] and exists['`root`/`n`/.']
             out = push[out, n]
     return out
 
@@ -119,9 +244,13 @@ fn _ensure_topic[root, topic]
     dir = _topic_dir[root, topic]
     if not exists[dir]
         made = mkdir[dir]
+        if not made.ok
+            return error[made.reason, 'kafka']
     return dir
 
---- Metadata: this one broker, each topic one partition it leads
+--- Metadata: this one broker, each topic one partition it leads. No list
+--- of topics (or, in version 0, an empty one) asks for all of them; a
+--- topic that cannot have its name is answered so (17)
 fn _answer_metadata[root, version, body, host, port]
     count = unpack[body, 0, 4]
     wanted = []
@@ -130,20 +259,28 @@ fn _answer_metadata[root, version, body, host, port]
         for i in range[count]
             wanted = push[wanted, _str_at[body, at]]
             at = _after_str[body, at]
-    if count lte 0
+    if count lt 0 or (count eq 0 and version eq 0)
         wanted = _topics[root]
-    for t in wanted
-        made = _ensure_topic[root, t]
     broker = concat[[pack[0, 4], _wstr[host], pack[port, 4]]]
     if version gte 1
         broker = concat[broker, pack[-1, 2]]
     topics = sys.bytes['']
     for t in wanted
+        err = 0
+        if not _named[t]
+            err = 17
+        else
+            made = _ensure_topic[root, t]
+            if not made.ok
+                err = -1
         partition = concat[[pack[0, 2], pack[0, 4], pack[0, 4], _warray[[pack[0, 4]]], _warray[[pack[0, 4]]]]]
-        header = concat[pack[0, 2], _wstr[t]]
+        header = concat[pack[err, 2], _wstr[t]]
         if version gte 1
             header = concat[header, pack[0, 1]]
-        topics = concat[topics, concat[header, _warray[[partition]]]]
+        if err eq 0
+            topics = concat[topics, concat[header, _warray[[partition]]]]
+        else
+            topics = concat[topics, concat[header, pack[0, 4]]]
     out = _warray[[broker]]
     if version gte 2
         out = concat[out, _wstr['crow-magpie']]
@@ -184,17 +321,18 @@ fn _answer_produce[root, version, body]
             at = _after_bytes[body, at + 4]
             err = 0
             base = -1
-            if index ne 0
+            if index ne 0 or not _named[topic]
                 err = _unknown_topic[]
             else
-                dir = _ensure_topic[root, topic]
                 recs = recordsets.message_rows[payload]
                 if not recs.ok
                     err = 2
                 else
-                    base = _landed[dir, recs]
+                    dir = _ensure_topic[root, topic]
+                    if dir.ok
+                        base = _landed[dir, recs]
                     if base lt 0
-                        err = 2
+                        err = -1
             response = concat[[pack[index, 4], pack[err, 2], pack[base, 8]]]
             if version gte 2
                 response = concat[response, pack[-1, 8]]
@@ -207,35 +345,51 @@ fn _answer_produce[root, version, body]
         out = concat[out, pack[0, 4]]
     return out
 
---- the rows of a topic from an offset, as a message set, at most `most`
-fn _fetched[dir, offset, most]
-    rows = magpie.since[dir, offset]
+--- the rows of a topic from an offset, as a message set of `most` bytes or
+--- fewer — a message at least, so a consumer is never held at one longer
+--- than it asked for — and of a thousand messages at most. As many rows
+--- are read as are sent (every row past the offset had been read for a
+--- thousand, so a consumer far behind read the log again at each fetch);
+--- an error value where the log cannot be read, or is no topic's
+fn _fetched[dir, offset, top, most]
+    span = 1000
+    rows = magpie.since[dir, offset, offset + span - 1]
+    while rows.ok and len[rows] eq 0 and offset + span lt top
+        --- (no row at any of these positions: a log merged by its keys)
+        span = span * 8
+        rows = magpie.since[dir, offset, offset + span - 1]
     if not rows.ok
-        return sys.bytes['']
+        return error[rows.reason, 'kafka']
     if len[rows] eq 0
         return sys.bytes['']
-    taken = frame.head[rows, most]
+    taken = frame.head[rows, 1000]
     --- the rows as the log holds them, the offset the log's position (the
     --- producer's own offset column, kept as written, overwritten here)
     out = taken
     out.offset = taken._pos
-    encoded = recordsets.message_set[out]
+    encoded = recordsets.message_set[out, most]
     if not encoded.ok
-        return sys.bytes['']
+        return error[encoded.reason, 'kafka']
     return encoded
 
---- the position past a log's last row, 0 for none
+--- the position past a log's last row, 0 for none; an error value where
+--- the log cannot be read (it had been 0, and a consumer told that its
+--- offset was past the end began again from the start)
 fn _watermark[dir]
     h = magpie.head[dir]
     if not h.ok
-        return 0
+        return error[h.reason, 'kafka']
     return h + 1
 
 --- Fetch: each partition's rows from the offset asked, the high watermark
---- the position past the log's last; an offset past it is out of range
+--- the position past the log's last; an offset past it is out of range,
+--- a log that cannot be read an unknown error (-1). As many bytes as were
+--- asked for: a partition's, and version 3's of the whole answer
 fn _answer_fetch[root, version, body]
     at = 12
+    left = 2147483647
     if version gte 3
+        left = unpack[body, 12, 4]
         at = 16
     count = unpack[body, at, 4]
     at = at + 4
@@ -249,19 +403,32 @@ fn _answer_fetch[root, version, body]
         for j in range[parts]
             index = unpack[body, at, 4]
             offset = unpack[body, at + 4, 8]
+            most = unpack[body, at + 12, 4]
             at = at + 16
             err = 0
             watermark = 0
             payload = sys.bytes['']
             dir = _topic_dir[root, topic]
-            if index ne 0 or not exists[dir]
+            if index ne 0 or not _named[topic] or not exists[dir]
                 err = _unknown_topic[]
             else
-                watermark = _watermark[dir]
-                if offset gt watermark or offset lt 0
-                    err = 1
+                top = _watermark[dir]
+                if not top.ok
+                    err = -1
                 else
-                    payload = _fetched[dir, offset, 1000]
+                    watermark = top + 0
+                    if offset gt watermark or offset lt 0
+                        err = 1
+                    else
+                        if left gt 0 and offset lt watermark
+                            --- (a limit of no bytes takes one message, as a
+                            --- limit less than its size does)
+                            got = _fetched[dir, offset, watermark, max[min[most, left], 1]]
+                            if not got.ok
+                                err = -1
+                            else
+                                payload = got
+                                left = left - len[payload]
             answers = concat[answers, concat[[pack[index, 4], pack[err, 2], pack[watermark, 8], _wbytes[payload]]]]
         topics = concat[topics, concat[_wstr[topic], _array[parts, answers]]]
     out = _array[count, topics]
@@ -271,7 +438,9 @@ fn _answer_fetch[root, version, body]
 
 --- whether a fetch has nothing to answer yet: every partition asked is at
 --- its high watermark (a client asks to wait up to `max_wait_ms` then)
-fn _fetch_waits[root, version, body]
+fn _fetch_waits[root, req]
+    version = unpack[req, 2, 2]
+    body = slice[req, _after_str[req, 8], len[req]]
     at = 12
     if version gte 3
         at = 16
@@ -287,26 +456,51 @@ fn _fetch_waits[root, version, body]
             offset = unpack[body, at + 4, 8]
             at = at + 16
             dir = _topic_dir[root, topic]
-            if index ne 0 or not exists[dir]
+            if index ne 0 or not _named[topic] or not exists[dir]
                 return false
-            if offset lt _watermark[dir]
+            top = _watermark[dir]
+            if not top.ok
+                return false
+            if offset ne top + 0
                 return false
     return true
 
---- a fetch's wait, in seconds
-fn _fetch_wait[body]
-    return float[unpack[body, 4, 4]] / 1000.0
+--- how long a request may wait for rows, in seconds: a fetch as long as
+--- it asks, five minutes at most, and no other at all
+fn _may_wait[req]
+    if unpack[req, 0, 2] ne 1
+        return 0.0
+    asked = float[unpack[req, _after_str[req, 8] + 4, 4]] / 1000.0
+    return min[max[asked, 0.0], 300.0]
 
 --- ListOffsets: the latest offset is the position past the last row, the
 --- earliest the first a file still holds
 fn _earliest[dir]
     files = magpie.batches[dir]
     if not files.ok
-        return 0
+        return error[files.reason, 'kafka']
     live = files[files.form eq 'batch' or files.form eq 'segment']
     if len[live] eq 0
         return 0
     return min[live.first]
+
+--- the first row of a topic stamped at a moment (milliseconds) or after
+--- it: its offset and its stamp, -1 and -1 where there is none
+struct Stamped [offset, at]
+
+fn _first_from[dir, stamp]
+    if not exists['`dir`/manifest'] and magpie.head[dir] lt 0
+        return Stamped[-1, -1]
+    found = magpie.summary[dir, [], ['_pos'], ['min'], on = ['at'], ops = ['ge'], equal = ['`stamp`']]
+    if not found.ok
+        return error[found.reason, 'kafka']
+    if len[found] eq 0
+        return Stamped[-1, -1]
+    first = int[found._pos_min[0]]
+    rows = magpie.since[dir, first, first, ['at']]
+    if not rows.ok
+        return error[rows.reason, 'kafka']
+    return Stamped[first + 0, int[rows.at[0]]]
 
 fn _answer_list_offsets[root, version, body]
     count = unpack[body, 4, 4]
@@ -326,18 +520,32 @@ fn _answer_list_offsets[root, version, body]
                 at = at + 4
             err = 0
             offset = -1
+            stamped = -1
             dir = _topic_dir[root, topic]
-            if index ne 0 or not exists[dir]
+            if index ne 0 or not _named[topic] or not exists[dir]
                 err = _unknown_topic[]
             else
-                if stamp eq -2
-                    offset = _earliest[dir]
+                if stamp gte 0
+                    --- (a moment: the first row stamped then or after — it
+                    --- had been answered with the log's end)
+                    hit = _first_from[dir, stamp]
+                    if not hit.ok
+                        err = -1
+                    else
+                        offset = hit.offset
+                        stamped = hit.at
                 else
-                    offset = _watermark[dir]
+                    edge = _watermark[dir]
+                    if stamp eq -2
+                        edge = _earliest[dir]
+                    if not edge.ok
+                        err = -1
+                    else
+                        offset = int[edge]
             if version eq 0
                 answers = concat[answers, concat[[pack[index, 4], pack[err, 2], _array[1, pack[offset, 8]]]]]
             else
-                answers = concat[answers, concat[[pack[index, 4], pack[err, 2], pack[-1, 8], pack[offset, 8]]]]
+                answers = concat[answers, concat[[pack[index, 4], pack[err, 2], pack[stamped, 8], pack[offset, 8]]]]
         topics = concat[topics, concat[_wstr[topic], _array[parts, answers]]]
     return _array[count, topics]
 
@@ -353,11 +561,11 @@ fn _no_members[]
 
 fn _group_rows[root, gid]
     dir = '`root`/_groups'
-    if not exists[dir]
+    if not exists['`dir`/manifest']
         return _no_members[]
     every = magpie.latest[dir]
     if not every.ok
-        return _no_members[]
+        return error[every.reason, 'kafka']
     if len[every] eq 0
         return _no_members[]
     return every[every.gid eq gid and every.generation gte 0]
@@ -365,16 +573,37 @@ fn _group_rows[root, gid]
 fn _generation[rows]
     if len[rows] eq 0
         return 0
-    return max[rows.generation]
+    return int[max[rows.generation]]
 
-fn _group_write[root, gid, generation, member, leader, protocol, meta, assignment]
+--- one of the door's own logs folded every 256 of its rows: a commit or a
+--- member's word is a file, and none had ever been folded, so the
+--- directory grew by one at every commit for good
+fn _tidied[dir, first, count]
+    if int[(first + count) / 256] gt int[first / 256]
+        made = magpie.merge[dir]
+    return first
+
+--- a group's rows written, all of them in one batch (the groups log is
+--- keyed by the group and the member: its first batch declares so, and
+--- every later one names the same keys)
+fn _group_write[root, rows]
     dir = '`root`/_groups'
     if not exists[dir]
         made = mkdir[dir]
-    row = frame.new[gid = [gid], generation = [generation], member = [member], leader = [leader], protocol = [protocol], meta = [meta], assignment = [assignment]]
-    --- the groups log is keyed by the group and the member: its first
-    --- batch declares so, and every later one names the same keys
-    return magpie.batch[dir, row, by = ['gid', 'member']]
+    wrote = magpie.batch[dir, rows, by = ['gid', 'member']]
+    if not wrote.ok
+        return error[wrote.reason, 'kafka']
+    return _tidied[dir, wrote, len[rows]]
+
+--- a member's row
+fn _member_row[gid, generation, member, leader, protocol, meta, assignment]
+    return frame.new[gid = [gid], generation = [generation], member = [member], leader = [leader], protocol = [protocol], meta = [meta], assignment = [assignment]]
+
+--- rows of members to be written, none yet (a group's name is any text,
+--- an empty one too, so none is picked out by the name it was asked by)
+fn _no_rows_yet[]
+    none = _member_row['-', 0, '-', '-', '-', '-', '-']
+    return none[none.gid eq '']
 
 --- the members of a group's current generation, earliest first
 fn _current[rows]
@@ -383,9 +612,97 @@ fn _current[rows]
     gen = _generation[rows]
     return sort[rows[rows.generation eq gen], '_pos']
 
+--- the rows of the members present that are carried to a generation, each
+--- with no assignment yet, and of those who are gone from it
+fn _carried[gid, present, gone, generation, leader]
+    out = _no_rows_yet[]
+    for i in range[len[present]]
+        who = str[present.member[i]]
+        row = _member_row[gid, generation, who, leader, str[present.protocol[i]], str[present.meta[i]], '']
+        if who in gone
+            row = _member_row[gid, -1, who, '', '', '', '']
+        out = frame.stack[[out, row]]
+    return out
+
+--- a group's leader: the one it has, where that member is among those
+--- present, else the earliest of them
+fn _leader_of[present]
+    leader = str[present.leader[0]]
+    if len[present[present.member eq leader]] eq 0
+        leader = str[present.member[0]]
+    return leader
+
+--- a member as the door last heard from it: when, and for how many
+--- seconds it may be silent, its session. Held in the process's memory —
+--- a door started anew takes every member as heard from then
+struct Pulse [at, session]
+
+fn _pulse[root, gid, member]
+    return 'magpie.kafka/`root`/`gid`/`member`'
+
+--- a member heard from now; its session, or 0 to keep the one it has
+fn _spoke[root, gid, member, session]
+    kept = session
+    if kept lte 0.0
+        kept = recall[_pulse[root, gid, member], Pulse[0.0, 30.0]].session
+    remember[_pulse[root, gid, member], Pulse[float[now[]], kept]]
+    return kept
+
+--- the members present that have been silent for longer than their session
+fn _silent[root, gid, present]
+    out = slice[['x'], 0, 0]
+    for i in range[len[present]]
+        who = str[present.member[i]]
+        last = recall[_pulse[root, gid, who], Pulse[0.0, 30.0]]
+        if last.at eq 0.0
+            kept = _spoke[root, gid, who, 30.0]
+        else
+            if float[now[]] - last.at gt last.session
+                out = push[out, who]
+    return out
+
+--- a group's rows with the members gone let go: the others move to the
+--- next generation, to hear of it at their heartbeats and join again
+fn _let_go[root, gid, rows, gone]
+    present = _current[rows]
+    staying = present
+    for who in gone
+        staying = staying[staying.member ne who]
+        forget[_pulse[root, gid, who]]
+    leader = ''
+    if len[staying] gt 0
+        leader = _leader_of[staying]
+    wrote = _group_write[root, _carried[gid, present, gone, _generation[rows] + 1, leader]]
+    if not wrote.ok
+        return error[wrote.reason, 'kafka']
+    return _group_rows[root, gid]
+
+--- a group as it is now: the members silent past their session let go.
+--- (One that was killed says no word of leaving: it had stayed in its
+--- group for good, its leader, and the consumer started in its place
+--- waited for an assignment that never came)
+fn _group_now[root, gid, rows]
+    gone = _silent[root, gid, _current[rows]]
+    if len[gone] eq 0
+        return rows
+    return _let_go[root, gid, rows, gone]
+
+--- a member's word taken: its group as it is now, no row where the group
+--- does not know the member
+fn _word_of[root, gid, member]
+    rows = _group_rows[root, gid]
+    if not rows.ok
+        return error[rows.reason, 'kafka']
+    present = _current[rows]
+    if len[present[present.member eq member]] eq 0
+        return _no_members[]
+    kept = _spoke[root, gid, member, 0.0]
+    return _group_now[root, gid, rows]
+
 --- JoinGroup: a member joins its group. A member the current generation
---- knows joins it again (a rebalance it was told of); a new member opens
---- the next generation and carries the others forward, each with no
+--- knows joins it again (a rebalance it was told of), and keeps what the
+--- leader assigned it; a new member, or one that reads other topics now,
+--- opens the next generation and carries the others forward, each with no
 --- assignment yet, so every member hears of the rebalance at its heartbeat
 --- and joins again; the leader is the earliest member present. The answer
 --- lists every member of the generation with its metadata, which the
@@ -393,6 +710,7 @@ fn _current[rows]
 fn _answer_join_group[root, version, body]
     gid = _str_at[body, 0]
     at = _after_str[body, 0]
+    session = float[unpack[body, at, 4]] / 1000.0
     at = at + 4
     if version gte 1
         at = at + 4
@@ -409,24 +727,34 @@ fn _answer_join_group[root, version, body]
         meta = _bytes_at[body, at]
     if member eq ''
         member = 'crow-`hex[random[6]]`'
-    rows = _group_rows[root, gid]
+    refused = concat[[pack[-1, 2], pack[-1, 4], _wstr[''], _wstr[''], _wstr[member], _warray[[]]]]
+    kept = _spoke[root, gid, member, session]
+    known = _group_rows[root, gid]
+    if not known.ok
+        return refused
+    rows = _group_now[root, gid, known]
+    if not rows.ok
+        return refused
     present = _current[rows]
-    known = len[present[present.member eq member]] gt 0
     generation = _generation[rows]
-    if not known
-        generation = generation + 1
+    packed = base64[meta]
     leader = member
     if len[present] gt 0
-        leader = str[present.leader[0]]
-        if len[present[present.member eq leader]] eq 0
-            leader = str[present.member[0]]
-    if not known
-        for i in range[len[present]]
-            carried = _group_write[root, gid, generation, str[present.member[i]], leader, str[present.protocol[i]], str[present.meta[i]], '']
-    wrote = _group_write[root, gid, generation, member, leader, protocol, base64[meta], '']
-    if not wrote.ok
-        return concat[[pack[2, 2], pack[-1, 4], _wstr[''], _wstr[''], _wstr[member], _warray[[]]]]
-    now_rows = _current[_group_rows[root, gid]]
+        leader = _leader_of[present]
+    own = present[present.member eq member]
+    again = false
+    if len[own] gt 0
+        again = str[own.meta[0]] eq packed and str[own.protocol[0]] eq protocol
+    if not again
+        generation = generation + 1
+        others = _carried[gid, present[present.member ne member], slice[['x'], 0, 0], generation, leader]
+        wrote = _group_write[root, frame.stack[[others, _member_row[gid, generation, member, leader, protocol, packed, '']]]]
+        if not wrote.ok
+            return refused
+        rows = _group_rows[root, gid]
+        if not rows.ok
+            return refused
+    now_rows = _current[rows]
     members = sys.bytes['']
     for i in range[len[now_rows]]
         decoded = unbase64[str[now_rows.meta[i]]]
@@ -434,6 +762,9 @@ fn _answer_join_group[root, version, body]
     return concat[[pack[0, 2], pack[generation, 4], _wstr[protocol], _wstr[leader], _wstr[member], _array[len[now_rows], members]]]
 
 --- SyncGroup: the leader's assignments kept, each member answered its own
+--- — 27 while the leader has not assigned it one, 25 for a member the
+--- group does not know, 22 for a generation it has moved on from (whose
+--- rows had been written over the current one's)
 fn _answer_sync_group[root, body]
     gid = _str_at[body, 0]
     at = _after_str[body, 0]
@@ -443,38 +774,35 @@ fn _answer_sync_group[root, body]
     at = _after_str[body, at]
     count = unpack[body, at, 4]
     at = at + 4
-    rows = _group_rows[root, gid]
-    mine = sys.bytes['']
-    for i in range[count]
-        who = _str_at[body, at]
-        at = _after_str[body, at]
-        given = _bytes_at[body, at]
-        at = _after_bytes[body, at]
-        if who eq member
-            mine = given
-        known = rows[rows.member eq who]
-        protocol = ''
-        meta = ''
-        if len[known] gt 0
-            protocol = known.protocol[0]
-            meta = known.meta[0]
-        wrote = _group_write[root, gid, generation, who, member, protocol, meta, base64[given]]
-    if len[mine] eq 0
-        mine = _kept_assignment[root, gid, member]
+    rows = _word_of[root, gid, member]
+    if not rows.ok
+        return concat[pack[-1, 2], _wbytes[sys.bytes['']]]
+    if len[rows] eq 0
+        return concat[pack[25, 2], _wbytes[sys.bytes['']]]
+    if generation ne _generation[rows]
+        return concat[pack[22, 2], _wbytes[sys.bytes['']]]
+    present = _current[rows]
+    own = present[present.member eq member]
+    mine = unbase64[str[own.assignment[0]]]
+    if count gt 0
+        out = _no_rows_yet[]
+        for i in range[count]
+            who = _str_at[body, at]
+            at = _after_str[body, at]
+            given = _bytes_at[body, at]
+            at = _after_bytes[body, at]
+            if who eq member
+                mine = given
+            known = present[present.member eq who]
+            if len[known] gt 0
+                out = frame.stack[[out, _member_row[gid, generation, who, member, str[known.protocol[0]], str[known.meta[0]], base64[given]]]]
+        if len[out] gt 0
+            wrote = _group_write[root, out]
+            if not wrote.ok
+                return concat[pack[-1, 2], _wbytes[sys.bytes['']]]
     if len[mine] eq 0 and count eq 0
         return concat[pack[27, 2], _wbytes[sys.bytes['']]]
     return concat[pack[0, 2], _wbytes[mine]]
-
---- the assignment the leader stored for a member, or no bytes
-fn _kept_assignment[root, gid, member]
-    rows = _group_rows[root, gid]
-    own = rows[rows.member eq member]
-    if len[own] eq 0 or own.assignment[0] eq ''
-        return sys.bytes['']
-    decoded = unbase64[own.assignment[0]]
-    if not decoded.ok
-        return sys.bytes['']
-    return decoded
 
 --- Heartbeat: the member's generation is the group's, or a rebalance is
 --- on (27); a member the group does not know is unknown (25)
@@ -483,8 +811,10 @@ fn _answer_heartbeat[root, body]
     at = _after_str[body, 0]
     generation = unpack[body, at, 4]
     member = _str_at[body, at + 4]
-    rows = _group_rows[root, gid]
-    if len[rows] eq 0 or len[rows[rows.member eq member]] eq 0
+    rows = _word_of[root, gid, member]
+    if not rows.ok
+        return pack[-1, 2]
+    if len[rows] eq 0
         return pack[25, 2]
     if generation ne _generation[rows]
         return pack[27, 2]
@@ -496,57 +826,87 @@ fn _answer_heartbeat[root, body]
 fn _answer_leave_group[root, body]
     gid = _str_at[body, 0]
     member = _str_at[body, _after_str[body, 0]]
-    rows = _group_rows[root, gid]
-    present = _current[rows]
-    if len[present[present.member eq member]] eq 0
+    rows = _word_of[root, gid, member]
+    if not rows.ok
+        return pack[-1, 2]
+    if len[rows] eq 0
         return pack[25, 2]
-    gone = _group_write[root, gid, -1, member, '', '', '', '']
-    staying = present[present.member ne member]
-    if len[staying] gt 0
-        generation = _generation[rows] + 1
-        leader = str[staying.member[0]]
-        for i in range[len[staying]]
-            carried = _group_write[root, gid, generation, str[staying.member[i]], leader, str[staying.protocol[i]], str[staying.meta[i]], '']
+    staying = _let_go[root, gid, rows, [member]]
+    if not staying.ok
+        return pack[-1, 2]
     return pack[0, 2]
 
---- OffsetCommit: each offset a row of the offsets log
+--- OffsetCommit: each offset a row of the offsets log, the request's in
+--- one batch. A member the group let go commits nothing (25): its topics
+--- are another's by now
 fn _answer_offset_commit[root, version, body]
     gid = _str_at[body, 0]
     at = _after_str[body, 0]
+    err = 0
     if version gte 1
+        generation = unpack[body, at, 4]
         at = at + 4
+        member = _str_at[body, at]
         at = _after_str[body, at]
+        if generation gte 0 or len[member] gt 0
+            rows = _word_of[root, gid, member]
+            if not rows.ok
+                err = -1
+            else
+                if len[rows] eq 0
+                    err = 25
     if version gte 2
         at = at + 8
     count = unpack[body, at, 4]
     at = at + 4
     dir = '`root`/_offsets'
-    if not exists[dir]
-        made = mkdir[dir]
-    topics = sys.bytes['']
+    names = slice[['x'], 0, 0]
+    starts_at = []
+    parts_of = []
+    gids = slice[['x'], 0, 0]
+    indexes = []
+    offsets = []
+    metas = slice[['x'], 0, 0]
+    tops = slice[['x'], 0, 0]
     for i in range[count]
         topic = _str_at[body, at]
         at = _after_str[body, at]
         parts = unpack[body, at, 4]
         at = at + 4
-        answers = sys.bytes['']
+        names = push[names, topic]
+        starts_at = push[starts_at, len[indexes]]
+        parts_of = push[parts_of, max[parts, 0]]
         for j in range[parts]
             index = unpack[body, at, 4]
             offset = unpack[body, at + 4, 8]
             at = at + 12
             if version eq 1
                 at = at + 8
-            meta = _str_at[body, at]
+            gids = push[gids, gid]
+            tops = push[tops, topic]
+            indexes = push[indexes, index]
+            offsets = push[offsets, offset]
+            metas = push[metas, _str_at[body, at]]
             at = _after_str[body, at]
-            wrote = magpie.batch[dir, frame.new[gid = [gid], topic = [topic], partition = [index], offset = [offset], meta = [meta]], by = ['gid', 'topic', 'partition']]
-            err = 0
-            if not wrote.ok
-                err = 2
-            answers = concat[answers, concat[pack[index, 4], pack[err, 2]]]
-        topics = concat[topics, concat[_wstr[topic], _array[parts, answers]]]
-    return _array[count, topics]
+    if err eq 0 and len[indexes] gt 0
+        if not exists[dir]
+            made = mkdir[dir]
+        wrote = magpie.batch[dir, frame.new[gid = gids, topic = tops, partition = indexes, offset = offsets, meta = metas], by = ['gid', 'topic', 'partition']]
+        if not wrote.ok
+            err = -1
+        else
+            first = _tidied[dir, wrote, len[indexes]]
+    out = sys.bytes['']
+    for i in range[count]
+        answers = sys.bytes['']
+        for j in range[starts_at[i], starts_at[i] + parts_of[i]]
+            answers = concat[answers, concat[pack[indexes[j], 4], pack[err, 2]]]
+        out = concat[out, concat[_wstr[names[i]], _array[parts_of[i], answers]]]
+    return _array[count, out]
 
---- OffsetFetch: the latest committed offset per partition, -1 for none
+--- OffsetFetch: the latest committed offset per partition, -1 for none;
+--- where the offsets cannot be read, an unknown error (-1) for each (it
+--- had been answered as none, and the consumer began where a new one does)
 fn _answer_offset_fetch[root, body]
     gid = _str_at[body, 0]
     at = _after_str[body, 0]
@@ -555,10 +915,14 @@ fn _answer_offset_fetch[root, body]
     dir = '`root`/_offsets'
     blank = frame.new[gid = ['-'], topic = ['-'], partition = [0], offset = [0], meta = ['-']]
     known = blank[blank.gid eq '']
-    if exists[dir]
+    err = 0
+    if exists['`dir`/manifest']
         newest = magpie.latest[dir]
-        if newest.ok and len[newest] gt 0
-            known = newest[newest.gid eq gid]
+        if not newest.ok
+            err = -1
+        else
+            if len[newest] gt 0
+                known = newest[newest.gid eq gid]
     topics = sys.bytes['']
     for i in range[count]
         topic = _str_at[body, at]
@@ -576,7 +940,7 @@ fn _answer_offset_fetch[root, body]
                 if len[hit] gt 0
                     offset = int[hit.offset[0]]
                     meta = str[hit.meta[0]]
-            answers = concat[answers, concat[[pack[index, 4], pack[offset, 8], _wstr[meta], pack[0, 2]]]]
+            answers = concat[answers, concat[[pack[index, 4], pack[offset, 8], _wstr[meta], pack[err, 2]]]]
         topics = concat[topics, concat[_wstr[topic], _array[parts, answers]]]
     return _array[count, topics]
 
@@ -586,6 +950,8 @@ fn _answer[root, req, host, port]
     api = unpack[req, 0, 2]
     version = unpack[req, 2, 2]
     correlation = unpack[req, 4, 4]
+    if _layout[api, version] eq '-'
+        return error['api `api` version `version` is not one the door answers', 'kafka']
     at = _after_str[req, 8]
     body = slice[req, at, len[req]]
     out = sys.bytes['']
@@ -631,107 +997,110 @@ fn _answer[root, req, host, port]
     payload = concat[pack[correlation, 4], out]
     return concat[pack[len[payload], 4], payload]
 
---- the next whole request on a connection, or no bytes while it is still
---- arriving (what came is kept for the next look); a closed connection is
---- the reason
-fn _frame_of[c]
-    have = leftover[c]
-    if len[have] lt 4
-        got = sys.recv[stream_of[c], 4 - len[have], 0.005]
-        if not got.ok
-            unread[c, have]
-            if starts[got.reason, 'no data']
-                return sys.bytes['']
-            return error[got.reason, 'kafka']
-        if len[got] eq 0
-            return error['closed', 'kafka']
-        have = concat[have, got]
-        if len[have] lt 4
-            unread[c, have]
-            return sys.bytes['']
-    size = unpack[have, 0, 4]
-    if size lt 0 or size gt 100000000
-        return error['a request of `size` bytes is no request', 'kafka']
-    while len[have] lt 4 + size
-        got = sys.recv[stream_of[c], 4 + size - len[have], 0.005]
-        if not got.ok
-            unread[c, have]
-            if starts[got.reason, 'no data']
-                return sys.bytes['']
-            return error[got.reason, 'kafka']
-        if len[got] eq 0
-            return error['closed', 'kafka']
-        have = concat[have, got]
-    if len[have] gt 4 + size
-        unread[c, slice[have, 4 + size, len[have]]]
-    return slice[have, 4, 4 + size]
+--- a connection, the fetch of its that waits for rows (no bytes where none
+--- does), and until when it waits
+struct Client [c, req, until]
+
+--- a turn of one client: what it is as the turn leaves it, what it is
+--- sent, how many requests that answers, and whether it is let go then
+struct Turn [client, data, count, last]
+
+--- the whole requests a client has sent answered, in the order they came
+--- (a broker answers in no other: those behind a fetch that waits wait
+--- with it), a thousand at most a turn. What is no request — cut short in
+--- its own size, of a size no request has, of an api the door does not
+--- answer — lets the client go
+fn _turn_of[root, k, host, port]
+    got = doors.heard[k.c]
+    if not got.ok
+        return error[got.reason, 'kafka']
+    have = got.data
+    parts = []
+    parts = push[parts, sys.bytes['']]
+    at = 0
+    count = 0
+    last = false
+    req = k.req
+    until = k.until
+    while count lt 1000
+        if len[req] eq 0
+            if len[have] - at lt 4
+                last = got.closed
+                break
+            size = unpack[have, at, 4]
+            if size lt 10 or size gt 100000000
+                last = true
+                break
+            if at + 4 + size gt len[have]
+                last = got.closed
+                break
+            req = slice[have, at + 4, at + 4 + size]
+            at = at + 4 + size
+            if not _whole[req]
+                last = true
+                break
+            until = float[now[]] + _may_wait[req]
+        --- a fetch with nothing to answer yet waits in the loop up to its
+        --- max_wait, as a broker lets a consumer wait
+        if float[now[]] lt until
+            if _fetch_waits[root, req]
+                break
+        response = _answer[root, req, host, port]
+        if not response.ok
+            last = true
+            break
+        parts = push[parts, response]
+        count = count + 1
+        req = sys.bytes['']
+    unread[k.c, slice[have, at, len[have]]]
+    return Turn[Client[k.c, req, until], concat[parts], count, last]
 
 --- `serve[root, port = 9092, host = '127.0.0.1', rounds = 0]`: the door —
 --- it listens, and serves every connection from one loop, each polled in
---- turn for its next request, until `rounds` loops have run (forever with
+--- turn for its next requests, until `rounds` loops have run (forever with
 --- 0). Answers how many requests it served, or the reason it could not
 --- listen
 fn serve[root, port = 9092, host = '127.0.0.1', rounds = 0]
+    made = mkdir[root]
+    if not made.ok
+        return error[made.reason, 'kafka']
     l = sys.listen[host, port]
     if not l.ok
         return error[l.reason, 'kafka']
-    made = mkdir[root]
-    conns = []
-    waiting = []
-    waiting_reqs = []
-    waiting_until = []
+    clients = []
     served = 0
     turn = 0
+    quiet = 0
     while rounds eq 0 or turn lt rounds
         turn = turn + 1
-        arrived = accept[l, 0.005]
+        quiet = quiet + 1
+        wait = doors.patience[quiet]
+        if rounds gt 0
+            wait = 0.005
+        arrived = accept[l, wait]
         if arrived.ok
-            conns = push[conns, socket_of[arrived, address[arrived], sys.bytes['']]]
+            quiet = 0
+            clients = push[clients, Client[socket_of[arrived, address[arrived], sys.bytes['']], sys.bytes[''], 0.0]]
         kept = []
-        for c in conns
-            req = _frame_of[c]
-            if not req.ok
-                sys.close[stream_of[c]]
+        for k in clients
+            got = _turn_of[root, k, host, port]
+            if not got.ok
+                sys.close[stream_of[k.c]]
             else
-                if len[req] gt 0
-                    --- a fetch with nothing to answer yet waits in the loop
-                    --- up to its max_wait, as a broker lets a consumer wait
-                    at = _after_str[req, 8]
-                    if unpack[req, 0, 2] eq 1 and _fetch_wait[slice[req, at, len[req]]] gt 0.0 and _fetch_waits[root, unpack[req, 2, 2], slice[req, at, len[req]]]
-                        waiting = push[waiting, c]
-                        waiting_reqs = push[waiting_reqs, req]
-                        waiting_until = push[waiting_until, float[now[]] + _fetch_wait[slice[req, at, len[req]]]]
-                    else
-                        response = _answer[root, req, host, port]
-                        if not response.ok
-                            sys.close[stream_of[c]]
-                        else
-                            served = served + 1
-                            if len[response] gt 0
-                                sent = sys.send[stream_of[c], response]
-                    kept = push[kept, c]
+                gone = got.last
+                served = served + got.count
+                if len[got.data] gt 0
+                    quiet = 0
+                    sent = sys.send[stream_of[k.c], got.data]
+                    if not sent.ok
+                        gone = true
+                if gone
+                    sys.close[stream_of[k.c]]
                 else
-                    kept = push[kept, c]
-        conns = kept
-        --- the fetches waiting: answered when rows arrived or the wait ended
-        still = []
-        still_reqs = []
-        still_until = []
-        for i in range[len[waiting]]
-            req = waiting_reqs[i]
-            at = _after_str[req, 8]
-            if float[now[]] gte waiting_until[i] or not _fetch_waits[root, unpack[req, 2, 2], slice[req, at, len[req]]]
-                response = _answer[root, req, host, port]
-                if response.ok
-                    served = served + 1
-                    sent = sys.send[stream_of[waiting[i]], response]
-            else
-                still = push[still, waiting[i]]
-                still_reqs = push[still_reqs, req]
-                still_until = push[still_until, waiting_until[i]]
-        waiting = still
-        waiting_reqs = still_reqs
-        waiting_until = still_until
+                    kept = push[kept, got.client]
+        clients = kept
+    for k in clients
+        sys.close[stream_of[k.c]]
     sys.close[l]
     return served
 
@@ -851,8 +1220,139 @@ test a_group_member_joins_syncs_and_commits[]
     assert[unpack[o, 0, 4] eq 1 and unpack[o, 11, 4] eq 0 and unpack[o, 15, 8] eq 42 and unpack[o, 25, 2] eq 0]
     none = _body[_answer[root, _unframed[_request[9, 1, 7, concat[_wstr['other'], _warray[[concat[_wstr['t'], _warray[[pack[0, 4]]]]]]]]], '127.0.0.1', 9092]]
     assert[unpack[none, 15, 8] eq -1]
+    --- (a commit of a member the group does not know is refused)
+    stray = concat[[_wstr['g'], pack[1, 4], _wstr['nobody'], pack[-1, 8], _warray[[concat[_wstr['t'], _warray[[concat[[pack[0, 4], pack[7, 8], _wstr['']]]]]]]]]]
+    strayed = _body[_answer[root, _unframed[_request[8, 2, 15, stray]], '127.0.0.1', 9092]]
+    assert[unpack[strayed, 15, 2] eq 25]
+    o = _body[_answer[root, _unframed[_request[9, 1, 16, fetch]], '127.0.0.1', 9092]]
+    assert[unpack[o, 15, 8] eq 42]
     j2 = _body[_answer[root, _unframed[_request[11, 1, 8, join]], '127.0.0.1', 9092]]
     assert[unpack[j2, 2, 4] eq 2]
     assert[unpack[_body[_answer[root, _unframed[_request[12, 0, 9, beat]], '127.0.0.1', 9092]], 0, 2] eq 27]
     assert[unpack[_body[_answer[root, _unframed[_request[13, 0, 10, concat[_wstr['g'], _wstr[member]]]], '127.0.0.1', 9092]], 0, 2] eq 0]
+    gone = rm[root]
+
+--- a member's request to join, as a client's
+fn _joining[gid, member, session, topic]
+    meta = concat[[pack[0, 2], _warray[[_wstr[topic]]], _wbytes[sys.bytes['']]]]
+    return concat[[_wstr[gid], pack[session, 4], pack[60000, 4], _wstr[member], _wstr['consumer'], _warray[[concat[_wstr['range'], _wbytes[meta]]]]]]
+
+--- one request answered, its body
+fn _asked[root, api, version, body]
+    return _body[_answer[root, _unframed[_request[api, version, 1, body]], '127.0.0.1', 9092]]
+
+--- a request cut short anywhere is told from a whole one, before it is
+--- read: read past its end, it had stopped the door
+test a_request_cut_short_is_none[]
+    fetch = concat[[pack[-1, 4], pack[100, 4], pack[1, 4], pack[1000000, 4], _warray[[concat[_wstr['t'], _warray[[concat[[pack[0, 4], pack[1, 8], pack[1000000, 4]]]]]]]]]]
+    whole = _unframed[_request[1, 3, 8, fetch]]
+    assert[_whole[whole]]
+    for n in range[len[whole]]
+        assert[not _whole[slice[whole, 0, n]]]
+    assert[_whole[_unframed[_request[18, 4, 1, sys.bytes['']]]]]
+    assert[_whole[_unframed[_request[3, 1, 1, pack[-1, 4]]]] and not _whole[_unframed[_request[3, 1, 1, pack[-2, 4]]]]]
+    assert[not _whole[_unframed[_request[3, 1, 1, pack[2000000000, 4]]]]]
+    join = _joining['g', '', 30000, 't']
+    assert[_whole[_unframed[_request[11, 1, 1, join]]] and not _whole[_unframed[_request[11, 1, 1, slice[join, 0, len[join] - 1]]]]]
+    --- (a version the door does not say it speaks is refused by its name)
+    assert[_answer['nowhere', _unframed[_request[1, 9, 1, fetch]], '127.0.0.1', 9092].kind eq 'kafka']
+
+--- a topic is one directory under the root, whatever a client calls it;
+--- an empty list of topics asks for none from version 1 on
+test a_topics_name_is_one_directory[]
+    root = _scratch['kafka-test-names']
+    for name in ['../kafka-test-up', '', '..', '_offsets']
+        m = _asked[root, 3, 1, _warray[[_wstr[name]]]]
+        --- (its error follows the broker's row and the controller's id)
+        assert[unpack[m, 8 + 2 + 9 + 4 + 2 + 4, 4] eq 1 and unpack[m, 8 + 2 + 9 + 4 + 2 + 4 + 4, 2] eq 17]
+        recs = frame.new[offset = [0], at = [1], key = ['k'], value = ['v']]
+        p = _asked[root, 0, 2, concat[[pack[1, 2], pack[1000, 4], _array[1, concat[_wstr[name], _array[1, concat[pack[0, 4], _wbytes[recordsets.message_set[recs]]]]]]]]]
+        assert[unpack[p, _after_str[p, 4] + 8, 2] eq 3]
+    assert[not exists['kafka-test-up'] and len[_topics[root]] eq 0]
+    made = _asked[root, 3, 1, _warray[[_wstr['orders.v1']]]]
+    assert[_topics[root] eq ['orders.v1']]
+    none = _asked[root, 3, 1, pack[0, 4]]
+    every = _asked[root, 3, 1, pack[-1, 4]]
+    assert[unpack[none, len[none] - 4, 4] eq 0 and len[every] gt len[none]]
+    gone = rm[root]
+
+--- a fetch answers as many bytes as it was asked for, and one message at
+--- least; a moment's offset is the first row's stamped then or after; a
+--- log that is no topic is an error, not a topic with nothing to say
+test a_fetch_keeps_to_its_bytes[]
+    root = _scratch['kafka-test-bytes']
+    long = join[['0123456789', '0123456789', '0123456789', '0123456789'], '']
+    for i in range[3]
+        first = magpie.batch['`root`/t', frame.new[offset = [0, 1], at = [1000 + i * 10, 1001 + i * 10], key = ['k', 'k'], value = [long, long]]]
+    for ask in [[1000000, 6], [170, 2], [10, 1], [0, 1]]
+        got = _asked[root, 1, 2, concat[[pack[-1, 4], pack[0, 4], pack[1, 4], _warray[[concat[_wstr['t'], _warray[[concat[[pack[0, 4], pack[0, 8], pack[int[ask[0]], 4]]]]]]]]]]]
+        rows = recordsets.message_rows[_bytes_at[got, 29]]
+        assert[len[rows] eq ask[1]]
+    asked = concat[pack[-1, 4], _warray[[concat[_wstr['t'], _warray[[concat[pack[0, 4], pack[1010, 8]], concat[pack[0, 4], pack[1012, 8]], concat[pack[0, 4], pack[5000, 8]]]]]]]]
+    o = _asked[root, 2, 1, asked]
+    assert[unpack[o, 15, 2] eq 0 and unpack[o, 17, 8] eq 1010 and unpack[o, 25, 8] eq 2]
+    assert[unpack[o, 39, 8] eq 1020 and unpack[o, 47, 8] eq 4]
+    assert[unpack[o, 61, 8] eq -1 and unpack[o, 69, 8] eq -1]
+    plain = magpie.batch['`root`/plain', frame.new[qty = [1]]]
+    p = _asked[root, 1, 2, concat[[pack[-1, 4], pack[0, 4], pack[1, 4], _warray[[concat[_wstr['plain'], _warray[[concat[[pack[0, 4], pack[0, 8], pack[1000, 4]]]]]]]]]]]
+    assert[unpack[p, _after_str[p, 8] + 8, 2] eq -1]
+    gone = rm[root]
+
+--- two members of one group, each assigned its part by the leader: the
+--- second's had been dropped as it joined again to ask for it
+test two_members_share_a_group[]
+    root = _scratch['kafka-test-two']
+    j = _asked[root, 11, 1, _joining['g', 'a', 30000, 't']]
+    assert[unpack[j, 2, 4] eq 1]
+    s = _asked[root, 14, 0, concat[[_wstr['g'], pack[1, 4], _wstr['a'], _array[1, concat[_wstr['a'], _wbytes[sys.bytes['all']]]]]]]
+    assert[unpack[s, 0, 2] eq 0]
+    j = _asked[root, 11, 1, _joining['g', 'b', 30000, 't']]
+    assert[unpack[j, 2, 4] eq 2 and _str_at[j, 6] eq 'range' and _str_at[j, 13] eq 'a']
+    waits = concat[[_wstr['g'], pack[2, 4], _wstr['b'], pack[0, 4]]]
+    assert[unpack[_asked[root, 14, 0, waits], 0, 2] eq 27]
+    --- the leader hears of it, joins again and assigns both
+    assert[unpack[_asked[root, 12, 0, concat[[_wstr['g'], pack[1, 4], _wstr['a']]]], 0, 2] eq 27]
+    j = _asked[root, 11, 1, _joining['g', 'a', 30000, 't']]
+    assert[unpack[j, 2, 4] eq 2]
+    both = concat[concat[_wstr['a'], _wbytes[sys.bytes['one']]], concat[_wstr['b'], _wbytes[sys.bytes['two']]]]
+    s = _asked[root, 14, 0, concat[[_wstr['g'], pack[2, 4], _wstr['a'], _array[2, both]]]]
+    assert[unpack[s, 0, 2] eq 0 and sys.text[_bytes_at[s, 2]] eq 'one']
+    --- the second, told to join again, does, and has its part
+    j = _asked[root, 11, 1, _joining['g', 'b', 30000, 't']]
+    assert[unpack[j, 2, 4] eq 2]
+    s = _asked[root, 14, 0, waits]
+    assert[unpack[s, 0, 2] eq 0 and sys.text[_bytes_at[s, 2]] eq 'two']
+    --- an old generation's assignments are refused, not kept
+    old = _asked[root, 14, 0, concat[[_wstr['g'], pack[1, 4], _wstr['a'], _array[1, concat[_wstr['a'], _wbytes[sys.bytes['old']]]]]]]
+    assert[unpack[old, 0, 2] eq 22]
+    --- a group of no name is a group as any other: a member of no name
+    --- was written beside its first
+    j = _asked[root, 11, 1, _joining['', 'c', 30000, 't']]
+    assert[unpack[j, 2, 4] eq 1 and _str_at[j, 13] eq 'c' and unpack[j, 19, 4] eq 1]
+    gone = rm[root]
+
+--- a member silent for longer than its session is let go, and the one
+--- started in its place leads the group (it had waited on the dead one's
+--- word for good)
+test a_silent_member_is_let_go[]
+    root = _scratch['kafka-test-silent']
+    j = _asked[root, 11, 1, _joining['g', 'dead', 50, 't']]
+    s = _asked[root, 14, 0, concat[[_wstr['g'], pack[1, 4], _wstr['dead'], _array[1, concat[_wstr['dead'], _wbytes[sys.bytes['all']]]]]]]
+    sleep[0.1]
+    j = _asked[root, 11, 1, _joining['g', 'new', 30000, 't']]
+    assert[unpack[j, 0, 2] eq 0 and _str_at[j, 13] eq 'new']
+    generation = unpack[j, 2, 4]
+    s = _asked[root, 14, 0, concat[[_wstr['g'], pack[generation, 4], _wstr['new'], _array[1, concat[_wstr['new'], _wbytes[sys.bytes['mine']]]]]]]
+    assert[unpack[s, 0, 2] eq 0 and sys.text[_bytes_at[s, 2]] eq 'mine']
+    assert[unpack[_asked[root, 12, 0, concat[[_wstr['g'], pack[1, 4], _wstr['dead']]]], 0, 2] eq 25]
+    gone = rm[root]
+
+--- the door's own logs are folded as they grow: a commit is a file
+test the_offsets_log_is_folded[]
+    root = _scratch['kafka-test-fold']
+    for i in range[260]
+        c = _asked[root, 8, 0, concat[_wstr['g'], _warray[[concat[_wstr['t'], _warray[[concat[[pack[0, 4], pack[i, 8], _wstr['']]]]]]]]]]
+    assert[len[ls['`root`/_offsets']] lt 20]
+    o = _asked[root, 9, 1, concat[_wstr['g'], _warray[[concat[_wstr['t'], _warray[[pack[0, 4]]]]]]]]
+    assert[unpack[o, 15, 8] eq 259]
     gone = rm[root]

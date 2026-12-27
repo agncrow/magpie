@@ -23,10 +23,12 @@ use frame
 use fileformat
 use manifest
 
---- an input: its reader, its columns' places in the merge's order, the
+--- an input: its reader, its columns' places in the merge's order and
+--- their entries (read once: read again for each group, a segment of a
+--- thousand groups had its thousand entries parsed a thousand times), the
 --- next group to load, its group count, the position of the last row it
 --- loaded, and whether every group is loaded
-struct Source [r, cols, next, count, last, drained]
+struct Source [r, cols, ents, next, count, last, drained]
 
 --- an input advanced past a group, and the group's rows
 struct Loaded [s, rows]
@@ -38,8 +40,9 @@ struct Written [name, first, last, rows, bytes]
 --- groups' row counts, its positions, its rows, and whether one is open
 struct Seg [out, blocks, groups, first, last, rows, open]
 
---- what a merge answers: the segments written, the last counter taken
-struct Merged [written, counter]
+--- what a merge answers: the segments written, the last counter taken,
+--- the most rows it held at once
+struct Merged [written, counter, held]
 
 --- the next group of an input with rows, loaded in the merge's columns
 --- (`shape`: a column the file lacks as missing cells, an int column the
@@ -47,7 +50,7 @@ struct Merged [written, counter]
 fn _load[s, shape]
     at = s.next
     while at lt s.count
-        g = fileformat.group_of[s.r, at, s.cols]
+        g = fileformat.group_by[s.r, at, s.cols, s.ents]
         if not g.ok
             return error[g.reason, 'magpie']
         at = at + 1
@@ -58,8 +61,8 @@ fn _load[s, shape]
                 path = s.r.path
                 return error['magpie: \'`path`\': `fit.reason`', 'magpie']
             pos = ints_of[fit._pos, n - 1, n]
-            return Loaded[Source[s.r, s.cols, at, s.count, pos[0], at gte s.count], fit]
-    return Loaded[Source[s.r, s.cols, at, s.count, s.last, true], frame.new[]]
+            return Loaded[Source[s.r, s.cols, s.ents, at, s.count, pos[0], at gte s.count], fit]
+    return Loaded[Source[s.r, s.cols, s.ents, at, s.count, s.last, true], frame.new[]]
 
 --- the bytes each row of a frame takes in a group being built, as the
 --- kernel counts them
@@ -155,12 +158,15 @@ fn _same_key[keyed, i, j]
 --- flushed — the kernel's place, in its words
 fn place[dir, name, data]
     path = '`dir`/`name`'
-    part = '`dir`/.`name`.part'
+    part_name = manifest.part_named[name]
+    part = '`dir`/`part_name`'
     written = store[part, data]
     if not written.ok
+        gone = rm[part]
         return error['batch: cannot write \'`path`\': `written.reason`', 'magpie']
     synced = flushed[part]
     if not synced.ok
+        gone = rm[part]
         return error['batch: cannot flush \'`path`\': `synced.reason`', 'magpie']
     --- the sys row, qualified: a package's code shares the program's names,
     --- and kg's own `link` (an edge) had taken this call
@@ -174,19 +180,23 @@ fn place[dir, name, data]
     return path
 
 --- `numbered_bytes[dir, numbered, first, keyed, texts]`: a batch file's
---- bytes for rows already given their positions (`_pos`, from `first`):
+--- bytes for rows already given their positions (`_pos`, from `first`, each
+--- past the one before):
 --- sorted by the keys, arrival order kept among equals, the words of each
 --- column in `texts` indexed, the manifest's narrow columns and stemming
 --- applied — what the sequencer's flush and `write_batch` write
 fn numbered_bytes[dir, numbered, first, keyed, texts]
     n = len[numbered]
+    last = first - 1
+    if n gt 0
+        last = ints_of[numbered._pos, n - 1, n][0]
     sorted = numbered
     if len[keyed] gt 0
         sorted = sort[numbered, keyed]
     m = manifest.listed[dir]
     if not m.ok
         return error[m.reason, 'magpie']
-    data = fileformat.file_of[sorted, fileformat.rows_per_group[sorted], first, first + n - 1, keyed, texts, manifest.narrow_of[m], manifest.stems_of[m]]
+    data = fileformat.file_of[sorted, fileformat.rows_per_group[sorted], first, last, keyed, texts, manifest.narrow_of[m], manifest.stems_of[m]]
     if not data.ok
         return error['batch: `data.reason`', 'magpie']
     return data
@@ -227,7 +237,7 @@ fn write_batch[dir, number, first, f, keyed, texts]
 --- grew is missing the newer ones' cells, and an int column beside a
 --- float one is floats. Refused where a column holds two kinds, or
 --- vectors of two widths, naming the column and two files. Answers the
---- segments written and the last counter
+--- segments written, the last counter and the most rows held at once
 fn merge_into[dir, paths, keyed, texts, narrow, stems, every, taken, group_limit, segment_limit]
     if len[paths] eq 0
         return error['batch: a merge takes one file or more', 'magpie']
@@ -256,7 +266,10 @@ fn merge_into[dir, paths, keyed, texts, narrow, stems, every, taken, group_limit
     held_labels = slice[['x'], 0, 0]
     for r in readers
         cols = fileformat.held_of[r, names]
-        loaded = _load[Source[r, cols, 0, len[r.footer.groups], -1, false], joined]
+        ents = fileformat.entries_of[r, cols]
+        if not ents.ok
+            return error[ents.reason, 'magpie']
+        loaded = _load[Source[r, cols, ents, 0, len[r.footer.groups], -1, false], joined]
         if not loaded.ok
             return error[loaded.reason, 'magpie']
         sources = push[sources, loaded.s]
@@ -286,12 +299,15 @@ fn merge_into[dir, paths, keyed, texts, narrow, stems, every, taken, group_limit
     pool = fileformat.stacked[held_parts, held_labels]
     if not pool.ok
         return error[pool.reason, 'magpie']
+    most = 0
     going = true
     while going
         sorted = pool
         if len[pool] gt 1
             sorted = sort[pool, order]
         n = len[sorted]
+        if n gt most
+            most = n
         --- the bound: the least, in the merged order, of the last rows the
         --- inputs with groups left have loaded
         targets = []
@@ -330,7 +346,14 @@ fn merge_into[dir, paths, keyed, texts, narrow, stems, every, taken, group_limit
             for i in range[cut]
                 keep = push[keep, i eq cut - 1 or not _same_key[keyed_cols, i, i + 1]]
             chunk = chunk[keep]
-        pool = frame.tail[sorted, n - cut]
+        --- (of a run held back, the rows before the bound are versions the
+        --- bound's row replaces, and are let go: held until the run ended,
+        --- a key written a million times was a million rows in memory,
+        --- sorted again each round)
+        rest = cut
+        if dedup and idx gt cut
+            rest = idx
+        pool = frame.tail[sorted, n - rest]
         --- the decided rows into the group, cut where its bytes reach the limit
         sizes = _row_bytes[chunk]
         from = 0
@@ -368,7 +391,7 @@ fn merge_into[dir, paths, keyed, texts, narrow, stems, every, taken, group_limit
     done = _flushed_group[dir, group_parts, shape, narrowed, stems, seg, written, taken, keyed, segment_limit, true]
     if not done.ok
         return error[done.reason, 'magpie']
-    return Merged[done.written, done.counter]
+    return Merged[done.written, done.counter, most]
 
 --- rows `from` to `to` (excluded) of a frame
 fn _rows_of[df, from, to]
@@ -569,12 +592,6 @@ fn merge_files[dir, paths, every]
     if len[merged.written] eq 0
         return error['batch: the merge wrote no segment', 'magpie']
     placed = _crash_at['placed']
-    kept = m.segments
-    if len[kept] gt 0
-        stays = slice[[true], 0, 0]
-        for i in range[len[kept]]
-            stays = push[stays, kept.name[i] not in inputs]
-        kept = kept[stays]
     names = slice[['x'], 0, 0]
     levels = []
     numbers = []
@@ -598,12 +615,10 @@ fn merge_files[dir, paths, every]
         sizes = push[sizes, w.bytes]
         ranges = push[ranges, ranged]
     fresh = frame.new[name = names, level = levels, number = numbers, high = highs, first = firsts, last = lasts, rows = counts, bytes = sizes, ranges = ranges]
-    both = []
-    both = push[both, kept]
-    both = push[both, fresh]
-    segments = sort[frame.stack[both], ['first', 'name']]
-    switched = manifest.write_listed[dir, manifest.with_segments[m, segments]]
+    switched = manifest.replaced[dir, inputs, fresh]
     if not switched.ok
+        for w in merged.written
+            gone = rm['`dir`/`w.name`']
         return error[switched.reason, 'magpie']
     listed_cut = _crash_at['listed']
     return '`dir`/`merged.written[0].name`'
@@ -680,6 +695,38 @@ test a_streamed_merge_cuts_where_the_kernels_does[]
         seen = push[seen, _dir_digest[mine]]
     --- (the kernel's directories, recorded before it was deleted, 2026-10-28)
     assert[seen eq ['cf1f334ee5a998b8', '72efa4c042cae115']]
+
+--- a key written many times over inputs of many groups: the merge keeps
+--- its newest row and holds a few groups of its versions, not all
+test a_key_written_many_times_is_not_held_whole[]
+    nothing = slice[['x'], 0, 0]
+    dir = 'target/crow_merge_hot'
+    if exists[dir]
+        gone = rm[dir]
+    made = mkdir[dir]
+    k = manifest.declare[dir, ['id'], nothing, nothing]
+    --- (nine rows of ten the key 1, written in groups of 17 rows)
+    inputs = slice[['x'], 0, 0]
+    for b in range[3]
+        ids = []
+        for i in range[200]
+            if i % 10 eq 9
+                ids = push[ids, 2 + i]
+            else
+                ids = push[ids, 1]
+        w = write_batch[dir, b, b * 200, frame.new[id = ids, v = range[200]], ['id'], nothing]
+        cut = merge_into[dir, [w], ['id'], nothing, nothing, false, true, b * 10, 400, 100000000]
+        inputs = push[inputs, '`dir`/`cut.written[0].name`']
+    got = merge_into[dir, inputs, ['id'], nothing, nothing, false, false, 40, 400, 100000000]
+    r = fileformat.opened['`dir`/`got.written[0].name`']
+    rows = fileformat.groups_of[r, range[len[r.footer.groups]], fileformat.wanted[r, nothing]]
+    newest = [598]
+    for i in range[20]
+        newest = push[newest, 409 + i * 10]
+    assert[len[rows] eq 21 and rows.id[0] eq 1 and rows.id[20] eq 201]
+    assert[rows._pos eq newest]
+    assert[got.held lt 120]
+    gone = rm[dir]
 
 --- segments a merge listed read back as the kernel lists them, and the
 --- manifest written again from them is the kernel's byte for byte

@@ -2,37 +2,47 @@
 """Magpie from outside, in both modes: the HTTP door (`magpie.door`)
 reached by a plain client and by a second program through the verbs given
 the door's URL; a log shared by a leader (`magpie.share`) and followed by
-followers; a merge and a put ended at a cut (`CROW_MAGPIE_CRASH`) and the
-log read whole after; the RESP door (`use magpie.redis`) by a client of
-this script's own; and the Kafka door (`use magpie.kafka`) by the
-pure-Python client, where a Python with kafka-python 3.0.11 is at hand
-(`CROW_KAFKA_PYTHON`, or this one), skipped otherwise.
+followers, and a server that lists files out of the log's directory; four
+processes that write one log at once; a merge and a put ended at a cut
+(`CROW_MAGPIE_CRASH`) and the log read whole after; the RESP door (`use magpie.redis`) and the Kafka door (`use
+magpie.kafka`) by clients of this script's own; the Kafka door by the
+pure-Python client too, where a Python with kafka-python 3.0.11 is at
+hand (`CROW_KAFKA_PYTHON`, or this one), skipped otherwise. Each door is
+sent requests that are none, and answers the next one.
 
 Each program runs in a directory of its own with this repository's
-package linked as crow_modules/magpie, as `crow install` would link it.
-A door runs in a process group of its own, ended with the program
-`crow run` built. Standard library only.
+package linked as crow_modules/magpie, as `crow install` would link it,
+and one build folder is linked into them all, so the runtime a program
+stands on is built once a run and not once a directory. A door runs in a
+process group of its own, ended with the program `crow run` built.
+Standard library only.
 
 Usage: python3 tests/doors.py [path to crow]   (exits 1 on any failure)"""
 import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PACKAGE = os.path.join(os.path.dirname(HERE), 'packages', 'magpie')
 CROW = sys.argv[1] if len(sys.argv) > 1 else 'crow'
 failures = []
+built = None  # the build folder the directories share, made by main
 
 
 def fresh(name):
     d = tempfile.mkdtemp(prefix=f'magpie-{name}-')
     os.makedirs(os.path.join(d, 'crow_modules'))
     os.symlink(PACKAGE, os.path.join(d, 'crow_modules', 'magpie'))
+    if built is not None:
+        os.makedirs(os.path.join(d, '.crow_build'))
+        os.symlink(built, os.path.join(d, '.crow_build', 'target'))
     return d
 
 
@@ -131,8 +141,42 @@ def http(port, method, target, body='', timeout=60):
     return status, rest.decode('utf-8', 'replace')
 
 
+def raw(port, data, timeout=30):
+    """What a server sends back for some bytes, until it closes, it has
+    sent one whole HTTP answer, or `timeout` seconds pass."""
+    s = socket.create_connection(('127.0.0.1', port), timeout=timeout)
+    have = b''
+    try:
+        s.sendall(data)
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            have += chunk
+            gap = have.find(b'\r\n\r\n')
+            if gap >= 0 and b'keep-alive' in have[:gap]:
+                break
+    except OSError:
+        pass
+    s.close()
+    return have
+
+
+# requests that are none, each with the status it is refused with: every
+# one had stopped the door's program, or had been answered by nothing
+NO_REQUESTS = [
+    (b'POST /orders/head HTTP/1.1\r\nContent-Length: -100\r\n\r\n', 400),
+    (b'POST /orders/head HTTP/1.1\r\nContent-Length: 9223372036854775807\r\n\r\n', 400),
+    (b'POST /orders/head HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n', 501),
+    (b'\r\n\r\n', 400),
+    (b'GET /orders/latest?equal=%zz HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
+    (b'GET /orders/nearest?column=e&vector=x HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
+    (b'POST /orders/batch HTTP/1.1\r\nConnection: close\r\nContent-Length: 3\r\n\r\n{]x', 400),
+    (b'GET /' + b'a' * 70000, 431),
+]
+
 DOOR = "use magpie\n\nserved = magpie.door['store', {port}]\nlog[served]\n"
-CLIENT = "use magpie\nuse frame\n\nd = 'http://127.0.0.1:{port}/orders'\nlog[magpie.head[d]]\nlog[magpie.batch[d, frame.new[id = [3], qty = [30]]]]\nlog[magpie.latest[d].qty]\nlog[magpie.lookup[d, ['id'], ['2'], ['qty']].qty]\nlog[magpie.latest[d, equal = ['3']].qty]\nlog[magpie.summary[d, [], ['qty'], ['sum']].qty_sum]\nlog[magpie.since[d, 1, 2].qty]\nlog[magpie.put[d, frame.new[id = [4], qty = [40]]]]\nlog[magpie.sync[d] gte 1]\nlog[len[magpie.merge[d]] gt 0]\nlog[magpie.batches[d].form]\nlog[magpie.lookup[d, ['nosuch'], ['1']].kind]\n"
+CLIENT = "use magpie\nuse frame\n\nd = 'http://127.0.0.1:{port}/orders'\nlog[magpie.head[d]]\nlog[magpie.batch[d, frame.new[id = [3], qty = [30]]]]\nlog[magpie.latest[d].qty]\nlog[magpie.lookup[d, ['id'], ['2'], ['qty']].qty]\nlog[magpie.latest[d, equal = ['3']].qty]\nlog[magpie.summary[d, [], ['qty'], ['sum']].qty_sum]\nlog[magpie.since[d, 1, 2].qty]\nlog[magpie.put[d, frame.new[id = [4], qty = [40]]]]\nlog[magpie.sync[d] gte 1]\nlog[len[magpie.merge[d]] gt 0]\nlog[magpie.batches[d].form]\nlog[magpie.lookup[d, ['nosuch'], ['1']].kind]\ne = 'http://127.0.0.1:{port}/notes'\nlog[magpie.batch[e, frame.new[id = [1, 2], note = ['red, green', 'the tables']], by = ['id'], stem = true]]\nlog[magpie.batch[e, frame.new[id = [1], note = ['blue']]]]\nlog[len[magpie.merge[e, every = true]] gt 0]\nlog[len[magpie.scan[e]]]\nlog[magpie.lookup[e, ['note'], ['red, green']].id]\nlog[magpie.search[e, 'note', ['red, green']].id]\nlog[magpie.search[e, 'note', ['table']].id]\n"
 
 
 def http_door(interpreted):
@@ -165,10 +209,27 @@ def http_door(interpreted):
         wanted = ('nosuch', 'no log at', 'conflict: id = 2 was written')
         if not all(status == 400 and want in body for (status, body), want in zip(refused, wanted)):
             return check(name, False, f'a refused verb: {refused}')
+        # what is no request is refused, and the door answers the next
+        for sent, want in NO_REQUESTS:
+            got = raw(port, sent)
+            if not got.startswith(b'HTTP/1.1 %d ' % want) or http(port, 'GET', '/orders/head') != (200, '1'):
+                return check(name, False, f'{sent[:80]!r} answered {got[:200]!r}, wanted {want}; the door ended with {door.poll()}')
+        # two requests in one packet are answered in turn
+        s = socket.create_connection(('127.0.0.1', port), timeout=30)
+        s.sendall(b'GET /orders/head HTTP/1.1\r\n\r\nGET /orders/nosuch HTTP/1.1\r\nConnection: close\r\n\r\n')
+        both = b''
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            both += chunk
+        s.close()
+        if both.count(b'HTTP/1.1 ') != 2 or not both.startswith(b'HTTP/1.1 200 ') or b'HTTP/1.1 404 ' not in both:
+            return check(name, False, f'two requests in one packet: {both!r}')
         # a second program, through the verbs given the URL, in the other mode
         write(d, 'client.co', CLIENT.replace('{port}', str(port)))
         code, out, err = run(d, not interpreted, 'client.co')
-        want = "1\n2\n[10, 20, 30]\n[20]\n[30]\n[60]\n[20, 30]\n3\ntrue\ntrue\n['segment']\nmagpie\n"
+        want = "1\n2\n[10, 20, 30]\n[20]\n[30]\n[60]\n[20, 30]\n3\ntrue\ntrue\n['segment']\nmagpie\n0\n2\ntrue\n3\n[1]\n[1]\n[2]\n"
         check(name, out == want, f'the client printed {out!r}, wanted {want!r}: {err[-400:]}')
     finally:
         stop(door)
@@ -178,7 +239,7 @@ def http_door(interpreted):
 # ── a log shared and followed ──────────────────────────────────────
 
 SHARE = "use magpie\nuse frame\n\nfirst = magpie.batch['log', frame.new[id = [1, 2], qty = [10, 20]], by = ['id']]\nsecond = magpie.batch['log', frame.new[id = [2, 3], qty = [25, 30]], by = ['id']]\nserved = magpie.share['log', {port}]\nlog[served]\n"
-FOLLOW = "use magpie\nuse frame\n\ngot = magpie.follow['copy', '127.0.0.1', {port}]\nlog[got]\nlog[magpie.latest['copy'].qty]\nlog[magpie.head['copy']]\nagain = magpie.follow['copy', '127.0.0.1', {port}]\nlog[again]\n"
+FOLLOW = "use magpie\nuse frame\nuse sys\n\ngot = magpie.follow['copy', '127.0.0.1', {port}]\nlog[got]\nlog[magpie.latest['copy'].qty]\nlog[magpie.head['copy']]\nagain = magpie.follow['copy', '127.0.0.1', {port}]\nlog[again]\nheld = 'copy/000000000001.batch'\nhalf = store[held, slice[file[held], 0, 40]]\nhealed = magpie.follow['copy', '127.0.0.1', {port}]\nlog[healed]\nlog[magpie.latest['copy'].qty]\n"
 
 
 def shared(leader_interpreted):
@@ -194,12 +255,90 @@ def shared(leader_interpreted):
             follower = fresh('follower')
             write(follower, 'follow.co', FOLLOW.replace('{port}', str(port)))
             code, out, err = run(follower, follower_interpreted, 'follow.co')
-            # two batches and the manifest come first; the manifest alone comes again
-            check(name, out == '3\n[10, 25, 30]\n3\n1\n', f'printed {out!r}: {err[-400:]}')
+            # two batches and the manifest come first; the manifest alone
+            # comes again, and with it a batch held in half
+            check(name, out == '3\n[10, 25, 30]\n3\n1\n2\n[10, 25, 30]\n', f'printed {out!r}: {err[-400:]}')
             shutil.rmtree(follower, ignore_errors=True)
     finally:
         stop(door)
         shutil.rmtree(leader, ignore_errors=True)
+
+
+def astray(interpreted):
+    """A server that lists a file out of the log's directory is refused,
+    and nothing is written there: the names it sent had been taken for
+    paths as they were."""
+    name = f'a server that lists a path out of the log is refused ({mode(interpreted)})'
+    d = fresh('astray')
+    l = socket.socket()
+    l.bind(('127.0.0.1', 0))
+    l.listen(4)
+    port = l.getsockname()[1]
+
+    def serve():
+        while True:
+            try:
+                c, _ = l.accept()
+            except OSError:
+                return
+            try:
+                c.recv(4096)
+                c.sendall(b'2\n000000000000.batch 4\n../astray 4\n')
+                while c.recv(4096):
+                    c.sendall(b'4\nhey!')
+            except OSError:
+                pass
+            c.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        write(d, 'follow.co', "use magpie\n\ngot = magpie.follow['copy', '127.0.0.1', {port}]\nlog[got.reason]\nlog[exists['astray']]\n".replace('{port}', str(port)))
+        code, out, err = run(d, interpreted, 'follow.co')
+        want = f"following '127.0.0.1:{port}': the server listed '../astray', which is no file of a log\nfalse\n"
+        check(name, code == 0 and out == want and not os.path.exists(os.path.join(d, 'astray')), f'{code} {out!r}, wanted {want!r}: {err[-400:]}')
+    finally:
+        l.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# ── one log written by several processes ────────────────────────────
+
+FIRST_ROW = "use magpie\nuse frame\n\nfirst = magpie.batch['log', frame.new[id = ['x'], what = ['count'], n = [0]], by = ['id']]\nlog[first]\n"
+COUNTS = "use magpie\nuse frame\n\nwho = args[][0]\ndone = 0\nfor i in range[2000]\n    if done lt 10\n        a = magpie.latest['log', equal = ['x']]\n        n = 0\n        n = int[a.n[0]] + 1\n        seen = -1\n        seen = int[a._pos[0]]\n        column = 'id'\n        value = 'x'\n        if n % 2 eq 0\n            column = 'what'\n            value = 'count'\n        c = magpie.commit['log', frame.new[id = ['x'], what = ['count'], n = [n]], seen = seen, columns = [column], equal = [value]]\n        if c.ok\n            done = done + 1\n            p = magpie.put['log', frame.new[id = ['`who` `done`'], what = ['put'], n = [done]]]\nlog[magpie.sync['log'] gt 0]\nlog[done]\n"
+COUNTED = "use magpie\nuse frame\n\nrows = magpie.since['log', 0]\nlog[len[rows]]\nlog[sort[rows, '_pos']._pos eq range[81]]\nlog[magpie.latest['log', equal = ['x']].n]\nlog[len[magpie.latest['log']]]\n"
+
+
+def counted(interpreted):
+    """Four processes that write one log at once: each counts one key up
+    ten times by commits over what it read, half of them read by the key
+    and half by another column, and puts a row of its own after each. No
+    count is lost, no two rows share a position and every put row is
+    there: two had taken one batch number's positions, and a process that
+    had written answered the key from its own image, stale for good."""
+    name = f'four processes that write one log lose no count and no row ({mode(interpreted)})'
+    d = fresh('count')
+    try:
+        write(d, 'first.co', FIRST_ROW)
+        write(d, 'counts.co', COUNTS)
+        write(d, 'counted.co', COUNTED)
+        code, out, err = run(d, True, 'first.co')
+        if code != 0:
+            return check(name, False, f'the first row: {code} {out!r} {err[-400:]}')
+        command = args_of(True, 'counts.co')
+        if not interpreted:
+            made = subprocess.run([CROW, 'build', 'counts.co'], cwd=d, env=dict(os.environ, CROW_BUILD_PROFILE='dev'), capture_output=True, text=True)
+            if made.returncode != 0:
+                return check(name, False, f'the build: {made.returncode} {made.stderr[-600:]}')
+            command = [os.path.join(d, 'counts')]
+        writers = [subprocess.Popen(command + [f'w{i}'], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i in range(4)]
+        said = [(p.communicate(), p.returncode) for p in writers]
+        if any(code != 0 or out != 'true\n10\n' for (out, _), code in said):
+            return check(name, False, f'a writer: {said!r}'[:1200])
+        code, out, err = run(d, True, 'counted.co')
+        want = '81\ntrue\n[40]\n41\n'
+        check(name, code == 0 and out == want, f'{code} {out!r}, wanted {want!r}: {err[-400:]}')
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 # ── a merge or a put ended at a cut ─────────────────────────────────
@@ -324,15 +463,44 @@ def redis_door(interpreted):
             (['MGET', 'a', 'b', 'c'], '*3\r\n$1\r\n1\r\n$1\r\n2\r\n$-1\r\n'),
             (['DEL', 'a'], ':1\r\n'),
             (['EXISTS', 'a', 'b'], ':1\r\n'),
-            (['XADD', 'events', '*', 'kind', 'click', 'page', '/'], '$3\r\n0-0\r\n'),
-            (['XADD', 'events', '*', 'kind', 'view'], '$3\r\n1-0\r\n'),
+            (['XADD', 'events', '*', 'kind', 'click', 'page', '/'], '$3\r\n0-1\r\n'),
+            (['XADD', 'events', '*', 'kind', 'view'], '$3\r\n1-1\r\n'),
             (['XLEN', 'events'], ':2\r\n'),
-            (['XREAD', 'STREAMS', 'events', '0'], '*1\r\n*2\r\n$6\r\nevents\r\n*1\r\n*2\r\n$3\r\n1-0\r\n*2\r\n$4\r\nkind\r\n$4\r\nview\r\n'),
+            # (from `0`, the first entry too: its id was `0-0`, which is
+            # what a client passes to say it has read none)
+            (['XREAD', 'STREAMS', 'events', '0'], '*1\r\n*2\r\n$6\r\nevents\r\n*2\r\n*2\r\n$3\r\n0-1\r\n*4\r\n$4\r\nkind\r\n$5\r\nclick\r\n$4\r\npage\r\n$1\r\n/\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$4\r\nkind\r\n$4\r\nview\r\n'),
+            (['XREAD', 'STREAMS', 'events', '0-1'], '*1\r\n*2\r\n$6\r\nevents\r\n*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$4\r\nkind\r\n$4\r\nview\r\n'),
+            (['SET', 'greeting', 'other', 'NX'], '$-1\r\n'),
+            (['GET', 'greeting'], '$11\r\nhello world\r\n'),
         ]
         for words, want in said:
             got = ask(s, words)
             if got != want:
                 return check(name, False, f'{words} answered {got!r}, wanted {want!r}')
+        # an option the door does not keep, a name that is a path and a
+        # request that is none are refused; the door answers the next
+        for words in (['SET', 'greeting', 'x', 'EX', '5'], ['XADD', '../up', '*', 'f', 'v']):
+            got = ask(s, words)
+            if not got.startswith('-ERR'):
+                return check(name, False, f'{words} answered {got!r}, wanted a refusal')
+        for sent in (b'*1\r\n$-5\r\nPING\r\n', b'*1\r\n\r\nPING\r\n', b'*1\r\n$9223372036854775807\r\nPING\r\n'):
+            got = raw(port, sent)
+            if not got.startswith(b'-ERR') or ask(s, ['PING']) != '+PONG\r\n':
+                return check(name, False, f'{sent!r} answered {got!r}; the door ended with {door.poll()}')
+        if os.path.exists(os.path.join(d, 'up')):
+            return check(name, False, 'a stream was written outside the store')
+        # requests sent ahead of their answers are answered in turn
+        s.sendall(b''.join(b'*2\r\n$4\r\nINCR\r\n$4\r\nmany\r\n' for _ in range(50)))
+        want = b''.join(b':%d\r\n' % (i + 1) for i in range(50))
+        have = b''
+        while len(have) < len(want):
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            have += chunk
+        if have != want:
+            return check(name, False, f'fifty requests sent at once answered {have[:200]!r}')
+        ask(s, ['DEL', 'many'])
         # a second connection sees the same store
         t = socket.create_connection(('127.0.0.1', port), timeout=30)
         got = (ask(t, ['GET', 'hits']), ask(t, ['DBSIZE']))
@@ -345,6 +513,46 @@ def redis_door(interpreted):
 # ── the Kafka door ─────────────────────────────────────────────────
 
 KAFKA = "use magpie.kafka\n\nserved = kafka.serve['magpie', {port}]\nlog[served]\n"
+
+
+def kafka_ask(s, api, version, body, number=7):
+    """One request of the Kafka protocol by bytes: the answer's body past
+    its correlation number, none where the connection was closed."""
+    sent = struct.pack('>hhih', api, version, number, 1) + b'x' + body
+    s.sendall(struct.pack('>i', len(sent)) + sent)
+    have = b''
+    while len(have) < 4 or len(have) < 4 + struct.unpack('>i', have[:4])[0]:
+        chunk = s.recv(65536)
+        if not chunk:
+            return None
+        have += chunk
+    return have[8:] if struct.unpack('>i', have[4:8])[0] == number else None
+
+
+def kafka_wire(interpreted):
+    """The Kafka door by bytes: a topic made, a request that is none (which
+    had stopped the door's program), and a topic whose name is a path."""
+    name = f'the {mode(interpreted)} Kafka door answers past a request that is none'
+    d = fresh('kafka-wire')
+    port = free_port()
+    write(d, 'door.co', KAFKA.replace('{port}', str(port)))
+    door = start(d, interpreted, 'door.co')
+    try:
+        if not wait_for(port, 60 if interpreted else 600):
+            return check(name, False, f'the door did not listen on {port}')
+        s = socket.create_connection(('127.0.0.1', port), timeout=30)
+        named = kafka_ask(s, 3, 0, struct.pack('>i', 1) + b'\0\3one')
+        if named is None or b'\0\3one' not in named:
+            return check(name, False, f'the metadata of a topic: {named!r}')
+        for sent in (b'\0\0\0\2\0\3', b'\0\0\0\0', b'\xff\xff\xff\xff', b'\0\0\0\x0e' + struct.pack('>hhih', 3, 0, 7, 0) + b'\0\0\0\5'):
+            raw(port, sent, timeout=3)
+            if kafka_ask(s, 18, 0, b'') is None:
+                return check(name, False, f'{sent!r} ended the door: {door.poll()}')
+        astray_name = kafka_ask(s, 3, 0, struct.pack('>i', 1) + b'\0\5../up')
+        check(name, astray_name is not None and struct.pack('>h', 17) in astray_name and not os.path.exists(os.path.join(d, 'up')), f'a topic whose name is a path: {astray_name!r}')
+    finally:
+        stop(door)
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def python_with_kafka():
@@ -371,12 +579,29 @@ def kafka_door(python, interpreted, script):
 
 
 def main():
+    global built
     print(f'doors: Magpie driven from outside, both modes ({CROW})\n')
     start_at = time.time()
+    built = tempfile.mkdtemp(prefix='magpie-built-')
+    try:
+        checks()
+    finally:
+        shutil.rmtree(built, ignore_errors=True)
+    took = time.time() - start_at
+    if failures:
+        print(f'\n✗ {len(failures)} failed ({took:.1f}s)')
+        sys.exit(1)
+    print(f'\n✓ the doors answer alike in both modes ({took:.1f}s)')
+
+
+def checks():
     for interpreted in (True, False):
         http_door(interpreted)
         shared(interpreted)
+        astray(interpreted)
         redis_door(interpreted)
+        kafka_wire(interpreted)
+        counted(interpreted)
     cut_put(True)
     cut_put(False)
     for interpreted, step in ((True, 'placed'), (True, 'listed'), (False, 'placed'), (False, 'listed')):
@@ -388,11 +613,6 @@ def main():
         for script in ('kafka_driver.py', 'kafka_driver2.py'):
             for interpreted in (True, False):
                 kafka_door(python, interpreted, script)
-    took = time.time() - start_at
-    if failures:
-        print(f'\n✗ {len(failures)} failed ({took:.1f}s)')
-        sys.exit(1)
-    print(f'\n✓ the doors answer alike in both modes ({took:.1f}s)')
 
 
 if __name__ == '__main__':

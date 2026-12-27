@@ -8,10 +8,11 @@
 use sys
 use bits
 
---- `unsnapped[block]`: the bytes of a snappy block; refused where it is
---- cut short, reaches back past its start or decodes to another length
---- than it promised, in the kernel's words
-fn unsnapped[block]
+--- `unsnapped[block, most = 0]`: the bytes of a snappy block; refused
+--- where it is cut short, reaches back past its start or decodes to
+--- another length than it promised, in the kernel's words, and — with
+--- `most` — where it promises more bytes than that
+fn unsnapped[block, most = 0]
     total = len[block]
     size = 0
     width = 0
@@ -29,6 +30,8 @@ fn unsnapped[block]
             reading = false
         else
             width = width + 7
+    if most gt 0 and size gt most
+        return error['the snappy block promises `size` bytes, more than `most`', 'magpie']
     out = sys.bytes[0]
     while i lt total
         tag = byte[block, i]

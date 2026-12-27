@@ -150,8 +150,10 @@ its first version, its declarations in the file's notes). The manifest's
 key ranges are recorded; the pruning by key goes through each file's own
 index, read on demand and kept per process, which is as cheap. A reader
 that meets a gone file reads the listing once more (`_gone` in the
-module). The Kafka door's group and offset logs declare their keys at
-their first write, since `latest` takes no `by`.
+module) — up to nine times since 2026-12-26: beside a log merged as fast
+as it is read, the second miss had been an error. The Kafka door's group
+and offset logs declare their keys at their first write, since `latest`
+takes no `by`.
 
 ## Phase 2 — Magpie's own file format, statistics read on demand
 

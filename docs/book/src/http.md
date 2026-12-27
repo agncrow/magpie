@@ -24,6 +24,12 @@ JSON records, and the answer a frame as JSON records. A program in
 another process reaches a log through the same verbs given its URL —
 `latest['http://host:9000/orders']`, `batch['http://host:9000/orders',
 rows]` — and so does any HTTP client
-(`curl 'http://host:9000/orders/lookup?on=id&equal=2'`). The block above runs
-the door's loop three rounds with nobody connecting; a client's session
-in both modes is tests/doors.py.
+(`curl 'http://host:9000/orders/lookup?on=id&equal=2'`). A verb's
+options go by URL as they go by name (`merge?every=true`,
+`batch?by=id&stem=true`), a list as values with commas between them, or,
+where a value holds a comma, as a JSON list under the name and `_json`
+(`lookup?on=name&equal_json=["red, green"]`). A refusal is
+`{"error": …}` with status 400, and what is no request at all is refused
+with a status of its own and its connection closed, the door going on
+for the others. The block above runs the door's loop three rounds with
+nobody connecting; a client's session in both modes is tests/doors.py.

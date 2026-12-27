@@ -73,8 +73,8 @@ fn _filled_ints[vals, present]
 --- delta (1). The offsets and the deltas are 64-bit patterns, computed
 --- wrapped as the kernel computes them on 128 bits and cuts them; the
 --- choice between the two needs the deltas' exact span, which the wrapped
---- deltas give where none overflowed 64 bits, and the growing ints
---- otherwise
+--- deltas give where none passed 64 bits, and the patterns with the way
+--- each passed them otherwise
 fn _encode_ints[vals]
     n = len[vals]
     if n eq 0
@@ -119,23 +119,37 @@ fn _encode_ints[vals]
                 dmin = wmin
         else
             --- the exact span decides, as the kernel's 128 bits do: a span
-            --- past 64 bits, or a least delta outside them, is not packed
-            emin = vals[1] - vals[0]
-            emax = emin
-            i = 2
+            --- past 64 bits, or a least delta outside them, is not packed.
+            --- A delta is its pattern and the way it passed 64 bits (1 over
+            --- them, -1 under, 0 within), so two are compared, and their
+            --- span told, by 64-bit ints alone (subtracted as they are, two
+            --- cells far apart — -5000000000000000000 and
+            --- 5000000000000000000 — had stopped the program)
+            low = 0
+            low_past = 2
+            high = 0
+            high_past = -2
+            i = 1
             while i lt n
-                e = vals[i] - vals[i - 1]
-                if e lt emin
-                    emin = e
-                if e gt emax
-                    emax = e
+                d = wrapsub[vals[i], vals[i - 1]]
+                past = 0
+                if bitand[bitxor[vals[i], vals[i - 1]], bitxor[vals[i], d]] lt 0
+                    past = 1
+                    if d gte 0
+                        past = -1
+                if past lt low_past or (past eq low_past and d lt low)
+                    low = d
+                    low_past = past
+                if past gt high_past or (past eq high_past and d gt high)
+                    high = d
+                    high_past = past
                 i = i + 1
-            if emax - emin lte 18446744073709551615 and emin gte -9223372036854775808 and emin lte 9223372036854775807
-                width = bitpack.width_of[wrap[emax - emin]]
+            if low_past eq 0 and (high_past eq 0 or high lt low)
+                width = bitpack.width_of[wrapsub[high, low]]
                 size = 17 + _packed_bytes[n - 1, width]
                 if size lt for_size
                     use_delta = true
-                    dmin = wrap[emin]
+                    dmin = low
     if use_delta
         out = pack[vals[0], 8, little = true]
         out = concat[out, pack[dmin, 8, little = true]]
@@ -430,7 +444,12 @@ fn unchunk[data, kind]
             codes = bitpack.unpacked[payload, at + 1, n, width]
             if not codes.ok
                 return error[codes.reason, 'magpie']
-            --- (a code naming no value stops, as the row says)
+            --- (a code naming no value is refused here: handed to the column
+            --- it stops the program, and a file cut or changed on the disk
+            --- is an error value like any other)
+            for held in codes
+                if held gte nd
+                    return error['a text cell names value `held` of `nd`', 'magpie']
             return text_dict_column[dict_read.data, dict_read.cuts, codes, present]
         return error['no text encoding is numbered `enc`', 'magpie']
     if kind eq 'bool'
@@ -521,9 +540,9 @@ test the_chunks_are_the_kernels_byte_for_byte[]
     for col in cols
         kind = cell_kind[col]
         narrow = false
-        chunk = chunk[col, 0, 5, narrow]
-        seen = push[seen, _digest[chunk]]
-        back = unchunk[chunk, kind]
+        whole = chunk[col, 0, 5, narrow]
+        seen = push[seen, _digest[whole]]
+        back = unchunk[whole, kind]
         assert[same[present_of[back, 0, 5], present_of[col, 0, 5]]]
         if kind eq 'int'
             assert[ints_of[back, 0, 5] eq ints_of[col, 0, 5]]
@@ -542,47 +561,76 @@ test the_chunks_are_the_kernels_byte_for_byte[]
     narrow_cols = push[narrow_cols, floats_column[_floats[1.5, -2.25, 0.0, 3.0, -0.0], gap]]
     narrow_cols = push[narrow_cols, vectors_column[2, concat[_floats[1.0, 0.0, 0.0, 1.0, 0.5], _floats[0.5, 2.0, 3.0, -1.0, 4.0]], none]]
     for col in narrow_cols
-        chunk = chunk[col, 0, 5, true]
-        seen = push[seen, _digest[chunk]]
-        assert[floats_of[unchunk[chunk, cell_kind[col]], 0, 5] eq floats_of[col, 0, 5]]
+        whole = chunk[col, 0, 5, true]
+        seen = push[seen, _digest[whole]]
+        assert[floats_of[unchunk[whole, cell_kind[col]], 0, 5] eq floats_of[col, 0, 5]]
     --- text: plain where the values are mostly distinct, a dictionary
     --- where they repeat, and a missing cell among them
     names = frame.new[plain = ['Apple', 'banana', 'cherry', 'durian', 'elder'], few = ['a', 'b', 'a', 'a', 'b']]
     for col in [names.plain, names.few]
-        chunk = chunk[col, 0, 5, false]
-        seen = push[seen, _digest[chunk]]
-        back = unchunk[chunk, 'text']
+        whole = chunk[col, 0, 5, false]
+        seen = push[seen, _digest[whole]]
+        back = unchunk[whole, 'text']
         assert[same[text_bytes_of[back, 0, 5], text_bytes_of[col, 0, 5]] and text_ends_of[back, 0, 5] eq text_ends_of[col, 0, 5]]
     holed = text_column[text_bytes_of[names.few, 0, 5], text_ends_of[names.few, 0, 5], gap]
-    chunk = chunk[holed, 0, 5, false]
-    seen = push[seen, _digest[chunk]]
-    assert[same[present_of[unchunk[chunk, 'text'], 0, 5], gap]]
+    whole = chunk[holed, 0, 5, false]
+    seen = push[seen, _digest[whole]]
+    assert[same[present_of[unchunk[whole, 'text'], 0, 5], gap]]
     --- a long column: the codec shrinks a monotone int column's payload
     --- (a delta of a few bits a row) and the chunk says so
     many = []
     for i in range[5000]
         many = push[many, 1000 + i * 3]
     long = ints_column[many, none]
-    chunk = chunk[long, 0, 5000, false]
-    seen = push[seen, _digest[chunk]]
-    assert[ints_of[unchunk[chunk, 'int'], 0, 5000] eq many]
+    whole = chunk[long, 0, 5000, false]
+    seen = push[seen, _digest[whole]]
+    assert[ints_of[unchunk[whole, 'int'], 0, 5000] eq many]
     words = []
     for i in range[300]
         words = push[words, 'word `i - 7 * (i / 7)`']
     texts = frame.new[w = words]
-    chunk = chunk[texts.w, 0, 300, false]
-    seen = push[seen, _digest[chunk]]
-    assert[same[text_bytes_of[unchunk[chunk, 'text'], 0, 300], text_bytes_of[texts.w, 0, 300]]]
+    whole = chunk[texts.w, 0, 300, false]
+    seen = push[seen, _digest[whole]]
+    assert[same[text_bytes_of[unchunk[whole, 'text'], 0, 300], text_bytes_of[texts.w, 0, 300]]]
     --- (recorded from the Rust kernel before it was deleted, 2026-10-28)
     assert[seen eq ['b55524ec0c594392', '24a538d604701e69', '97d4efb7665dcae8', 'fb2eb0165e133715', 'afa32084a4c0c6c2', '7d89c4353d25f291', 'af40d346896ed808', 'b41829d39fc0b470', '710b9badedc531da', '4ee9968fb3a2aa35', '42db67ca44b8fe9e', 'e2b419c631b37f66', 'a1f40fef71e8629e', '7fa8249a240c720e', '8b4768316c69f139', '08e115fe3b76e2c1', '5dd79c777d1230e0', '2cfd193b5d0b5fac', '29b8504767ad24d1', '43d38bc3bc0607ea', '726d38bec1858cb7', '93febba0f7d8ff2a', '99230a84e6984c73']]
+
+--- ints of 64 bits farther apart than 64 bits hold are stored and read as
+--- any others are: subtracted, two such cells stopped the program. By
+--- deltas where those are shorter, a step past 64 bits among them — nine
+--- quintillions below, then above, a quintillion a step — and by the
+--- least of them otherwise
+test ints_farther_apart_than_64_bits_are_stored[]
+    q = 1000000000000000000
+    far = _ints[-5 * q, 5 * q, 3, -5 * q, 5 * q]
+    steps = slice[_ints[-9 * q, 0, 0, 0, 0], 0, 1]
+    for k in range[9]
+        steps = push[steps, (k + 1) * q]
+    seen = []
+    for vals in [far, steps, _ints[-5 * q, 5 * q, 5 * q, 5 * q, 5 * q]]
+        n = len[vals]
+        whole = chunk[ints_column[vals, sys.bytes[0]], 0, n, false]
+        seen = push[seen, byte[whole, 0]]
+        assert[ints_of[unchunk[whole, 'int'], 0, n] eq vals]
+    assert[seen eq [0, 1, 0]]
 
 --- a chunk cut short, or promising what it does not hold, is refused with
 --- its reason, as the kernel refuses it
 test a_torn_chunk_is_refused[]
     col = ints_column[_ints[3, 1, 2, 1000000, -7], _second_missing[]]
-    chunk = chunk[col, 0, 5, false]
-    assert[unchunk[slice[chunk, 0, 10], 'int'].reason eq 'the file ends 4 bytes early']
-    assert[not unchunk[slice[chunk, 0, len[chunk] - 1], 'int'].ok]
-    assert[unchunk[chunk, 'float'].reason eq 'a float chunk is not encoding 0']
-    assert[unchunk[chunk, 'bool'].reason eq 'a bool chunk is not encoding 0']
-    assert[not unchunk[chunk, 'nosuch'].ok]
+    whole = chunk[col, 0, 5, false]
+    assert[unchunk[slice[whole, 0, 10], 'int'].reason eq 'the file ends 4 bytes early']
+    assert[not unchunk[slice[whole, 0, len[whole] - 1], 'int'].ok]
+    assert[unchunk[whole, 'float'].reason eq 'a float chunk is not encoding 0']
+    assert[unchunk[whole, 'bool'].reason eq 'a bool chunk is not encoding 0']
+    assert[not unchunk[whole, 'nosuch'].ok]
+
+--- a cell that names a value its dictionary lacks (three values, so two
+--- bits a cell, which hold a fourth) is refused: handed on, it had
+--- stopped the program
+test a_cell_past_its_dictionary_is_refused[]
+    few = frame.new[w = ['a', 'b', 'c', 'a', 'b', 'c', 'a', 'b']]
+    whole = chunk[few.w, 0, 8, false]
+    assert[unchunk[whole, 'text'].ok]
+    torn = set[whole, len[whole] - 1, 255]
+    assert[unchunk[torn, 'text'].reason eq 'a text cell names value 3 of 3']

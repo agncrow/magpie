@@ -22,6 +22,7 @@ use sys
 use bits
 use frame
 use math
+use memory
 use fileformat
 use bloom
 use manifest
@@ -30,6 +31,7 @@ use executor
 use knn
 use searcher
 use sequencer
+use doors
 
 --- the tail: the batch files in a directory, in order
 --- (`000000000017.batch`); a segment is named by its counter
@@ -73,6 +75,17 @@ fn batches[dir]
         if not got.ok
             return error[got.reason, 'magpie']
         return _catalog_of[got]
+    b = _files_of[dir]
+    tries = 0
+    while not b.ok and tries lt 9 and _gone[b.reason]
+        tries = tries + 1
+        b = _files_of[dir]
+    return b
+
+--- the catalog's state as one reading of the directory finds it: an error
+--- value where a batch it listed is gone when its footer is read (a merge
+--- folded it), so that the directory is listed again
+fn _files_of[dir]
     --- the pending rows are read before the files are: a flush writes
     --- rows to a file and then lets them go from pending, so in this order
     --- they are seen at least once — and a file covering their first
@@ -111,31 +124,38 @@ fn batches[dir]
         c = [_number[n], _number[n]]
         p = '`dir`/`n`'
         info = fileformat.about[p]
-        if not info.ok
-            return error[info.reason, 'magpie']
         form = 'batch'
         if _inside[c, segments]
             form = 'stale'
-        numbers = push[numbers, c[0]]
-        highs = push[highs, c[1]]
-        forms = push[forms, form]
-        levels = push[levels, 0]
-        paths = push[paths, p]
-        rows = info.rows
-        first = info.first
-        last = info.last
-        counts = push[counts, rows + 0]
-        firsts = push[firsts, first + 0]
-        lasts = push[lasts, last + 0]
+        --- (a stale batch the merge that folded it removed meanwhile is no
+        --- file of the log any more)
+        if not info.ok
+            if form eq 'batch' or exists[p]
+                return error[info.reason, 'magpie']
+        else
+            numbers = push[numbers, c[0]]
+            highs = push[highs, c[1]]
+            forms = push[forms, form]
+            levels = push[levels, 0]
+            paths = push[paths, p]
+            rows = info.rows
+            first = info.first
+            last = info.last
+            counts = push[counts, rows + 0]
+            firsts = push[firsts, first + 0]
+            lasts = push[lasts, last + 0]
     pend_first = _uncovered[firsts, lasts, waiting[1], waiting[2]]
     pend_last = waiting[2]
+    pend_rows = pend_last - pend_first + 1
+    if pend_rows gt waiting[0]
+        pend_rows = waiting[0]
     if waiting[0] gt 0 and pend_first lte pend_last
         numbers = push[numbers, -1]
         highs = push[highs, -1]
         forms = push[forms, 'pending']
         levels = push[levels, 0]
         paths = push[paths, '`dir`/.pending@`pend_first`-`pend_last`']
-        counts = push[counts, pend_last - pend_first + 1]
+        counts = push[counts, pend_rows]
         firsts = push[firsts, pend_first]
         lasts = push[lasts, pend_last]
     if len[paths] eq 0
@@ -198,11 +218,6 @@ fn _fixed[dir, f, by, time, narrow, stem]
     m = manifest.listed[dir]
     if not m.ok
         return error[m.reason, 'magpie']
-    if len[time] gt 0 and time not in f.columns
-        return error['no column \'`time`\' to be the log\'s time', 'magpie']
-    for c in narrow
-        if c not in f.columns
-            return error['no column \'`c`\' to keep narrow', 'magpie']
     if not m.found
         names = slice[['x'], 0, 0]
         texts = slice[['x'], 0, 0]
@@ -223,7 +238,7 @@ fn _fixed[dir, f, by, time, narrow, stem]
             return error[made.reason, 'magpie']
         return by
     fixed = m.keys
-    if len[by] gt 0 and join[by, ','] ne join[fixed, ',']
+    if len[by] gt 0 and not manifest.same_names[by, fixed]
         return error['the log at \'`dir`\' is keyed by `_words[fixed]`, not by `_words[by]`', 'magpie']
     if len[time] gt 0
         had = manifest.note_of[m, 'time']
@@ -254,7 +269,10 @@ fn _fixed[dir, f, by, time, narrow, stem]
 --- exist: refused here, before the kernel is reached, and in both modes
 --- before the program runs where the kinds are known (the frame's, the
 --- lists') — a parameter typed only inside the loop below had reached no
---- caller, and a frame handed an int ran interpreted and did not build
+--- caller, and a frame handed an int ran interpreted and did not build.
+--- What a first batch is refused for is refused before the log's
+--- directory is made and its keys declared: a batch of no rows had left a
+--- log keyed by a column nothing had ever held
 fn _checked[f, by]
     --- a frame, and nothing else: a parsed value handed here had read
     --- `columns` as its field and built nothing compiled
@@ -262,6 +280,10 @@ fn _checked[f, by]
     names = f.columns
     if len[names] eq 0
         return error['a batch holds a frame with columns', 'magpie']
+    if len[probe] eq 0
+        return error['a batch holds at least one row', 'magpie']
+    if '_pos' in names
+        return error['the frame already holds a column \'_pos\', which the log adds', 'magpie']
     --- the list's kind pinned here, outside the loop (`select` had done
     --- it, and a `use ui` program reads `select` as its control)
     keyed = push[by, '']
@@ -271,6 +293,19 @@ fn _checked[f, by]
         if c not in names
             return error['no column \'`c`\' to sort by', 'magpie']
     return len[by]
+
+--- the time column and the narrow columns a first batch names, checked to
+--- be the frame's (and a narrow one to be named with no comma, which the
+--- manifest's list of them is cut at); empty where they are, else why not
+fn _undeclared[f, time, narrow]
+    if len[time] gt 0 and time not in f.columns
+        return 'no column \'`time`\' to be the log\'s time'
+    for c in narrow
+        if c not in f.columns
+            return 'no column \'`c`\' to keep narrow'
+        if ',' in c
+            return 'a narrow column\'s name holds no comma, and \'`c`\' does'
+    return ''
 
 --- a log's directory, made where it is not yet (a writer opens a log;
 --- a reader of one that does not exist is told so)
@@ -299,31 +334,32 @@ fn _opened[dir]
 --- claims the next
 fn batch[dir, f, by = [], flush = true, time = '', narrow = [], stem = false]
     if _remote[dir]
-        q_by = _joined['by', by]
-        q_time = _one['time', time]
-        return _sent_int[dir, 'batch', 'x=1`q_by``q_time`', f]
+        q_declared = _declared_by[by, time, narrow, stem]
+        if not flush
+            return _sent_int[dir, 'batch', 'flush=false`q_declared`', f]
+        return _sent_int[dir, 'batch', 'x=1`q_declared`', f]
     checked = _checked[f, by]
     --- `narrow` pinned as a list of text
     narrowed = push[narrow, '']
-    --- `flush` pinned as a bool (a list of bools had passed as a mask)
-    wrote = 0
-    if flush
-        wrote = 1
     if not checked.ok
         return checked
+    amiss = _undeclared[f, time, narrow]
+    if len[amiss] gt 0
+        return error[amiss, 'magpie']
     log_dir = _opened[dir]
     if not log_dir.ok
         return log_dir
     fixed = _fixed[dir, f, by, time, narrow, stem]
     if not fixed.ok
         return fixed
+    if flush
+        placed = sequencer.batch_rows[dir, f]
+        if not placed.ok
+            return error[placed.reason, 'magpie']
+        return placed
     first = sequencer.put_rows[dir, f]
     if not first.ok
         return error[first.reason, 'magpie']
-    if flush
-        wrote = sequencer.flush_rows[dir]
-        if not wrote.ok
-            return error[wrote.reason, 'magpie']
     return first
 
 --- `put[dir, f, by = [], time = '', narrow = [], stem = false]`: the rows appended to
@@ -337,9 +373,8 @@ fn batch[dir, f, by = [], flush = true, time = '', narrow = [], stem = false]
 --- `batch`
 fn put[dir, f, by = [], time = '', narrow = [], stem = false]
     if _remote[dir]
-        q_by = _joined['by', by]
-        q_time = _one['time', time]
-        return _sent_int[dir, 'put', 'x=1`q_by``q_time`', f]
+        q_declared = _declared_by[by, time, narrow, stem]
+        return _sent_int[dir, 'put', 'x=1`q_declared`', f]
     checked = _checked[f, by]
     --- `narrow` pinned as a list of text, as `batch` pins it (a column
     --- handed here had reached the declaration, which walks it and reads
@@ -347,6 +382,9 @@ fn put[dir, f, by = [], time = '', narrow = [], stem = false]
     narrowed = push[narrow, '']
     if not checked.ok
         return checked
+    amiss = _undeclared[f, time, narrow]
+    if len[amiss] gt 0
+        return error[amiss, 'magpie']
     log_dir = _opened[dir]
     if not log_dir.ok
         return log_dir
@@ -378,19 +416,23 @@ fn sync[dir]
         if manifest.number_of[name] gte 0 or manifest.counter_of[name] gte 0 or name eq 'manifest'
             path = '`dir`/`name`'
             done = flushed[path]
+            --- (a file gone since the listing was folded into a segment,
+            --- which its merge flushed)
             if not done.ok
-                return error['batch: cannot flush \'`path`\': `done.reason`', 'magpie']
-            count = count + 1
+                if exists[path]
+                    return error['batch: cannot flush \'`path`\': `done.reason`', 'magpie']
+            else
+                count = count + 1
     swept = flushed[dir]
     if not swept.ok
         return error['batch: cannot flush \'`dir`\': `swept.reason`', 'magpie']
     return count
 
---- whether a kernel's refusal says a listed file is gone — a merge
---- replaced it between the listing and the open — so the listing is read
---- once more
+--- whether a refusal says a listed file is gone — a merge replaced it
+--- between the listing and the open — so the listing is read again (up to
+--- nine times: once had been too few beside a log merged as it is read)
 fn _gone[reason]
-    return 'cannot read' in reason
+    return manifest.gone[reason] and not starts[reason, 'no log at']
 
 --- the rows of several files past `after`, in position order, with the
 --- columns asked
@@ -422,24 +464,26 @@ fn since[dir, from, upto = -1, columns = []]
     --- are refused before the program runs)
     opening = pack[from, 8]
     cut = pack[upto, 8]
+    rows = _window[dir, from, upto, columns]
+    tries = 0
+    while not rows.ok and tries lt 9 and _gone[rows.reason]
+        tries = tries + 1
+        rows = _window[dir, from, upto, columns]
+    if not rows.ok
+        return error[rows.reason, 'magpie']
+    return rows
+
+--- the window read from the files one listing names
+fn _window[dir, from, upto, columns]
     b = batches[dir]
     if not b.ok
-        return b
+        return error[b.reason, 'magpie']
     if max[b.last] lt 0
         return frame.new[]
     paths = _reaching[b, from - 1, upto]
     if len[paths] eq 0
         return frame.new[]
-    rows = _since[paths, from - 1, upto, columns]
-    if not rows.ok and _gone[rows.reason]
-        again = batches[dir]
-        if not again.ok
-            return again
-        paths = _reaching[again, from - 1, upto]
-        rows = _since[paths, from - 1, upto, columns]
-    if not rows.ok
-        return error[rows.reason, 'magpie']
-    return rows
+    return _since[paths, from - 1, upto, columns]
 
 --- `tail[dir, after, seconds]`: the rows past position `after`, waiting up
 --- to the seconds for some to arrive (a view that follows the log: each
@@ -469,8 +513,17 @@ fn scan[dir, from = 0, upto = -1, columns = []]
         return _asked[dir, 'scan', 'from=`q_from`&upto=`upto``q_cols`']
     return since[dir, from, upto, columns]
 
---- the rows of several files whose column lies within a range
-fn _between[paths, column, lo, hi, upto, columns]
+--- the rows whose column lies within a range, read from the files one
+--- listing names
+fn _between[dir, column, lo, hi, upto, columns]
+    b = batches[dir]
+    if not b.ok
+        return error[b.reason, 'magpie']
+    if max[b.last] lt 0
+        return frame.new[]
+    paths = _reaching[b, -1, upto]
+    if len[paths] eq 0
+        return frame.new[]
     return _between_rows[paths, column, lo, hi, upto, columns]
 
 --- `latest[dir, upto = -1, columns = [], lo = '', hi = '', equal = []]`:
@@ -536,21 +589,11 @@ fn latest[dir, upto = -1, columns = [], lo = '', hi = '', equal = []]
     if len[bounds] gt 0
         if len[fixed] eq 0
             return error['a key range needs a keyed log, and the log at \'`dir`\' has no keys', 'magpie']
-        b = batches[dir]
-        if not b.ok
-            return b
-        if max[b.last] lt 0
-            return frame.new[]
-        paths = _reaching[b, -1, upto]
-        if len[paths] eq 0
-            return frame.new[]
-        rows = _between[paths, fixed[0], lo_text, hi_text, upto, reading]
-        if not rows.ok and _gone[rows.reason]
-            again = batches[dir]
-            if not again.ok
-                return again
-            paths = _reaching[again, -1, upto]
-            rows = _between[paths, fixed[0], lo_text, hi_text, upto, reading]
+        rows = _between[dir, fixed[0], lo_text, hi_text, upto, reading]
+        tries = 0
+        while not rows.ok and tries lt 9 and _gone[rows.reason]
+            tries = tries + 1
+            rows = _between[dir, fixed[0], lo_text, hi_text, upto, reading]
         if not rows.ok
             return error[rows.reason, 'magpie']
     else
@@ -593,27 +636,31 @@ fn lookup[dir, on, equal, columns = []]
     if len[on] ne len[equal]
         return error['lookup takes one value per key column: `len[on]` columns, `len[equal]` values', 'magpie']
     named = push[columns, '']
-    b = batches[dir]
-    if not b.ok
-        return b
-    paths = _reaching[b, -1, -1]
-    if len[paths] eq 0
-        return frame.new[]
-    hit = _found[paths, on, equal, columns, on]
-    if not hit.ok and _gone[hit.reason]
-        again = batches[dir]
-        if not again.ok
-            return again
-        paths = _reaching[again, -1, -1]
-        hit = _found[paths, on, equal, columns, on]
+    hit = _looked[dir, on, equal, columns]
+    tries = 0
+    while not hit.ok and tries lt 9 and _gone[hit.reason]
+        tries = tries + 1
+        hit = _looked[dir, on, equal, columns]
     if not hit.ok
         return error[hit.reason, 'magpie']
     return hit
 
---- the kernel's row in its own function, as `_found` is: the lists copied
---- where the row takes them
-fn _searched[paths, column, words, k, stems, snippet]
-    return searcher.search_rows[paths, column, words, k, stems, snippet]
+--- the rows holding the values, read from the files one listing names
+fn _looked[dir, on, equal, columns]
+    b = batches[dir]
+    if not b.ok
+        return error[b.reason, 'magpie']
+    paths = _reaching[b, -1, -1]
+    if len[paths] eq 0
+        return frame.new[]
+    return _found[paths, on, equal, columns, on]
+
+--- the best rows for the words, over the files one listing names
+fn _searched[dir, column, words, k, stems, snippet]
+    b = batches[dir]
+    if not b.ok
+        return error[b.reason, 'magpie']
+    return searcher.search_rows[_reaching[b, -1, -1], column, words, k, stems, snippet]
 
 --- whether the log stems its words, as its manifest declares
 fn _stems[dir]
@@ -652,24 +699,19 @@ fn search[dir, column, words, k = 10, snippet = 0]
     if snippet lt 0
         return error['a snippet is 0 characters or more, not `snippet`', 'magpie']
     stems = _stems[dir]
-    b = batches[dir]
-    if not b.ok
-        return b
-    live = _live[b]
-    paths = []
-    for i in range[len[live]]
-        paths = push[paths, live.path[i]]
-    hits = _searched[paths, column, words, k, stems, snippet]
-    if not hits.ok and _gone[hits.reason]
-        again = batches[dir]
-        if not again.ok
-            return again
-        paths = _reaching[again, -1, -1]
-        hits = _searched[paths, column, words, k, stems, snippet]
+    hits = _searched[dir, column, words, k, stems, snippet]
+    tries = 0
+    while not hits.ok and tries lt 9 and _gone[hits.reason]
+        tries = tries + 1
+        hits = _searched[dir, column, words, k, stems, snippet]
     return hits
 
-fn _nearest_in[paths, column, vector, k]
-    return knn.nearest_rows[paths, column, vector, k]
+--- the nearest rows, over the files one listing names
+fn _nearest_in[dir, column, vector, k]
+    b = batches[dir]
+    if not b.ok
+        return error[b.reason, 'magpie']
+    return knn.nearest_rows[_reaching[b, -1, -1], column, vector, k]
 
 --- `nearest[dir, column, vector, k = 10]`: the k rows whose vector
 --- `column` lies nearest the query `vector` by the cosine — the inner
@@ -694,20 +736,11 @@ fn nearest[dir, column, vector, k = 10]
     pinned_k = pack[k, 8]
     if k lt 0
         return error['nearest answers at most k rows, and k is `k`', 'magpie']
-    b = batches[dir]
-    if not b.ok
-        return b
-    live = _live[b]
-    paths = []
-    for i in range[len[live]]
-        paths = push[paths, live.path[i]]
-    hits = _nearest_in[paths, column, q, k]
-    if not hits.ok and _gone[hits.reason]
-        again = batches[dir]
-        if not again.ok
-            return again
-        paths = _reaching[again, -1, -1]
-        hits = _nearest_in[paths, column, q, k]
+    hits = _nearest_in[dir, column, q, k]
+    tries = 0
+    while not hits.ok and tries lt 9 and _gone[hits.reason]
+        tries = tries + 1
+        hits = _nearest_in[dir, column, q, k]
     return hits
 
 --- `commit[dir, f, seen = -1, columns = [], equal = []]`: a transaction
@@ -741,40 +774,90 @@ fn commit[dir, f, seen = -1, columns = [], equal = []]
     if not fixed.ok
         return fixed
     --- the reads that are the log's keys are validated against the
-    --- sequencer's index in memory; any other read against the files
-    if len[columns] gt 0 and join[columns, ','] eq join[fixed, ',']
+    --- sequencer's index in memory, in the revision that appends the rows;
+    --- any other read against the files
+    first = -1
+    if len[columns] gt 0 and manifest.same_names[columns, fixed]
         asked = equal
-        last = sequencer.last_position[dir, asked]
-        if not last.ok
-            return error[last.reason, 'magpie']
-        if last gt seen
-            return error['conflict: `_words[columns]` = `_words[equal]` was written at position `last`, after snapshot `seen`', 'magpie']
+        first = sequencer.commit_rows[dir, f, asked, seen, '`_words[columns]` = `_words[equal]`']
     else
-        b = batches[dir]
-        if not b.ok
-            return b
-        for i in range[len[b]]
-            if b.last[i] gt seen and (b.form[i] eq 'batch' or b.form[i] eq 'segment' or b.form[i] eq 'pending')
-                for j in range[len[columns]]
-                    --- (a file without the column holds none of its values)
-                    held = _found[[b.path[i]], [columns[j]], [equal[j]], ['_pos'], slice[['x'], 0, 0]]
-                    if not held.ok
-                        return error[held.reason, 'magpie']
-                    hit = held[held._pos gt seen]
-                    if len[hit] gt 0
-                        return error['conflict: `columns[j]` = `equal[j]` was written at position `hit._pos[0]`, after snapshot `seen`', 'magpie']
-    first = sequencer.put_rows[dir, f]
+        first = _committed[dir, f, seen, columns, equal]
     if not first.ok
         return error[first.reason, 'magpie']
-    wrote = sequencer.flush_rows[dir]
-    if not wrote.ok
-        return error[wrote.reason, 'magpie']
     return first
 
---- the kernel's executor in its own function, the lists copied where
---- the rows take them
-fn _summarised[paths, by, of, how, on, ops, equal, lo, hi, upto]
+--- the aggregate over the files one listing names
+fn _summarised[dir, by, of, how, on, ops, equal, lo, hi, upto]
+    b = batches[dir]
+    if not b.ok
+        return error[b.reason, 'magpie']
+    paths = _reaching[b, -1, upto]
+    if len[paths] eq 0
+        return frame.new[]
     return executor.summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto]
+
+--- the write set of a commit whose reads are not the log's keys: the
+--- reads checked against every row past the snapshot, and the rows
+--- written where none was put since the position they take was asked —
+--- where one was, the rows after the ones checked are checked the same way
+--- first (checked and appended with nothing between them held, two commits
+--- over one value on two threads had both been taken)
+fn _committed[dir, f, seen, columns, equal]
+    checked_to = seen
+    tries = 0
+    while tries lt 1000
+        tries = tries + 1
+        place = sequencer.next_position[dir]
+        if not place.ok
+            return error[place.reason, 'magpie']
+        top = head[dir]
+        if not top.ok
+            return error[top.reason, 'magpie']
+        waiting = sequencer.pending_of[dir]
+        for j in range[len[columns]]
+            clash = _written_since[dir, columns[j], equal[j], checked_to, seen]
+            if not clash.ok
+                return error[clash.reason, 'magpie']
+            if clash gte 0
+                return error['conflict: `columns[j]` = `equal[j]` was written at position `clash`, after snapshot `seen`', 'magpie']
+        first = sequencer.batch_at[dir, f, place]
+        if not first.ok
+            return error[first.reason, 'magpie']
+        if first gte 0
+            return first
+        --- (another write came first. What was checked is not checked again,
+        --- where it is all on the disk: rows pending may yet move past
+        --- another process's, which take the positions they had)
+        if waiting[0] eq 0 and top gt checked_to
+            checked_to = top
+        wrote = sequencer.flush_rows[dir]
+        if not wrote.ok
+            return error[wrote.reason, 'magpie']
+    return error['the log at \'`dir`\' is written faster than a commit\'s reads are checked against its files', 'magpie']
+
+--- the first position past `after` at which the column holds the value,
+--- -1 for none (a file without the column holds none of its values)
+fn _written_since[dir, column, value, after, seen]
+    at = _written_in[dir, column, value, after]
+    tries = 0
+    while not at.ok and tries lt 9 and _gone[at.reason]
+        tries = tries + 1
+        at = _written_in[dir, column, value, after]
+    return at
+
+fn _written_in[dir, column, value, after]
+    b = batches[dir]
+    if not b.ok
+        return error[b.reason, 'magpie']
+    lowest = -1
+    for p in _reaching[b, after, -1]
+        held = _found[[p], [column], [value], ['_pos'], slice[['x'], 0, 0]]
+        if not held.ok
+            return error[held.reason, 'magpie']
+        for at in ints_of[held._pos, 0, len[held]]
+            if at gt after and (lowest lt 0 or at lt lowest)
+                lowest = at
+    return lowest
 
 --- `summary[dir, by, of, how, on = [], ops = [], equal = [], lo = '', hi = '', upto = -1]`:
 --- an aggregate pushed below the reader — one kernel over the segments
@@ -820,26 +903,21 @@ fn summary[dir, by, of, how, on = [], ops = [], equal = [], lo = '', hi = '', up
     wrote = sequencer.flush_rows[dir]
     if not wrote.ok
         return error[wrote.reason, 'magpie']
-    b = batches[dir]
-    if not b.ok
-        return b
-    paths = _reaching[b, -1, upto]
-    if len[paths] eq 0
-        return frame.new[]
-    got = _summarised[paths, by, of, how, on, ops, equal, lo_text, hi_text, upto]
-    if not got.ok and _gone[got.reason]
-        again = batches[dir]
-        if not again.ok
-            return again
-        paths = _reaching[again, -1, upto]
-        got = _summarised[paths, by, of, how, on, ops, equal, lo_text, hi_text, upto]
+    got = _summarised[dir, by, of, how, on, ops, equal, lo_text, hi_text, upto]
+    tries = 0
+    while not got.ok and tries lt 9 and _gone[got.reason]
+        tries = tries + 1
+        got = _summarised[dir, by, of, how, on, ops, equal, lo_text, hi_text, upto]
     if not got.ok
         return error[got.reason, 'magpie']
     return got
 
---- the kernel's as-of join in its own function
-fn _asof[paths, labels, by, time, columns, upto]
-    return executor.asof_rows[paths, labels, by, time, columns, upto]
+--- the as-of join over the files one listing names
+fn _asof[dir, labels, by, time, columns, upto]
+    b = batches[dir]
+    if not b.ok
+        return error[b.reason, 'magpie']
+    return executor.asof_rows[_reaching[b, -1, upto], labels, by, time, columns, upto]
 
 --- the log's time column, as its manifest declares it; empty where none
 fn _time[dir]
@@ -877,17 +955,11 @@ fn prior[dir, f, columns = [], upto = -1]
     wrote = sequencer.flush_rows[dir]
     if not wrote.ok
         return error[wrote.reason, 'magpie']
-    b = batches[dir]
-    if not b.ok
-        return b
-    paths = _reaching[b, -1, upto]
-    got = _asof[paths, f, fixed, time, columns, upto]
-    if not got.ok and _gone[got.reason]
-        again = batches[dir]
-        if not again.ok
-            return again
-        paths = _reaching[again, -1, upto]
-        got = _asof[paths, f, fixed, time, columns, upto]
+    got = _asof[dir, f, fixed, time, columns, upto]
+    tries = 0
+    while not got.ok and tries lt 9 and _gone[got.reason]
+        tries = tries + 1
+        got = _asof[dir, f, fixed, time, columns, upto]
     if not got.ok
         return error[got.reason, 'magpie']
     return got
@@ -938,6 +1010,18 @@ fn _overflow[b]
             return _paths_of[oldest]
     return paths
 
+--- what a merge, a backup or a follower's pass answers: a path, a count
+struct Folded [made, count]
+
+--- the name the work that moves a log's files is done under — a merge, a
+--- backup, a restore, a follower's pass — so that on two threads one
+--- waits for the other: a merge had taken the segment another had placed
+--- and not listed yet for one a crash left, and removed it with its rows.
+--- (`#` sorts before a path, so the log's tail and its manifest are
+--- revised inside it)
+fn _moves_of[dir]
+    return '#magpie.moves`canonical[dir]`'
+
 --- `merge[dir, every = false]`: the log compacted in two moves. The
 --- tail's batch files are folded into a segment of level 1 (magpie.merger,
 --- `merge_files`: the streaming merge, one row group per input in
@@ -948,13 +1032,49 @@ fn _overflow[b]
 --- atomic replacement, the batches removed; then, while a level holds
 --- more than eight segments, its oldest eight fold into one of the next
 --- level the same way. A stale batch a crash left behind and a segment
---- the manifest does not name are removed with the inputs. Answers the
+--- the manifest does not name are removed with the inputs, and so is a
+--- file part a crashed process left ten minutes ago or more. Answers the
 --- tail's segment's path, or '' where the tail held no batch to fold — a
 --- lone batch is folded too, so a merge answers the same however a
---- flush cut the rows into files
+--- flush cut the rows into files. A merge asked for while another thread
+--- of the process merges the log waits for it
 fn merge[dir, every = false]
+    keep = every eq true
     if _remote[dir]
-        return _posted_text[dir, 'merge']
+        if keep
+            return _posted_text[dir, 'merge', 'every=true']
+        return _posted_text[dir, 'merge', '']
+    said = '`dir`'
+    done = revise[_moves_of[said], Folded['', 0], _merged, said, keep]
+    if not done.ok
+        return error[done.reason, 'magpie']
+    return done.made
+
+--- the merge, under the log's moves
+fn _merged[was, dir, every]
+    made = _folded[dir, every]
+    if not made.ok
+        return error[made.reason, 'magpie']
+    return Folded[made, was.count]
+
+--- the parts of files whose writer is gone — a process of this machine
+--- that runs no more, its part last written ten minutes ago or more
+--- (another user's process cannot be told from one that is gone)
+fn _left_parts[dir]
+    left = []
+    found = ls[dir]
+    if not found.ok
+        return left
+    for n in found
+        if manifest.left_over[n]
+            when = modified['`dir`/`n`']
+            if when.ok
+                if float[now[]] - float[when] gt 600.0
+                    left = push[left, '`dir`/`n`']
+    return left
+
+--- the merge itself: the tail folded, then each level that overflows
+fn _folded[dir, every]
     wrote = sequencer.flush_rows[dir]
     if not wrote.ok
         return error[wrote.reason, 'magpie']
@@ -971,14 +1091,14 @@ fn merge[dir, every = false]
     if every eq true and len[fixed] eq 0
         return error['every keeps every row where keys would fold them: the log at \'`dir`\' has no keys', 'magpie']
     made = ''
-    tail = b[b.form eq 'batch']
+    waiting = b[b.form eq 'batch']
     --- (a lone batch too: it holds older versions to fold and texts to
     --- index — left as it was, a key's versions were folded or not by
     --- whether a flush had cut a put and the batch after it into one file
     --- or two, which a compiled program decides by its flush thread's
     --- timing; parity 303)
-    if tail.ok and len[tail] gt 0
-        inputs = _paths_of[tail]
+    if waiting.ok and len[waiting] gt 0
+        inputs = _paths_of[waiting]
         --- the paths copied for the row (it takes its lists as values, and
         --- `inputs` is read again below: compiled, the row had moved it)
         named = inputs
@@ -986,6 +1106,7 @@ fn merge[dir, every = false]
         if not folded.ok
             return error[folded.reason, 'magpie']
         made = folded
+        kept = sequencer.looked[dir]
         for p in inputs
             gone = rm[p]
     stale = b[b.form eq 'stale']
@@ -1006,9 +1127,12 @@ fn merge[dir, every = false]
             folded = merger.merge_files[dir, named, every]
             if not folded.ok
                 return error[folded.reason, 'magpie']
+            kept = sequencer.looked[dir]
             for p in chosen
                 gone = rm[p]
     for p in _unlisted[dir]
+        gone = rm[p]
+    for p in _left_parts[dir]
         gone = rm[p]
     return made
 
@@ -1070,7 +1194,7 @@ fn _place[to]
         return error[made.reason, 'magpie']
     return ''
 
---- bytes kept under a place: an S3 object, or a file
+--- bytes kept under a place: an S3 object, or a file, flushed to the disk
 fn _kept[path, data]
     if starts[path, 's3://']
         --- the sys row, qualified: the file's own `put` shadows it here
@@ -1081,7 +1205,23 @@ fn _kept[path, data]
     kept = store[path, data]
     if not kept.ok
         return error[kept.reason, 'magpie']
+    synced = flushed[path]
+    if not synced.ok
+        return error[synced.reason, 'magpie']
     return ''
+
+--- whether a backup's place, a directory, holds the file already, byte
+--- for byte (an older backup of the log: a batch and a segment never
+--- change), and whether it holds another file under the name
+fn _held_already[path, data]
+    if starts[path, 's3://'] or not exists[path]
+        return 0
+    there = file[path]
+    if not there.ok
+        return -1
+    if len[there] eq len[data] and same[there, data]
+        return 1
+    return -1
 
 --- bytes read from a place: an S3 object, or a file
 fn _fetched[path]
@@ -1108,34 +1248,102 @@ fn _shipped[dir, b]
         names = push[names, 'manifest']
     return names
 
+--- whether a name is a file of a log's: a batch's, a segment's, the
+--- manifest's — and so no path out of the log's directory
+fn _of_a_log[name]
+    return manifest.number_of[name] gte 0 or manifest.counter_of[name] gte 0 or name eq 'manifest'
+
+--- the line a backup's listing holds until the backup is whole
+fn _unfinished[]
+    return 'unfinished'
+
 --- `backup[dir, to]`: the log's live files and its manifest copied under
 --- `to` — a directory, or an s3:// prefix — and a `listing` written last
 --- naming them, one per line, so a backup is whole only when its listing
 --- is: a version of the log, restored by `restore`. Answers how many
---- files were copied
+--- files were copied. A backup into a place that holds an older one
+--- copies the batches and the segments beside its files first, then marks
+--- the listing unfinished while the manifest is replaced, so what is read
+--- there is the one version or the other. A merge on another thread waits
+--- for it
 fn backup[dir, to]
+    said = '`dir`'
+    place = '`to`'
+    done = revise[_moves_of[said], Folded['', 0], _backed_up, said, place]
+    if not done.ok
+        return error[done.reason, 'magpie']
+    return done.count
+
+--- the backup, under the log's moves: gone through again where another
+--- process's merge took a file meanwhile
+fn _backed_up[was, dir, to]
+    copied = _copied[dir, to]
+    tries = 0
+    while not copied.ok and tries lt 9 and _gone[copied.reason]
+        tries = tries + 1
+        copied = _copied[dir, to]
+    if not copied.ok
+        return error[copied.reason, 'magpie']
+    return Folded[was.made, copied]
+
+--- the log's files copied: the manifest's bytes read first, the files
+--- listed beside them, and the copy made of that version (a manifest read
+--- after the files had named a segment another process's merge placed
+--- between, which the backup did not hold)
+fn _copied[dir, to]
     wrote = sequencer.flush_rows[dir]
     if not wrote.ok
         return error[wrote.reason, 'magpie']
+    named = exists['`dir`/manifest']
+    held = sys.bytes['']
+    if named
+        read_first = file['`dir`/manifest']
+        if not read_first.ok
+            return error[read_first.reason, 'magpie']
+        held = read_first
     b = batches[dir]
     if not b.ok
-        return b
+        return error[b.reason, 'magpie']
+    if named
+        again = file['`dir`/manifest']
+        if not again.ok
+            return error[again.reason, 'magpie']
+        if not same[held, again]
+            return error['the files of \'`dir`\' changed as they were listed: a merge folded them', 'magpie']
     placed = _place[to]
     if not placed.ok
-        return placed
+        return error[placed.reason, 'magpie']
     nl = '\n'
     listing = ''
+    cut_short = sys.bytes['`_unfinished[]``nl`']
     copied = 0
     for name in _shipped[dir, b]
-        data = file['`dir`/`name`']
-        if not data.ok
-            return error[data.reason, 'magpie']
-        kept = _kept['`to`/`name`', data]
-        if not kept.ok
-            return kept
+        if name ne 'manifest'
+            data = file['`dir`/`name`']
+            if not data.ok
+                return error[data.reason, 'magpie']
+            path = '`to`/`name`'
+            there = _held_already[path, data]
+            if there lt 0
+                --- (another log's file under the name: the backup there is
+                --- no more from here on)
+                marked = _kept['`to`/listing', cut_short]
+                if not marked.ok
+                    return error[marked.reason, 'magpie']
+            if there lte 0
+                kept = _kept[path, data]
+                if not kept.ok
+                    return error[kept.reason, 'magpie']
         listing = '`listing``name``nl`'
         copied = copied + 1
-    written = write['`to`/listing', listing]
+    if named
+        marked = _kept['`to`/listing', cut_short]
+        if not marked.ok
+            return error[marked.reason, 'magpie']
+        kept = _kept['`to`/manifest', held]
+        if not kept.ok
+            return error[kept.reason, 'magpie']
+    written = _kept['`to`/listing', sys.bytes[listing]]
     if not written.ok
         return error[written.reason, 'magpie']
     return copied
@@ -1144,29 +1352,77 @@ fn backup[dir, to]
 --- `dir` (made where it is not yet; an empty directory, or one whose files
 --- the backup's replace), each written whole, the manifest last. Answers
 --- how many files were restored. A log is read by position, so a restore
---- followed by the batches written since is the log as it was
+--- followed by the batches written since is the log as it was. Refused,
+--- nothing copied: a backup that is not whole, a listing naming what is no
+--- file of a log, a directory holding a batch or a segment the backup
+--- does not — the log there would be neither the one nor the other
 fn restore[saved, dir]
     if starts[saved, 'http://'] or starts[saved, 'https://']
         return error['a backup is a directory or an s3:// prefix, not \'`saved`\'', 'magpie']
     listing = read['`saved`/listing']
     if not listing.ok
         return error['no backup at \'`saved`\': `listing.reason`', 'magpie']
+    names = slice[['x'], 0, 0]
+    for name in split[listing, '\n']
+        if len[name] gt 0
+            if name eq _unfinished[]
+                return error['the backup at \'`saved`\' is not whole: it was cut short as it was written', 'magpie']
+            if not _of_a_log[name]
+                return error['the backup at \'`saved`\' lists \'`name`\', which is no file of a log', 'magpie']
+            names = push[names, name]
+    if exists[dir]
+        there = ls[dir]
+        if not there.ok
+            return error[there.reason, 'magpie']
+        for name in there
+            if _of_a_log[name] and name ne 'manifest' and name not in names
+                return error['\'`dir`\' holds \'`name`\', which the backup at \'`saved`\' does not: restore into an empty directory', 'magpie']
     log_dir = _opened[dir]
     if not log_dir.ok
         return log_dir
+    from = '`saved`'
+    into = '`dir`'
+    done = revise[_moves_of[into], Folded['', 0], _restored, from, into, names]
+    if not done.ok
+        return error[done.reason, 'magpie']
+    return done.count
+
+--- the files brought back, under the log's moves; the log's positions
+--- changed under this process, so its tail is forgotten
+fn _restored[was, saved, dir, names]
     restored = 0
-    for name in split[listing, '\n']
-        if len[name] gt 0
-            data = _fetched['`saved`/`name`']
-            if not data.ok
-                return data
-            kept = store['`dir`/`name`', data]
-            if not kept.ok
-                return error[kept.reason, 'magpie']
-            restored = restored + 1
-    --- the log's positions changed under this process: its tail forgotten
+    for name in names
+        data = _fetched['`saved`/`name`']
+        if not data.ok
+            return error[data.reason, 'magpie']
+        kept = _placed[dir, name, data]
+        if not kept.ok
+            return error[kept.reason, 'magpie']
+        restored = restored + 1
     forgotten = sequencer.forget_log[dir]
-    return restored
+    return Folded[was.made, restored]
+
+--- a file of a log written whole into its directory: beside its name,
+--- flushed, then moved over it, so a reader of the name sees all of it or
+--- none (a follower stopped half-way through a segment had kept the half,
+--- and taken it for the segment at every pass after)
+fn _placed[dir, name, data]
+    path = '`dir`/`name`'
+    part_name = manifest.part_named[name]
+    part = '`dir`/`part_name`'
+    written = store[part, data]
+    if not written.ok
+        gone = rm[part]
+        return error[written.reason, 'magpie']
+    synced = flushed[part]
+    if not synced.ok
+        gone = rm[part]
+        return error[synced.reason, 'magpie']
+    moved = move[part, path]
+    if not moved.ok
+        gone = rm[part]
+        return error[moved.reason, 'magpie']
+    return path
 
 --- a line of a follower's request, read without waiting: empty text
 --- where none has arrived whole yet, the bytes past it kept for the next
@@ -1175,7 +1431,11 @@ fn _line_of[c]
     nl = sys.bytes['\n']
     at = find[have, nl]
     while at lt 0
-        got = sys.recv[stream_of[c], 4096, 0.005]
+        --- (a request is a short line: what sends no line break is no
+        --- follower, and had been kept in memory for as long as it sent)
+        if len[have] gt 1024
+            return error['a request of a log is a line', 'magpie']
+        got = sys.recv[stream_of[c], 4096, doors.brief[]]
         if not got.ok
             unread[c, have]
             if starts[got.reason, 'no data']
@@ -1208,7 +1468,7 @@ fn _shared[dir, line]
         return sys.bytes[out]
     if starts[line, 'get ']
         name = slice[line, 4, len[line]]
-        if '/' in name or not (ends[name, '.batch'] or ends[name, '.segment'] or name eq 'manifest')
+        if not _of_a_log[name]
             return error['\'`name`\' is no file of a log', 'magpie']
         data = file['`dir`/`name`']
         if not data.ok
@@ -1232,10 +1492,16 @@ fn share[dir, port, host = '127.0.0.1', rounds = 0]
     conns = []
     answered = 0
     turn = 0
+    quiet = 0
     while rounds eq 0 or turn lt rounds
         turn = turn + 1
-        arrived = accept[l, 0.005]
+        quiet = quiet + 1
+        wait = doors.patience[quiet]
+        if rounds gt 0
+            wait = 0.005
+        arrived = accept[l, wait]
         if arrived.ok
+            quiet = 0
             conns = push[conns, socket_of[arrived, address[arrived], sys.bytes['']]]
         kept = []
         for c in conns
@@ -1244,6 +1510,7 @@ fn share[dir, port, host = '127.0.0.1', rounds = 0]
                 sys.close[stream_of[c]]
             else
                 if len[line] gt 0
+                    quiet = 0
                     got = _shared[dir, line]
                     if not got.ok
                         sys.close[stream_of[c]]
@@ -1254,6 +1521,8 @@ fn share[dir, port, host = '127.0.0.1', rounds = 0]
                 else
                     kept = push[kept, c]
         conns = kept
+    for c in conns
+        sys.close[stream_of[c]]
     sys.close[l]
     return answered
 
@@ -1263,6 +1532,8 @@ fn _line_waited[c]
     nl = sys.bytes['\n']
     at = find[have, nl]
     while at lt 0
+        if len[have] gt 65536
+            return error['the log\'s server answered no line', 'magpie']
         got = sys.recv[stream_of[c], 65536, 0.0]
         if not got.ok
             return error[got.reason, 'magpie']
@@ -1276,15 +1547,34 @@ fn _line_waited[c]
 --- exactly n bytes of the server's answer, waited for
 fn _exact[c, n]
     have = leftover[c]
-    while len[have] lt n
-        got = sys.recv[stream_of[c], n - len[have], 0.0]
+    parts = []
+    parts = push[parts, have]
+    held = len[have]
+    while held lt n
+        got = sys.recv[stream_of[c], n - held, 0.0]
         if not got.ok
             return error[got.reason, 'magpie']
         if len[got] eq 0
             return error['the log\'s server closed', 'magpie']
-        have = concat[have, got]
-    unread[c, slice[have, n, len[have]]]
-    return slice[have, 0, n]
+        parts = push[parts, got]
+        held = held + len[got]
+    whole = concat[parts]
+    unread[c, slice[whole, n, len[whole]]]
+    return slice[whole, 0, n]
+
+--- one file of a shared log, asked for on the connection and read whole
+fn _file_from[c, name]
+    nl = '\n'
+    asked = sys.send[stream_of[c], sys.bytes['get `name``nl`']]
+    if not asked.ok
+        return error[asked.reason, 'magpie']
+    size_line = _line_waited[c]
+    if not size_line.ok
+        return error[size_line.reason, 'magpie']
+    m = int[size_line]
+    if not m.ok or m lt 0
+        return error['the log\'s server answered no file for \'`name`\'', 'magpie']
+    return _exact[c, m + 0]
 
 --- `follow[dir, host, port, seconds = 5.0]`: the files a shared log holds
 --- that `dir` lacks, fetched into it (made where it is not yet), each
@@ -1294,6 +1584,8 @@ fn _exact[c, n]
 --- position between calls, as any log is read. Answers how many files
 --- came. An error value of kind `'magpie'` where the server cannot be
 --- reached within the seconds, or answers other than a log's server does
+--- — nothing let go then: the manifest is placed once every segment it
+--- names is held
 fn follow[dir, host, port, seconds = 5.0]
     log_dir = _opened[dir]
     if not log_dir.ok
@@ -1302,49 +1594,96 @@ fn follow[dir, host, port, seconds = 5.0]
     if not s.ok
         return error[s.reason, 'magpie']
     c = socket_of[s, '`host`:`port`', sys.bytes['']]
+    said = '`dir`'
+    came = revise[_moves_of[said], Folded['', 0], _followed, said, c]
+    sys.close[s]
+    if not came.ok
+        return error['following \'`host`:`port`\': `came.reason`', 'magpie']
+    return came.count
+
+--- the pass, under the follower's moves, over an open connection
+fn _followed[was, dir, c]
     nl = '\n'
-    asked = sys.send[s, sys.bytes['list`nl`']]
+    asked = sys.send[stream_of[c], sys.bytes['list`nl`']]
     if not asked.ok
         return error[asked.reason, 'magpie']
     count_line = _line_waited[c]
     if not count_line.ok
         return error[count_line.reason, 'magpie']
     n = int[count_line]
-    if not n.ok
-        return error['\'`host`:`port`\' answered no listing of a log', 'magpie']
+    if not n.ok or n lt 0
+        return error['the server answered no listing of a log', 'magpie']
     count_n = n + 0
-    have = ls[dir]
-    if not have.ok
-        return error[have.reason, 'magpie']
     --- every entry of the listing is read before a file is asked for:
-    --- the entries still queued had been read as a file's size
-    names = []
+    --- the entries still queued had been read as a file's size. Each is
+    --- held to be a file of a log's: a name is a path in this directory,
+    --- and the server's word for it had been taken (`../profile`)
+    names = slice[['x'], 0, 0]
+    sizes = []
     for i in range[count_n]
         entry = _line_waited[c]
         if not entry.ok
             return error[entry.reason, 'magpie']
-        names = push[names, split[entry, ' '][0]]
+        pieces = split[entry, ' ']
+        name = pieces[0]
+        if not _of_a_log[name]
+            return error['the server listed \'`name`\', which is no file of a log', 'magpie']
+        size = -1
+        if len[pieces] gt 1
+            told = int[pieces[1]]
+            if told.ok
+                size = told + 0
+        names = push[names, name]
+        sizes = push[sizes, size]
     fetched = 0
-    for name in names
-        --- a file the follower holds is whole; the manifest is taken every time
-        if name not in have or name eq 'manifest'
-            asked_for = sys.send[s, sys.bytes['get `name``nl`']]
-            if not asked_for.ok
-                return error[asked_for.reason, 'magpie']
-            size_line = _line_waited[c]
-            if not size_line.ok
-                return error[size_line.reason, 'magpie']
-            m = int[size_line]
-            if not m.ok
-                return error['\'`host`:`port`\' answered no file for \'`name`\'', 'magpie']
-            data = _exact[c, m + 0]
+    for i in range[count_n]
+        name = names[i]
+        --- a file the follower holds is whole, where it holds as many bytes
+        --- as the leader's (an older Magpie wrote it in place, and one
+        --- stopped as it wrote had left the front of it)
+        if name ne 'manifest' and (not exists['`dir`/`name`'] or (sizes[i] gte 0 and _size_of['`dir`/`name`'] ne sizes[i]))
+            data = _file_from[c, name]
             if not data.ok
                 return error[data.reason, 'magpie']
-            kept = store['`dir`/`name`', data]
+            kept = _placed[dir, name, data]
             if not kept.ok
                 return error[kept.reason, 'magpie']
             fetched = fetched + 1
-    sys.close[s]
+    --- the manifest is taken every time, and last: it may be newer than the
+    --- listing — a merge at the leader between the two — so each segment it
+    --- names is fetched before it is placed (placed first, it had marked
+    --- the follower's batches stale, and they were let go for a segment the
+    --- follower did not hold)
+    if 'manifest' in names
+        data = _file_from[c, 'manifest']
+        if not data.ok
+            return error[data.reason, 'magpie']
+        part_name = manifest.part_named['followed']
+        part = '`dir`/`part_name`'
+        written = store[part, data]
+        if not written.ok
+            gone = rm[part]
+            return error[written.reason, 'magpie']
+        m = manifest.listed_at[dir, part]
+        gone = rm[part]
+        if not m.ok
+            return error[m.reason, 'magpie']
+        for i in range[len[m.segments]]
+            name = str[m.segments.name[i]]
+            if manifest.counter_of[name] lt 0
+                return error['the leader\'s manifest names \'`name`\', which is no segment', 'magpie']
+            if not exists['`dir`/`name`']
+                more = _file_from[c, name]
+                if not more.ok
+                    return error[more.reason, 'magpie']
+                kept = _placed[dir, name, more]
+                if not kept.ok
+                    return error[kept.reason, 'magpie']
+                fetched = fetched + 1
+        kept = _placed[dir, 'manifest', data]
+        if not kept.ok
+            return error[kept.reason, 'magpie']
+        fetched = fetched + 1
     b = batches[dir]
     if b.ok
         for i in range[len[b]]
@@ -1352,58 +1691,106 @@ fn follow[dir, host, port, seconds = 5.0]
                 gone = rm[b.path[i]]
     for p in _unlisted[dir]
         gone = rm[p]
+    for p in _left_parts[dir]
+        gone = rm[p]
     forgotten = sequencer.forget_log[dir]
-    return fetched
+    return Folded[was.made, fetched]
 
 --- the HTTP door: the verbs over JSON, so a program in another process
 --- or another language reaches a log — `serve[dir, port]` here, and the
 --- verbs given a URL (`since['http://host:9000', 3]`) on the client's side
 
---- one HTTP/1.1 request read from the connection, without waiting:
---- empty text where none has arrived whole yet, else the encoded
---- `method`, `path`, `query` (as it was written) and `body` (by its
---- Content-Length); the bytes past it kept for the next
+--- a request as the door reads it: `state` 0 where none has arrived whole
+--- yet, 1 for a whole one — its method, its path, its query as it was
+--- written, its body — and the HTTP status a request that is none is
+--- refused with, `why` saying so; `last` whether the connection is let go
+--- after the answer (a client that asked for it, HTTP/1.0's way, and
+--- every request refused here, since what follows it cannot be read);
+--- `until` the bytes it took
+struct Asking [state, meth, loc, qs, payload, last, why, until]
+
+--- the longest head and body a request may have: 64 KB, and a gigabyte
+fn _longest_head[]
+    return 65536
+
+fn _longest_body[]
+    return 1073741824
+
+--- no request yet
+fn _none_yet[]
+    return Asking[0, '', '', '', '', false, '', 0]
+
+--- a request refused as it was read: the status and why
+fn _unread_request[http_code, why]
+    return Asking[http_code, '', '', '', '', true, why, 0]
+
+--- a body's length by its header's text: digits alone, -1 for another
+--- (`-100` had been taken, and the bytes before the body's start asked
+--- for, which stopped the door)
+fn _length_said[said]
+    digits = trim[said]
+    if len[digits] eq 0 or len[digits] gt 18
+        return -1
+    for d in split[digits, '']
+        if d lt '0' or d gt '9'
+            return -1
+    return int[digits]
+
+--- one HTTP/1.1 request read from the connection, without waiting
+--- (`Asking`); the bytes past it kept for the next. An error value where
+--- the connection is closed
 fn _http_request[c]
-    have = leftover[c]
-    got = sys.recv[stream_of[c], 65536, 0.002]
+    got = doors.heard[c]
     if not got.ok
-        if not starts[got.reason, 'no data']
-            unread[c, have]
-            return error[got.reason, 'magpie']
-    else
-        if len[got] eq 0
-            return error['closed', 'magpie']
-        have = concat[have, got]
+        return error[got.reason, 'magpie']
+    r = _request_in[got.data]
+    if r.state eq 0 and got.closed
+        return error['closed', 'magpie']
+    unread[c, slice[got.data, r.until, len[got.data]]]
+    return r
+
+--- the first request of the bytes a connection holds (`_none_yet` where
+--- it has not all come)
+fn _request_in[have]
     gap = find[have, sys.bytes['\r\n\r\n']]
+    if gap gt _longest_head[] or (gap lt 0 and len[have] gt _longest_head[] + 4)
+        return _unread_request[431, 'a request\'s head is 64 KB or less']
     if gap lt 0
-        unread[c, have]
-        return ''
+        return _none_yet[]
     header = sys.text[slice[have, 0, gap], '?']
     hl = split[header, '\r\n']
     req_line = split[hl[0], ' ']
     if len[req_line] lt 2
-        unread[c, sys.bytes['']]
-        return error['no request line', 'magpie']
+        return _unread_request[400, 'a request begins with a method, a path and HTTP/1.1']
     length = 0
+    last = len[req_line] gt 2 and req_line[2] eq 'HTTP/1.0'
     for i in range[1, len[hl]]
         hdr = lower[hl[i]]
         if starts[hdr, 'content-length:']
-            n = int[trim[slice[hdr, 15, len[hdr]]]]
-            if n.ok
-                length = n + 0
+            length = _length_said[slice[hdr, 15, len[hdr]]]
+            if length lt 0
+                return _unread_request[400, 'a body\'s length is a count of bytes']
+            if length gt _longest_body[]
+                return _unread_request[413, 'a body is a gigabyte or less']
+        if starts[hdr, 'transfer-encoding:']
+            return _unread_request[501, 'a body is sent with its Content-Length, not in chunks']
+        if starts[hdr, 'connection:']
+            if 'close' in hdr
+                last = true
+            if 'keep-alive' in hdr
+                last = false
     begin = gap + 4
-    if begin + length gt len[have]
-        unread[c, have]
-        return ''
-    payload = sys.text[slice[have, begin, begin + length], '?']
-    unread[c, slice[have, begin + length, len[have]]]
-    target = req_line[1]
-    pieces = split[target, '?']
-    loc = pieces[0]
+    until = begin + length
+    if until gt len[have]
+        return _none_yet[]
+    payload = sys.text[slice[have, begin, until]]
+    if not payload.ok
+        return Asking[400, '', '', '', '', last, 'a body is JSON, in UTF-8', until]
+    pieces = split[req_line[1], '?']
     qs = ''
     if len[pieces] gt 1
         qs = join[slice[pieces, 1, len[pieces]], '?']
-    return encode[map[method = upper[req_line[0]], path = loc, query = qs, body = payload]]
+    return Asking[1, upper[req_line[0]], pieces[0], qs, payload, last, '', until]
 
 --- a query's value by its name, decoded; empty where it is not there
 fn _param[qs, label]
@@ -1411,18 +1798,33 @@ fn _param[qs, label]
         pair = split[piece, '=']
         if pair[0] eq label
             if len[pair] gt 1
-                return decode[pair[1], 'url']
+                --- (the value whole, an `=` of its own in it)
+                return decode[join[slice[pair, 1, len[pair]], '='], 'url']
             return ''
     return ''
 
---- a query's value as a list of text, split at commas; empty for none
+--- a query's value as a list of text, split at commas; empty for none.
+--- Under `<label>_json` it is a JSON list instead, whose texts may hold
+--- a comma or be empty; an error value where that is no list
 fn _params[qs, label]
+    out = slice[['x'], 0, 0]
+    listed = _param[qs, '`label`_json']
+    if len[listed] gt 0
+        spelled = json[listed]
+        if not spelled.ok
+            return error['\'`label`_json\' is no JSON list', 'magpie']
+        for x in spelled
+            out = push[out, str[x]]
+        return out
     value = _param[qs, label]
-    out = []
-    pinned = push[out, '']
     if len[value] eq 0
         return out
     return split[value, ',']
+
+--- whether a query says a thing is so: `every=true`, `every=1`
+fn _param_so[qs, label]
+    value = lower[_param[qs, label]]
+    return value eq 'true' or value eq '1'
 
 --- a query's value as an int, or the fallback
 fn _param_int[qs, label, fallback]
@@ -1434,17 +1836,37 @@ fn _param_int[qs, label, fallback]
         return fallback
     return n + 0
 
+--- a status's words
+fn _phrase[http_code]
+    if http_code eq 200
+        return 'OK'
+    if http_code eq 400
+        return 'Bad Request'
+    if http_code eq 404
+        return 'Not Found'
+    if http_code eq 413
+        return 'Content Too Large'
+    if http_code eq 431
+        return 'Request Header Fields Too Large'
+    if http_code eq 501
+        return 'Not Implemented'
+    return 'Internal Server Error'
+
 --- an HTTP response: the status, JSON as the body
 fn _http_reply[http_code, payload]
     nl = '\r\n'
-    why = 'OK'
-    if http_code eq 400
-        why = 'Bad Request'
-    if http_code eq 404
-        why = 'Not Found'
+    why = _phrase[http_code]
     n = len[sys.bytes[payload]]
     top = 'HTTP/1.1 `http_code` `why``nl`Content-Type: application/json`nl`Content-Length: `n``nl`Connection: keep-alive`nl``nl`'
     return concat[sys.bytes[top], sys.bytes[payload]]
+
+--- a response that says its connection is let go after it
+fn _closing[wire]
+    kept = sys.bytes['Connection: keep-alive']
+    at = find[wire, kept]
+    if at lt 0
+        return wire
+    return concat[[slice[wire, 0, at], sys.bytes['Connection: close'], slice[wire, at + len[kept], len[wire]]]]
 
 --- a frame as a response (a failure is answered by `_refusal`, as a
 --- number's is)
@@ -1471,10 +1893,12 @@ fn _body_frame[payload]
 --- the root and the verb (`/orders/latest`), the query its arguments,
 --- the body its rows
 fn _http_answer[root, r]
-    meth = str[r.method]
-    loc = str[r.path]
-    q = str[r.query]
-    payload = str[r.body]
+    if r.state ne 1
+        return _http_reply[r.state, encode[map[error = r.why]]]
+    meth = r.meth
+    loc = r.loc
+    q = r.qs
+    payload = r.payload
     trimmed = loc
     if starts[loc, '/']
         trimmed = slice[loc, 1, len[loc]]
@@ -1547,12 +1971,13 @@ fn _http_answer[root, r]
         rows = _body_frame[payload]
         if not rows.ok
             return _refusal[rows.reason]
-        if verb eq 'put'
-            answered_put = put[dir, rows, by = _params[q, 'by'], time = _param[q, 'time']]
+        --- (`flush=false` is a put: its rows wait for the sequencer's flush)
+        if verb eq 'put' or lower[_param[q, 'flush']] eq 'false'
+            answered_put = put[dir, rows, by = _params[q, 'by'], time = _param[q, 'time'], narrow = _params[q, 'narrow'], stem = _param_so[q, 'stem']]
             if not answered_put.ok
                 return _refusal[answered_put.reason]
             return _numbered[answered_put]
-        answered_batch = batch[dir, rows, by = _params[q, 'by'], time = _param[q, 'time']]
+        answered_batch = batch[dir, rows, by = _params[q, 'by'], time = _param[q, 'time'], narrow = _params[q, 'narrow'], stem = _param_so[q, 'stem']]
         if not answered_batch.ok
             return _refusal[answered_batch.reason]
         return _numbered[answered_batch]
@@ -1573,7 +1998,7 @@ fn _http_answer[root, r]
             return _refusal[answered_prior.reason]
         return _framed[answered_prior]
     if verb eq 'merge'
-        made = merge[dir]
+        made = merge[dir, every = _param_so[q, 'every']]
         if not made.ok
             return _refusal[made.reason]
         return _http_reply[200, encode[map[segment = made]]]
@@ -1593,7 +2018,11 @@ fn _http_answer[root, r]
 --- `/orders/commit`, `/orders/prior` by POST with the rows as JSON records
 --- in the body, `/orders/merge` and `/orders/sync` by POST), answering a
 --- frame as JSON records, a number as itself, a refusal as `{"error": …}`
---- with status 400. One loop serves every connection, each polled in
+--- with status 400. A list whose values hold a comma is given as JSON
+--- under its name and `_json` (`words_json=["red, green"]`), and `put`,
+--- `batch` and `merge` take the options the verbs do by name (`by`,
+--- `time`, `narrow`, `stem=true`, `flush=false`, `every=true`). One loop
+--- serves every connection, each polled in
 --- turn, as the Kafka door does, until `rounds` loops have run (forever
 --- with 0); answers how many requests it served. A program in another
 --- process reaches a log through the same verbs given its URL
@@ -1607,10 +2036,16 @@ fn door[root, port, host = '127.0.0.1', rounds = 0]
     conns = []
     answered = 0
     turn = 0
+    quiet = 0
     while rounds eq 0 or turn lt rounds
         turn = turn + 1
-        arrived = accept[l, 0.005]
+        quiet = quiet + 1
+        wait = doors.patience[quiet]
+        if rounds gt 0
+            wait = 0.005
+        arrived = accept[l, wait]
         if arrived.ok
+            quiet = 0
             conns = push[conns, socket_of[arrived, address[arrived], sys.bytes['']]]
         kept = []
         for c in conns
@@ -1618,12 +2053,28 @@ fn door[root, port, host = '127.0.0.1', rounds = 0]
             if not req.ok
                 sys.close[stream_of[c]]
             else
-                if len[req] gt 0
-                    wire = _http_answer[root, json[req]]
+                if req.state eq 0
+                    kept = push[kept, c]
+                else
+                    quiet = 0
+                    wire = _http_answer[root, req]
+                    if not wire.ok
+                        --- (what no verb refused by name: a query's text
+                        --- that does not decode, a vector's that is no
+                        --- number. Sent as it was, it was no bytes, and the
+                        --- client heard nothing)
+                        wire = _refusal[wire.reason]
+                    if req.last
+                        wire = _closing[wire]
                     sent = sys.send[stream_of[c], wire]
                     answered = answered + 1
-                kept = push[kept, c]
+                    if req.last or not sent.ok
+                        sys.close[stream_of[c]]
+                    else
+                        kept = push[kept, c]
         conns = kept
+    for c in conns
+        sys.close[stream_of[c]]
     sys.close[l]
     return answered
 
@@ -1694,8 +2145,8 @@ fn _posted_int[dir, verb]
     return n + 0
 
 --- a door asked by POST with no rows, the text it answers (a merge's segment)
-fn _posted_text[dir, verb]
-    r = request['`dir`/`verb`', 'POST', '']
+fn _posted_text[dir, verb, qs]
+    r = request['`dir`/`verb`?`qs`', 'POST', '']
     if not r.ok
         return error[r.reason, 'magpie']
     if r.status ne 200
@@ -1754,12 +2205,30 @@ fn _metrics_of[f]
         return error['the door answered metrics whose figures are no numbers', 'magpie']
     return frame.new[files = [n_files + 0], batches = [n_batches + 0], segments = [n_segments + 0], stale = [n_stale + 0], rows = [n_rows + 0], bytes = [n_bytes + 0], head = [n_head + 0]]
 
---- a list as a query's value
+--- a list as a query's value: separated by commas, or — where a value
+--- holds a comma, or is empty — as a JSON list under `<label>_json`
 fn _joined[label, xs]
     if len[xs] eq 0
         return ''
+    plain = true
+    for x in xs
+        if ',' in x or len[x] eq 0
+            plain = false
+    if not plain
+        spelled = encode[encode[xs], 'url']
+        return '&`label`_json=`spelled`'
     packed = encode[join[xs, ','], 'url']
     return '&`label`=`packed`'
+
+--- what a first batch declares, as a query's values
+fn _declared_by[by, time, narrow, stem]
+    q_by = _joined['by', by]
+    q_time = _one['time', time]
+    q_narrow = _joined['narrow', narrow]
+    q_stem = ''
+    if stem
+        q_stem = '&stem=true'
+    return '`q_by``q_time``q_narrow``q_stem`'
 
 --- a value as a query's value
 fn _one[label, x]
@@ -1770,7 +2239,7 @@ fn _one[label, x]
 
 --- a door's answer read back as its status, for the tests
 fn _http_status[dir, meth, loc, qs, payload]
-    wire = sys.text[_http_answer[dir, json[encode[map[method = meth, path = loc, query = qs, body = payload]]]], '?']
+    wire = sys.text[_http_answer[dir, Asking[1, meth, loc, qs, payload, false, '', 0]], '?']
     req_line = split[wire, ' ']
     http_code = int[req_line[1]]
     if not http_code.ok
@@ -1779,7 +2248,7 @@ fn _http_status[dir, meth, loc, qs, payload]
 
 --- a door's answer read back as its body, for the tests
 fn _http_body[dir, meth, loc, qs, payload]
-    reply_bytes = _http_answer[dir, json[encode[map[method = meth, path = loc, query = qs, body = payload]]]]
+    reply_bytes = _http_answer[dir, Asking[1, meth, loc, qs, payload, false, '', 0]]
     gap = find[reply_bytes, sys.bytes['\r\n\r\n']]
     return sys.text[slice[reply_bytes, gap + 4, len[reply_bytes]], '?']
 
@@ -2388,8 +2857,8 @@ test a_log_grows_by_batches[]
     assert[len[b] eq 2 and b.number eq [0, 1] and b.high eq [0, 1] and b.form eq ['batch', 'batch'] and b.level eq [0, 0] and b.first eq [0, 3] and b.last eq [2, 4] and b.rows eq [3, 2]]
     every = scan[dir]
     assert[len[every] eq 5 and every._pos eq [0, 1, 2, 3, 4] and every.id eq [3, 1, 2, 1, 4]]
-    tail = since[dir, 2]
-    assert[tail._pos eq [2, 3, 4] and tail.name eq ['cherry tart', 'apple crumble', 'durian']]
+    rest = since[dir, 2]
+    assert[rest._pos eq [2, 3, 4] and rest.name eq ['cherry tart', 'apple crumble', 'durian']]
     upto = scan[dir, 0, 3]
     assert[upto._pos eq [0, 1, 2, 3]]
     window = since[dir, 1, 3]
@@ -2623,6 +3092,92 @@ test the_sequencer_holds_the_tail[]
     gone = rm['magpie-test-tail-unkeyed']
     gone = rm[dir]
 
+--- a first write refused leaves no log behind it: the keys it named are
+--- not declared, and the next write names its own
+test a_refused_first_write_declares_nothing[]
+    dir = _scratch['magpie-test-refused']
+    empty = batch[dir, frame.head[frame.new[id = [1]], 0], by = ['id']]
+    assert[empty.reason eq 'a batch holds at least one row']
+    numbered = put[dir, frame.new[id = [1], _pos = [4]], by = ['id']]
+    assert[numbered.reason eq 'the frame already holds a column \'_pos\', which the log adds']
+    assert[batch[dir, frame.new[id = [1]], by = ['']].reason eq 'a column name is empty']
+    assert[batch[dir, frame.new[id = [1]], by = ['id'], time = 'at'].reason eq 'no column \'at\' to be the log\'s time']
+    odd = frame.new[id = [1]]
+    comma = 'px,qty'
+    odd.`comma` = [0.5]
+    assert[put[dir, odd, by = ['id'], narrow = [comma]].reason eq 'a narrow column\'s name holds no comma, and \'px,qty\' does']
+    assert[not exists['`dir`/manifest']]
+    assert[batch[dir, frame.new[day = ['d'], px = [1.5]], by = ['day']] eq 0]
+    assert[_keys[dir] eq ['day'] and latest[dir, equal = ['d']].px eq [1.5]]
+    gone = rm[dir]
+
+--- a read of a log whose files a merge replaces while it reads them is
+--- gone through again: the listing it holds names files that are gone
+test a_read_outlives_the_files_it_listed[]
+    dir = _scratch['magpie-test-outlived']
+    a = batch[dir, frame.new[id = [1, 2], note = ['red', 'blue']], by = ['id']]
+    b = batch[dir, frame.new[id = [2, 3], note = ['green', 'red']]]
+    held = batches[dir]
+    m = merge[dir]
+    old = _since[_reaching[held, -1, -1], -1, -1, slice[['x'], 0, 0]]
+    assert[not old.ok and _gone[old.reason]]
+    assert[len[since[dir, 0]] eq 3 and lookup[dir, ['note'], ['red']].id eq [1, 3]]
+    assert[not _gone[since['magpie-test-nowhere', 0].reason]]
+    gone = rm[dir]
+
+--- a request of the door's as it is read, for the tests
+fn _ask[root, meth, loc, qs, payload]
+    return sys.text[_http_answer[root, Asking[1, meth, loc, qs, payload, false, '', 0]], '?']
+
+--- the options of a verb by URL are the verb's: `every`, `narrow`,
+--- `stem`, `flush`, and a list whose values hold a comma
+test the_door_takes_the_verbs_options[]
+    root = _scratch['magpie-test-options']
+    first = _ask[root, 'POST', '/log/batch', 'by=id&narrow=px&stem=true', '[{"id": 1, "px": 0.1, "text": "tables, red"}]']
+    assert[ends[first, '\r\n\r\n0']]
+    second = _ask[root, 'POST', '/log/batch', 'flush=false', '[{"id": 1, "px": 0.2, "text": "a chair"}]']
+    assert[ends[second, '\r\n\r\n1']]
+    m = manifest.listed['`root`/log']
+    assert[manifest.stems_of[m] and manifest.note_of[m, 'narrow'] eq 'px']
+    made = _ask[root, 'POST', '/log/merge', 'every=true', '']
+    assert['"segment"' in made and len[scan['`root`/log']] eq 2]
+    held = _joined['equal', ['tables, red']]
+    assert[starts[held, '&equal_json=']]
+    found = _ask[root, 'GET', '/log/lookup', 'on=text`held`', '']
+    assert[starts[found, 'HTTP/1.1 200 OK'] and '"id":1' in replace[found, ' ', '']]
+    for list in [['a'], ['a', 'b'], ['a,b', 'c'], [''], ['', 'x'], ['50% & more = ?']]
+        assert[_params[slice[_joined['equal', list], 1, len[_joined['equal', list]]], 'equal'] eq list]
+    assert[_joined['equal', slice[['x'], 0, 0]] eq '']
+    assert['no JSON list' in _params['equal_json=nothing', 'equal'].reason]
+    assert[starts[_ask[root, 'POST', '/log/batch', 'flush=false', '[]'], 'HTTP/1.1 400']]
+    gone = rm[root]
+
+--- a request is read once it has all come, a second behind it kept, and
+--- one that is no request is refused with a status
+test a_request_is_read_whole_or_refused[]
+    nl = '\r\n'
+    asked = sys.bytes['GET /log/head?x=1&y=a?b HTTP/1.1`nl`Host: h`nl``nl`']
+    r = _request_in[asked]
+    assert[r.state eq 1 and r.meth eq 'GET' and r.loc eq '/log/head' and r.qs eq 'x=1&y=a?b' and not r.last and r.until eq len[asked]]
+    assert[_request_in[slice[asked, 0, len[asked] - 1]].state eq 0]
+    sent = sys.bytes['post /log/put HTTP/1.1`nl`content-length:  4 `nl``nl`[é]GET /']
+    r = _request_in[sent]
+    assert[r.state eq 1 and r.meth eq 'POST' and r.payload eq '[é]' and len[sent] - r.until eq 5]
+    assert[_request_in[slice[sent, 0, r.until - 1]].state eq 0]
+    codes = []
+    for top in ['GET /x HTTP/1.1`nl`Content-Length: -100', 'GET /x HTTP/1.1`nl`Content-Length: 1e3', 'GET /x HTTP/1.1`nl`Content-Length:', 'GET /x HTTP/1.1`nl`Content-Length: 99999999999', 'GET /x HTTP/1.1`nl`Transfer-Encoding: chunked', 'GET', '']
+        bad = _request_in[sys.bytes['`top``nl``nl`']]
+        assert[bad.last and len[bad.why] gt 0]
+        codes = push[codes, bad.state]
+    assert[codes eq [400, 400, 400, 413, 501, 400, 400]]
+    long = []
+    for i in range[70000]
+        long = push[long, 'a']
+    assert[_request_in[sys.bytes[join[long, '']]].state eq 431]
+    assert[_request_in[sys.bytes['GET / HTTP/1.0`nl``nl`']].last and _request_in[sys.bytes['GET / HTTP/1.1`nl`Connection: close`nl``nl`']].last]
+    assert[not _request_in[sys.bytes['GET / HTTP/1.0`nl`Connection: Keep-Alive`nl``nl`']].last]
+    assert['Connection: close' in sys.text[_closing[_numbered[1]], '?']]
+
 --- a view follows the log: `tail` answers the rows past a position as
 --- they come, and an empty frame when none come in time
 test a_view_follows_the_log[]
@@ -2775,6 +3330,39 @@ test a_backup_is_restored[]
     assert[not backup[dir, 'http://127.0.0.1:1/x'].ok]
     gone = rm['magpie-test-backup-copy']
     gone = rm[dir]
+
+--- a backup cut short is no backup, and a restore makes the log it
+--- holds or nothing: refused into a directory that holds another's files
+test a_backup_is_whole_or_refused[]
+    dir = _scratch['magpie-test-whole']
+    copy = 'magpie-test-whole-copy'
+    a = batch[dir, frame.new[id = [1, 2], qty = [10, 20]], by = ['id']]
+    assert[backup[dir, copy] eq 2]
+    b = batch[dir, frame.new[id = [2, 3], qty = [25, 30]]]
+    --- the log grown past the backup: its third row's file is not the
+    --- backup's, so the backup's files and it would be no version of it
+    into = restore[copy, dir]
+    assert[into.kind eq 'magpie' and 'restore into an empty directory' in into.reason and head[dir] eq 3]
+    --- a newer backup into the place of an older, the log merged between
+    m = merge[dir]
+    assert[backup[dir, copy] eq 2]
+    assert[restore[copy, 'magpie-test-whole-back'] eq 2]
+    assert[latest['magpie-test-whole-back'].qty eq [10, 25, 30]]
+    cut = store['`copy`/listing', sys.bytes['unfinished\n']]
+    short = restore[copy, 'magpie-test-whole-none']
+    assert['is not whole' in short.reason and not exists['magpie-test-whole-none']]
+    foreign = store['`copy`/listing', sys.bytes['../magpie-test-whole/manifest\n']]
+    assert['which is no file of a log' in restore[copy, 'magpie-test-whole-none'].reason]
+    for used in [dir, copy, 'magpie-test-whole-back']
+        gone = rm[used]
+
+--- a name a follower or a restore writes is a file of a log's, and no
+--- path out of its directory
+test a_logs_files_are_named_as_a_logs[]
+    for name in ['000000000001.batch', 'S000000000001.segment', 'manifest']
+        assert[_of_a_log[name]]
+    for name in ['../000000000001.batch', '/etc/hosts', '..', '', 'listing', 'S1.segment.part', 'a/manifest', '.manifest']
+        assert[not _of_a_log[name]]
 
 --- the server's answers to a follower's requests, at known values
 test a_shared_log_answers_its_followers[]

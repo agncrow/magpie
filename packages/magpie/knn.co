@@ -60,20 +60,43 @@ fn _before[a, b]
         return a.group lt b.group
     return a.row lt b.row
 
---- the best k, a hit offered: kept in order, the last let go past k
-fn _offered[best, h, k]
-    if len[best] eq k and not _before[h, best[k - 1]]
-        return best
+--- the place of the hit kept that ranks last
+fn _last_at[kept]
+    at = 0
+    for i in range[1, len[kept]]
+        if _before[kept[at], kept[i]]
+            at = i
+    return at
+
+--- the hits in the answer's order: the greater score first, then the
+--- earlier position, file, group and row
+fn _ranked[hits]
+    none = sys.bytes[0]
+    less = []
+    positions = []
+    files = []
+    groups = []
+    places = []
+    at = []
+    for i in range[len[hits]]
+        h = hits[i]
+        less = push[less, 0.0 - h.score]
+        positions = push[positions, h.pos]
+        files = push[files, h.file]
+        groups = push[groups, h.group]
+        places = push[places, h.row]
+        at = push[at, i]
+    order = frame.new[]
+    order.less = floats_column[less, none]
+    order.position = ints_column[positions, none]
+    order.file = ints_column[files, none]
+    order.group = ints_column[groups, none]
+    order.place = ints_column[places, none]
+    order.at = ints_column[at, none]
+    order = sort[order, ['less', 'position', 'file', 'group', 'place']]
     out = []
-    placed = false
-    for b in best
-        if not placed and _before[h, b]
-            out = push[out, h]
-            placed = true
-        if len[out] lt k
-            out = push[out, b]
-    if not placed and len[out] lt k
-        out = push[out, h]
+    for i in ints_of[order.at, 0, len[order]]
+        out = push[out, hits[i]]
     return out
 
 --- the files' columns (`shape`, as `sequencer.shape_of` joins them) and a
@@ -113,6 +136,8 @@ fn nearest_rows[paths, column, query, k]
     --- vector, or a tensor whose rank the caller's types do not say)
     asked = []
     for x in flatten[tensor[query]]
+        if x ne x
+            return error['batch: the query vector holds a value that is no number', 'magpie']
         asked = push[asked, float[x]]
     uq = _unit[asked]
     best = []
@@ -157,23 +182,22 @@ fn nearest_rows[paths, column, query, k]
         return _empty_scored[shape]
     --- (the rows in the files' columns: a file written before the log's
     --- columns grew is missing the newer ones' cells)
-    rows = []
-    rows = push[rows, fileformat.empty_frame[shape]]
-    labels = slice[['x'], 0, 0]
-    labels = push[labels, 'the files read']
-    scores = []
     --- (each group a hit lies in read once, however many hits it holds:
     --- read again for every hit, the ten nearest of one group had read
     --- it ten times — six of a search's seven seconds, interpreted)
-    groups = map[]
-    for h in best
-        if h.file in pending
-            df = pending[h.file]
-            rows = push[rows, frame.head[frame.tail[df, len[df] - h.row], 1]]
-            labels = push[labels, paths[h.file]]
-        else
-            gk = '`h.file`:`h.group`'
-            if gk not in groups
+    fetched = map[]
+    sources = []
+    labels = slice[['x'], 0, 0]
+    which = []
+    rows = []
+    scores = []
+    for h in _ranked[best]
+        at = '`h.file`:`h.group`'
+        if at not in fetched
+            fetched = set[fetched, at, len[sources]]
+            if h.file in pending
+                sources = push[sources, pending[h.file]]
+            else
                 r = readers[h.file]
                 every = fileformat.wanted[r, slice[['x'], 0, 0]]
                 if not every.ok
@@ -181,19 +205,21 @@ fn nearest_rows[paths, column, query, k]
                 read_g = fileformat.group_of[r, h.group, every]
                 if not read_g.ok
                     return error[read_g.reason, 'magpie']
-                groups = set[groups, gk, read_g]
-            g = groups[gk]
-            rows = push[rows, frame.head[frame.tail[g, len[g] - h.row], 1]]
+                sources = push[sources, read_g]
             labels = push[labels, paths[h.file]]
+        which = push[which, fetched[at]]
+        rows = push[rows, h.row]
         scores = push[scores, h.score]
-    whole = fileformat.stacked[rows, labels]
+    whole = fileformat.rows_at[sources, labels, which, rows, shape]
     if not whole.ok
         return error[whole.reason, 'magpie']
     whole.score = floats_column[scores, sys.bytes[0]]
     return whole
 
 --- the best k with one more column's rows offered: each present row
---- scored, its position read beside it
+--- scored, its position read beside it. A row whose cosine is no number
+--- (its vector holds a value that is none) is no answer: kept, no other
+--- had come before it, and it was the nearest to every query
 fn _scored[best, col, positions, uq, fi, g, k, column]
     w = vector_width[col]
     if w ne len[uq]
@@ -207,13 +233,25 @@ fn _scored[best, col, positions, uq, fi, g, k, column]
     --- to the width pass, and each number of every row was read through a
     --- growing int — 50 ms where the kernel took 9)
     total = len[flat]
+    last = -1
+    if len[out] gte k
+        last = _last_at[out]
     at = 0
     row = 0
     while at lt total
         held = len[present] eq 0 or bitand[byte[present, shift[row, -3]], shift[1, bitand[row, 7]]] ne 0
         if held
             s = _score[flat, at, w, uq]
-            out = _offered[out, Hit[s, positions[row], fi, g, row], k]
+            if s eq s
+                h = Hit[s, positions[row], fi, g, row]
+                if last lt 0
+                    out = push[out, h]
+                    if len[out] gte k
+                        last = _last_at[out]
+                else
+                    if _before[h, out[last]]
+                        out[last] = h
+                        last = _last_at[out]
         at = at + w
         row = row + 1
     return out
@@ -230,7 +268,17 @@ fn _file_scored[best, r, p, column, uq, fi, k]
     ents = fileformat.entries[r, c]
     if not ents.ok
         return error[ents.reason, 'magpie']
+    --- (the positions' entries read once, as the vectors' are, for the
+    --- file's groups)
     pc = _column_at[r, '_pos']
+    only = []
+    pos_ents = []
+    if pc gte 0
+        only = push[only, pc]
+        got = fileformat.entries_of[r, only]
+        if not got.ok
+            return error[got.reason, 'magpie']
+        pos_ents = got
     out = best
     for g in range[len[ents]]
         ent = ents[g]
@@ -241,7 +289,7 @@ fn _file_scored[best, r, p, column, uq, fi, k]
             n = len[col]
             positions = range[n]
             if pc gte 0
-                pg = fileformat.group_of[r, g, [pc]]
+                pg = fileformat.group_by[r, g, only, pos_ents]
                 if not pg.ok
                     return error[pg.reason, 'magpie']
                 positions = ints_of[pg._pos, 0, n]
@@ -279,6 +327,15 @@ test nearest_is_the_kernels[]
     --- (recorded from the Rust kernel before it was deleted, 2026-10-28)
     assert[seen eq ['1:1', '1:1 4:1 3:0.7071067811865475', '1:1 4:1 3:0.7071067811865475 6:0.6 2:0 5:0', '2:1', '2:1 6:0.8 3:0.7071067811865475', '2:1 6:0.8 3:0.7071067811865475 1:0 4:0 5:0', '6:1', '6:1 3:0.9899494936611665 2:0.8', '6:1 3:0.9899494936611665 2:0.8 1:0.6 4:0.6 5:0', '2:0.4472135954999579', '2:0.4472135954999579 5:0 6:-0.1788854381999831', '2:0.4472135954999579 5:0 6:-0.1788854381999831 3:-0.3162277660168379 1:-0.8944271909999159 4:-0.8944271909999159']]
     assert[len[nearest_rows[paths, 'e', [1.0, 0.0], 0]] eq 0]
+    --- a vector holding a value that is no number is no answer, first or
+    --- last, and a query holding one is refused
+    f3 = frame.new[id = [7, 8], e = [[0.0 / 0.0, 1.0], [1.0, 0.0]]]
+    c = merger.write_batch[dir, 3, 6, f3, nothing, nothing]
+    odd = ['`dir`/000000000003.batch', '`dir`/000000000001.batch']
+    assert[_shown[nearest_rows[odd, 'e', [1.0, 0.0], 1]] eq '1:1']
+    assert[_shown[nearest_rows[odd, 'e', [1.0, 0.0], 9]] eq '1:1 8:1 3:0.7071067811865475 2:0']
+    unasked = nearest_rows[paths, 'e', [0.0 / 0.0, 1.0], 3]
+    assert[unasked.reason eq 'batch: the query vector holds a value that is no number']
     wide = nearest_rows[paths, 'e', [1.0, 0.0, 0.0], 3]
     assert[wide.reason eq 'batch: column \'e\' holds vectors of width 2, and the query has 3 numbers']
     by_id = nearest_rows[paths, 'id', [1.0, 0.0], 3]

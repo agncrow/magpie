@@ -618,8 +618,10 @@ What is left, and why:
   million names for the month's bars and quotes, where the kernel kept
   one hash map per log. The newest row of each key is already built when
   first asked; the index built the same way would take it off a bulk
-  write. A merge's time is mostly the validity bitmaps made again from
-  truths, the encoder and its compression.
+  write. (Built so 2026-12-26: a key's last position is held only beside
+  the image, so a process that never asks for a key's newest row holds
+  no name per key.) A merge's time is mostly the validity bitmaps made
+  again from truths, the encoder and its compression.
 - **Growing ints at the edges.** 41 of the modules' functions still take
   or answer a growing int — a position, a count, a batch's number — a few
   operations per call; in the profiles of the measures above they are at
@@ -632,6 +634,9 @@ What is left, and why:
 - `move` for a file's rename, since `rename` is the frame module's.
 - The sequencer's key index built when first asked, as the image is,
   which would take a name per row off a bulk write (4.2: finch's copies).
+  Built 2026-12-26, in the review of every module: held from the first
+  put and read by nothing until the image was built, it kept a name for
+  every key a process had ever written.
 - A native row that counts a text's asked words, for the scanned search
   (4.2; design rule 20 asks its reason).
 - A read of a file's region into numbers where they land, or a mapped

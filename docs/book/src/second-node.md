@@ -21,3 +21,8 @@ seen = -1
 came = magpie.follow['orders', 'leader.local', 3700]
 rows = magpie.since['orders', seen + 1]
 ```
+
+The leader goes on writing and merging while a follower's pass runs: the
+pass takes the leader's manifest last, once it holds every segment the
+manifest names, so the log it reads by is always whole. It writes
+nothing outside its own directory, whatever names it is handed.

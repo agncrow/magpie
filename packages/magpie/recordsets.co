@@ -44,13 +44,13 @@ fn _snappy_kafka[v]
             p = p + 4
             if p + size gt len[v]
                 return error['a snappy block is cut short', 'kafka']
-            block = snappy.unsnapped[slice[v, p, p + size]]
+            block = snappy.unsnapped[slice[v, p, p + size], _most_inside[] - len[out]]
             if not block.ok
                 return error['snappy: `block.reason`', 'kafka']
             out = concat[out, block]
             p = p + size
         return out
-    whole = snappy.unsnapped[v]
+    whole = snappy.unsnapped[v, _most_inside[]]
     if not whole.ok
         return error['snappy: `whole.reason`', 'kafka']
     return whole
@@ -61,8 +61,15 @@ fn _no_rows[]
     held = slice[[true], 0, 0]
     return Rows[none, none, sys.bytes[0], none, held, sys.bytes[0], none, held, 0]
 
---- the rows read so far with one message set's more
-fn _rows_of[data, rows]
+--- the most bytes a compressed message may hold: a request's own bound
+--- (a megabyte of zeros is a kilobyte compressed, and a few of those had
+--- been a door's whole memory)
+fn _most_inside[]
+    return 100000000
+
+--- the rows read so far with one message set's more; `inside` where the
+--- set is what a compressed message holds
+fn _rows_of[data, rows, inside]
     pos = 0
     n = rows.count
     offsets = rows.offsets
@@ -107,6 +114,10 @@ fn _rows_of[data, rows]
             if not value.ok
                 return error[value.reason, 'kafka']
             codec = bitand[attributes, 7]
+            if codec ne 0 and inside
+                --- (no client writes one, and one made so, set in set, had
+                --- been read as deep as it went, which stopped the door)
+                return error['records: message `n` is compressed inside a compressed message', 'kafka']
             if codec ne 0
                 --- a wrapper: its value is an inner message set, compressed —
                 --- the inner messages are the records
@@ -114,7 +125,7 @@ fn _rows_of[data, rows]
                     return error['records: message `n` is compressed and holds nothing', 'kafka']
                 inner = sys.bytes[0]
                 if codec eq 1
-                    unzipped = inflate.gunzipped[value.data]
+                    unzipped = inflate.gunzipped[value.data, _most_inside[]]
                     if not unzipped.ok
                         return error['records: message `n` does not unzip: `unzipped.reason`', 'kafka']
                     inner = unzipped
@@ -127,7 +138,7 @@ fn _rows_of[data, rows]
                     return error['records: message `n` is compressed with codec `codec` — the door reads gzip and snappy', 'kafka']
                 --- (read as a set of its own: its messages are counted
                 --- from 0 in what it refuses, as the kernel reads one)
-                more = _rows_of[inner, _no_rows[]]
+                more = _rows_of[inner, _no_rows[], true]
                 if not more.ok
                     return error[more.reason, 'kafka']
                 key_base = len[key_text]
@@ -181,7 +192,7 @@ fn _bitmap_of[flags]
 --- snappy as the records it holds; a message whose checksum does not
 --- match is refused. A partial message at the end is skipped
 fn message_rows[data]
-    rows = _rows_of[data, _no_rows[]]
+    rows = _rows_of[data, _no_rows[], false]
     if not rows.ok
         return error[rows.reason, 'kafka']
     f = frame.new[]
@@ -197,12 +208,13 @@ fn _present[present, i]
         return true
     return bitand[byte[present, shift[i, -3]], shift[1, bitand[i, 7]]] ne 0
 
---- `message_set[df]`: a frame's rows as a message set of magic 1, each
---- message's offset from its `offset` column, its timestamp from `at`
---- (ms; -1 or a missing cell for none), its `key` (a missing cell is no
---- key) and `value` as text; the checksum written. A frame lacking a
---- column is refused
-fn message_set[df]
+--- `message_set[df, most = 0]`: a frame's rows as a message set of magic
+--- 1, each message's offset from its `offset` column, its timestamp from
+--- `at` (ms; -1 or a missing cell for none), its `key` (a missing cell is
+--- no key) and `value` as text; the checksum written. With `most`, the
+--- first rows alone, as many as a set of that many bytes holds, and one
+--- at least. A frame lacking a column is refused
+fn message_set[df, most = 0]
     for name in ['offset', 'at', 'key', 'value']
         if name not in df.columns
             return error['records: the frame holds no column \'`name`\'', 'kafka']
@@ -234,7 +246,17 @@ fn message_set[df]
     value_present = present_of[df.value, 0, n]
     key_from = 0
     value_from = 0
-    for r in range[n]
+    pieces = []
+    pieces = push[pieces, out]
+    held = 0
+    r = 0
+    while r lt n
+        --- (a message: 12 bytes of offset and size, 22 of its own, its key
+        --- and its value)
+        size = 34 + key_ends[r] - key_from + value_ends[r] - value_from
+        if most gt 0 and r gt 0 and held + size gt most
+            break
+        held = held + size
         stamp = ats[r]
         if not _present[at_present, r]
             stamp = -1
@@ -254,11 +276,12 @@ fn message_set[df]
             msg = concat[msg, pack[-1, 4]]
         key_from = key_ends[r]
         value_from = value_ends[r]
-        out = concat[out, pack[offsets[r], 8]]
-        out = concat[out, pack[len[msg] + 4, 4]]
-        out = concat[out, pack[inflate.crc32[msg], 4]]
-        out = concat[out, msg]
-    return out
+        pieces = push[pieces, pack[offsets[r], 8]]
+        pieces = push[pieces, pack[len[msg] + 4, 4]]
+        pieces = push[pieces, pack[inflate.crc32[msg], 4]]
+        pieces = push[pieces, msg]
+        r = r + 1
+    return concat[pieces]
 
 --- bytes from a list of numbers
 fn _bytes_of[nums]
@@ -328,4 +351,15 @@ test records_are_the_kernels[]
     seen = push[seen, _image[message_rows[cut]]]
     nothing_set = message_set[frame.head[f, 0]]
     seen = push[seen, _digest[nothing_set]]
+    --- the first rows alone, as many as the bytes hold, one at least
+    whole = len[mine]
+    assert[len[message_rows[message_set[f, whole]]] eq 3 and len[message_rows[message_set[f, whole - 1]]] eq 2]
+    assert[len[message_rows[message_set[f, 1]]] eq 1 and same[message_set[f, whole], mine]]
+    --- a set inside a set inside a set is refused, and so is one that
+    --- would hold more than a request may
+    nested = _wrapped[inflate.gzip_stored[gz], 1]
+    assert[message_rows[nested].reason eq 'records: message 0 is compressed inside a compressed message']
+    assert[inflate.gunzipped[inflate.gzip_stored[mine], 10].reason eq 'the stream inflates to more than 10 bytes']
+    assert[len[inflate.gunzipped[inflate.gzip_stored[mine], whole]] eq whole]
+    assert[starts[snappy.unsnapped[snappy.snappy_literal[mine], 10].reason, 'the snappy block promises']]
     assert[seen eq ['fa902f91a14b9c4d', '309e1cb18f679c9f', '309e1cb18f679c9f', '309e1cb18f679c9f', '309e1cb18f679c9f', '25fc8fe2a82c253f', 'e3b0c44298fc1c14']]

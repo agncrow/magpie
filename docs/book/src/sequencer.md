@@ -45,4 +45,11 @@ compiled), or `sync` does now, and `batch` is a put
 and a flush, durable before it answers. `latest` of one key (`equal`) reads the newest row of a
 key from the image the sequencer keeps in memory, and a `commit` whose
 reads are the log's keys is decided against the sequencer's index in
-memory.
+memory, in the one step that appends its rows: of two threads that read
+one key and commit, one is refused with `conflict:`, reads again and
+goes on. The threads of a process may write, commit, merge and read one
+log at once. One process writes a log, and any number read it. Where a
+second one writes it all the same, neither loses the other's rows: each
+has a sequencer of its own, which reads what the other flushed before it
+writes, and the rows of a `put` whose place the other took first move to
+the positions after it.

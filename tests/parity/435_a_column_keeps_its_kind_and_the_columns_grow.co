@@ -7,7 +7,7 @@
 --- a column in two kinds — written by a Magpie that held no kind, as
 --- finchdash's were — is refused by name where `frame.stack` had stopped
 --- the program, and an int column beside a float one is read as floats.
-use magpie, frame, magpie.merger, magpie.manifest
+use magpie, frame, sys, magpie.merger, magpie.manifest
 
 d = 'parity-435'
 gone = rm[d]

@@ -103,8 +103,13 @@ fn _dist_extra[]
 --- the output so far, and the bit position after a block
 struct Out [data, bit]
 
+--- refused where a stream inflates to more than the most asked for (0
+--- asks for no bound)
+fn _too_long[most]
+    return error['the stream inflates to more than `most` bytes', 'magpie']
+
 --- a block's literal/length and distance codes decoded onto `out`
-fn _codes[data, bit, lit, dist, out]
+fn _codes[data, bit, lit, dist, out, most]
     lb = _length_base[]
     le = _length_extra[]
     db = _dist_base[]
@@ -112,6 +117,8 @@ fn _codes[data, bit, lit, dist, out]
     at = bit
     going = true
     while going
+        if most gt 0 and len[out] gt most
+            return _too_long[most]
         got = _decode[data, lit, at]
         if not got.ok
             return error[got.reason, 'magpie']
@@ -153,9 +160,10 @@ fn _codes[data, bit, lit, dist, out]
 fn _code_order[]
     return [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
---- `inflated[data]`: the bytes of a raw deflate stream; refused where it
---- is cut short or is no stream, in the kernel's words
-fn inflated[data]
+--- `inflated[data, most = 0]`: the bytes of a raw deflate stream; refused
+--- where it is cut short or is no stream, in the kernel's words, and —
+--- with `most` — where it holds more bytes than that
+fn inflated[data, most = 0]
     out = sys.bytes[0]
     at = 0
     going = true
@@ -182,6 +190,8 @@ fn inflated[data]
                 return error['the deflate stream is cut short', 'magpie']
             out = concat[out, slice[data, from, from + size]]
             at = at + size * 8
+            if most gt 0 and len[out] gt most
+                return _too_long[most]
         if kind eq 1
             lengths = []
             for i in range[288]
@@ -198,7 +208,7 @@ fn inflated[data]
             dist = _huffman[fives]
             if not lit.ok or not dist.ok
                 return error['a Huffman code is over-subscribed', 'magpie']
-            done = _codes[data, at, lit, dist, out]
+            done = _codes[data, at, lit, dist, out, most]
             if not done.ok
                 return error[done.reason, 'magpie']
             out = done.data
@@ -279,7 +289,7 @@ fn inflated[data]
             dist = _huffman[slice[lengths, nlen, nlen + ndist]]
             if not dist.ok
                 return error[dist.reason, 'magpie']
-            done = _codes[data, at, lit, dist, out]
+            done = _codes[data, at, lit, dist, out, most]
             if not done.ok
                 return error[done.reason, 'magpie']
             out = done.data
@@ -312,10 +322,11 @@ fn crc32[data]
         crc = bitxor[t[bitand[bitxor[crc, byte[data, i]], 255]], shift[crc, -8]]
     return bitxor[crc, 4294967295]
 
---- `gunzipped[data]`: the bytes of a gzip member — the header read past
---- its optional fields, the deflate stream inflated, the trailer's
---- CRC-32 and length checked; refused in the kernel's words
-fn gunzipped[data]
+--- `gunzipped[data, most = 0]`: the bytes of a gzip member — the header
+--- read past its optional fields, the deflate stream inflated, the
+--- trailer's CRC-32 and length checked; refused in the kernel's words,
+--- and, with `most`, where it holds more bytes than that
+fn gunzipped[data, most = 0]
     total = len[data]
     if total lt 18 or byte[data, 0] ne 31 or byte[data, 1] ne 139
         return error['no gzip header', 'magpie']
@@ -339,7 +350,7 @@ fn gunzipped[data]
         at = at + 2
     if at + 8 gt total
         return error['the gzip header is cut short', 'magpie']
-    out = inflated[slice[data, at, total - 8]]
+    out = inflated[slice[data, at, total - 8], most]
     if not out.ok
         return error[out.reason, 'magpie']
     crc = unpack[data, total - 8, 4, little = true, signed = false]

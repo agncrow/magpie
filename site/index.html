@@ -1403,7 +1403,7 @@ $ curl 'localhost:9001/orders/lookup?on=id&amp;equal=2'
 <section id="redis">
 <h3>The Redis protocol</h3>
 <div class="prose">
-<p>Magpie's Redis server speaks RESP2, the protocol <code>redis-cli</code> and Redis client libraries use, so they connect to Magpie unchanged. Keys and values live in one Magpie log under the server's root, named <code>_kv</code>, with a row per write. A read is answered from the sequencer's in-memory index of each key's newest row, so a GET is a memory lookup, as it is in Redis. Streams are logs of their own, and a stream entry's id is its position in that log.</p>
+<p>Magpie's Redis server speaks RESP2, the protocol <code>redis-cli</code> and Redis client libraries use, so they connect to Magpie unchanged. Keys and values live in one Magpie log under the server's root, named <code>_kv</code>, with a row per write. A read is answered from the sequencer's in-memory index of each key's newest row, so a GET is a memory lookup, as it is in Redis. Streams are logs of their own, and a stream entry's id is its position in that log, then <code>-1</code>: the first is <code>0-1</code>, the least id Redis allows.</p>
 </div>
 <figure>
 <div class="scroll">
@@ -1470,7 +1470,7 @@ $ redis-cli -p 6380 INCR visits
 </div>
 <div class="prose">
 <p>A SET is a Magpie put: visible at once, and on disk at the next flush. Because the keys are an ordinary Magpie log, a Crow program can also read a key's history, search the values, or aggregate them with the operations described earlier.</p>
-<p>Not supported yet: EXPIRE and TTL (Magpie has no expiry column yet), lists, hashes, sets and sorted sets, pub/sub, MULTI and Lua scripts, and XREAD's BLOCK option. KEYS takes <code>*</code> or a single key, and XADD takes <code>*</code> ids only.</p>
+<p>Not supported yet: EXPIRE and TTL (Magpie has no expiry column yet), lists, hashes, sets and sorted sets, pub/sub, MULTI and Lua scripts, and XREAD's BLOCK option. KEYS takes a pattern of <code>*</code>, <code>?</code> and <code>[…]</code>, and XADD takes <code>*</code> ids only. An option the server does not keep, such as an expiry on SET, is refused rather than ignored.</p>
 </div>
 </section>
 

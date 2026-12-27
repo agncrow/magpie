@@ -58,8 +58,9 @@ struct Meta [name, cells, indexed, block_off, block_len]
 --- the notes (names and texts), the groups' row counts, the columns
 struct Footer [rows, first, last, key_names, note_names, note_texts, groups, columns]
 
---- a file open for reading: its path and its footer
-struct Reader [path, footer]
+--- a file open for reading: its path, its footer, and its bytes where it
+--- was read whole (`opened_whole`), none where each part is read as asked
+struct Reader [path, footer, held]
 
 --- an entry read and the position after it
 struct Parsed [e, at]
@@ -414,6 +415,11 @@ fn rows_per_group[df]
         per = 1024
     return per
 
+--- rows `from` to `to` of a float column as 32 bits keep them
+fn _as_kept[col, from, to]
+    halves = float_bytes[floats_of[col, from, to], 4, true]
+    return floats_column[float_values[halves, 0, to - from, 4, true], present_of[col, from, to]]
+
 --- `group_bytes[df, from, to, cols, narrow, stems, base]`: rows `from` to
 --- `to` (excluded) of the frame as one group of a file that holds `base`
 --- bytes so far — the group's bytes (each column's chunk, then its
@@ -427,7 +433,7 @@ fn group_bytes[df, from, to, cols, narrow, stems, base]
     if len[names] ne len[cols.names]
         return error['the group holds `len[names]` columns and the file `len[cols.names]`', 'magpie']
     out = sys.bytes[0]
-    entries = []
+    written = []
     rows = to - from
     for c in range[len[names]]
         name = names[c]
@@ -439,7 +445,15 @@ fn group_bytes[df, from, to, cols, narrow, stems, base]
         chunk_off = base + len[out]
         chunk_len = len[piece]
         out = concat[out, piece]
-        st = _statistics[col, from, to, name ne '_pos']
+        --- (a column kept in 32 bits is told of by the values its cells
+        --- read back as: told of by the 64-bit ones, a batch file's bounds
+        --- and filter held none of the values it answers, so a lookup of a
+        --- value a read had just answered found no row)
+        st = Stats[0, 0, Bound[0, 0, 0.0, ''], Bound[0, 0, 0.0, ''], sys.bytes[0]]
+        if narrow[c] and kind eq 'float'
+            st = _statistics[_as_kept[col, from, to], 0, rows, true]
+        else
+            st = _statistics[col, from, to, name ne '_pos']
         bloom_off = 0
         bloom_len = 0
         if len[st.sieve] gt 0
@@ -461,8 +475,8 @@ fn group_bytes[df, from, to, cols, narrow, stems, base]
             index_len = len[tk.blob]
             out = concat[out, tk.blob]
         e = Entry[chunk_off, chunk_len, rows, st.absent, st.distinct, st.lo, st.hi, bloom_off, bloom_len, tk.made, tok_off, tok_len, tk.docs, tk.words, index_off, index_len]
-        entries = push[entries, _entry_bytes[e]]
-    return Group[out, entries, rows]
+        written = push[written, _entry_bytes[e]]
+    return Group[out, written, rows]
 
 --- `finish[out, blocks, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]`:
 --- the column blocks and the footer written after the groups: the file's
@@ -761,7 +775,38 @@ fn opened[path]
     footer = _footer[data, path]
     if not footer.ok
         return error[footer.reason, 'magpie']
-    return Reader[path, footer]
+    return Reader[path, footer, sys.bytes[0]]
+
+--- `opened_whole[path]`: the file open for reading, its bytes read at once
+--- and every later read of it answered from them: for a file another writer
+--- may move a new one over (a manifest), where the footer read of one and
+--- the chunks of the next had been two files read as one
+fn opened_whole[path]
+    data = file[path]
+    if not data.ok
+        return error['magpie: cannot read \'`path`\': `data.reason`', 'magpie']
+    total = len[data]
+    if total lt 20
+        return error['magpie: \'`path`\' is no Magpie file: it is too short', 'magpie']
+    if not same[slice[data, total - 8, total], magic[]]
+        return opened[path]
+    flen = unpack[data, total - 12, 4, little = true, signed = false]
+    if flen + 20 gt total
+        return error['magpie: \'`path`\' is no Magpie file: its footer is longer than the file', 'magpie']
+    footer = _footer[slice[data, total - 12 - flen, total - 12], path]
+    if not footer.ok
+        return error[footer.reason, 'magpie']
+    return Reader[path, footer, data]
+
+--- the `n` bytes at `at` of the file a reader reads: of the bytes it
+--- holds, or of the file
+fn _region[r, at, n]
+    total = len[r.held]
+    if total eq 0
+        return file[r.path, at, n]
+    if at lt 0 or n lt 0 or at + n gt total
+        return error['the region lies outside the file', 'magpie']
+    return slice[r.held, at, at + n]
 
 --- `entries[r, c]`: column `c`'s entries, one per group, read from its
 --- block; an error value of kind `'magpie'` for a column the file lacks
@@ -771,7 +816,7 @@ fn entries[r, c]
     if c lt 0 or c gte len[f.columns]
         return error['magpie: \'`r.path`\' has no column `c`', 'magpie']
     m = f.columns[c]
-    data = file[r.path, m.block_off, m.block_len]
+    data = _region[r, m.block_off, m.block_len]
     if not data.ok
         return error['magpie: cannot read \'`r.path`\' at `m.block_off`: `data.reason`', 'magpie']
     ents = []
@@ -810,7 +855,7 @@ fn wanted[r, names]
 fn value_filter[r, e]
     if e.bloom_len eq 0
         return error['magpie: \'`r.path`\': the column keeps no filter over the group', 'magpie']
-    data = file[r.path, e.bloom_off, e.bloom_len]
+    data = _region[r, e.bloom_off, e.bloom_len]
     if not data.ok
         return error['magpie: cannot read \'`r.path`\' at `e.bloom_off`: `data.reason`', 'magpie']
     f = bloom.filter_of[data]
@@ -823,7 +868,7 @@ fn value_filter[r, e]
 fn token_filter[r, e]
     if not e.indexed
         return error['magpie: \'`r.path`\': the column keeps no token filter over the group', 'magpie']
-    data = file[r.path, e.tok_off, e.tok_len]
+    data = _region[r, e.tok_off, e.tok_len]
     if not data.ok
         return error['magpie: cannot read \'`r.path`\' at `e.tok_off`: `data.reason`', 'magpie']
     f = bloom.filter_of[data]
@@ -836,7 +881,7 @@ fn token_filter[r, e]
 fn index_bytes[r, e]
     if not e.indexed
         return error['magpie: \'`r.path`\': the column keeps no index over the group', 'magpie']
-    data = file[r.path, e.index_off, e.index_len]
+    data = _region[r, e.index_off, e.index_len]
     if not data.ok
         return error['magpie: cannot read \'`r.path`\' at `e.index_off`: `data.reason`', 'magpie']
     return data
@@ -845,7 +890,7 @@ fn index_bytes[r, e]
 --- the entry's chunk
 fn chunk_of[r, c, e]
     m = r.footer.columns[c]
-    data = file[r.path, e.chunk_off, e.chunk_len]
+    data = _region[r, e.chunk_off, e.chunk_len]
     if not data.ok
         return error['magpie: cannot read \'`r.path`\' at `e.chunk_off`: `data.reason`', 'magpie']
     col = columnchunk.unchunk[data, m.cells]
@@ -895,12 +940,30 @@ fn empty_of[r, cols]
 fn groups_of[r, groups, cols]
     if len[groups] eq 0
         return empty_of[r, cols]
+    ents = entries_of[r, cols]
+    if not ents.ok
+        return error[ents.reason, 'magpie']
+    return groups_by[r, groups, cols, ents]
+
+--- `entries_of[r, cols]`: the entries of several columns, a list of them
+--- for each: what a reader that goes through a file group by group reads
+--- once, and hands to `groups_by` for each group (read again for each,
+--- a file of a thousand groups had its thousand entries parsed a
+--- thousand times)
+fn entries_of[r, cols]
     ents = []
     for c in cols
         got = entries[r, c]
         if not got.ok
             return error[got.reason, 'magpie']
         ents = push[ents, got]
+    return ents
+
+--- `groups_by[r, groups, cols, ents]`: `groups_of`, the columns' entries
+--- read already (`entries_of`)
+fn groups_by[r, groups, cols, ents]
+    if len[groups] eq 0
+        return empty_of[r, cols]
     pieces = []
     for g in groups
         for ci in range[len[cols]]
@@ -908,7 +971,7 @@ fn groups_of[r, groups, cols]
             if g lt 0 or g gte len[es]
                 return error['magpie: \'`r.path`\' has no group `g`', 'magpie']
             e = es[g]
-            data = file[r.path, e.chunk_off, e.chunk_len]
+            data = _region[r, e.chunk_off, e.chunk_len]
             if not data.ok
                 return error['magpie: cannot read \'`r.path`\' at `e.chunk_off`: `data.reason`', 'magpie']
             pieces = push[pieces, data]
@@ -934,6 +997,54 @@ fn group_of[r, g, cols]
     one = []
     one = push[one, g]
     return groups_of[r, one, cols]
+
+--- `group_by[r, g, cols, ents]`: `group_of`, the columns' entries read
+--- already (`entries_of`)
+fn group_by[r, g, cols, ents]
+    one = []
+    one = push[one, g]
+    return groups_by[r, one, cols, ents]
+
+--- `rows_at[parts, labels, which, rows, s]`: rows picked out of several
+--- frames, in the order asked: row `rows[i]` of `parts[which[i]]`, no row
+--- asked twice, in the columns of the shape (`stacked`, each frame named
+--- by its label where a refusal names it). Each frame's rows are picked
+--- at once: cut out one by one, every row had copied its whole group
+fn rows_at[parts, labels, which, rows, s]
+    --- (each row's place in the answer, by its frame and its row as one
+    --- number)
+    spots = map[]
+    for i in range[len[which]]
+        spots = set[spots, shift[which[i], 40] + rows[i], i]
+    pieces = []
+    pieces = push[pieces, empty_frame[s]]
+    names = slice[['x'], 0, 0]
+    names = push[names, 'the columns asked']
+    ranks = []
+    for pi in range[len[parts]]
+        df = parts[pi]
+        keep = slice[[true], 0, 0]
+        for row in range[len[df]]
+            spot = shift[pi, 40] + row
+            here = spot in spots
+            keep = push[keep, here]
+            if here
+                ranks = push[ranks, spots[spot]]
+        pieces = push[pieces, df[keep]]
+        names = push[names, labels[pi]]
+    out = stacked[pieces, names]
+    if not out.ok
+        return error[out.reason, 'magpie']
+    if len[which] lt 2
+        return out
+    --- (the rows' order in a column of its own, named as no other is)
+    held = out.columns
+    order = 'order'
+    while order in held
+        order = '`order`_'
+    out.`order` = ints_column[ranks, sys.bytes[0]]
+    out = sort[out, order]
+    return select[out, held]
 
 --- `about[path]`: what the file says of itself, read from its footer and
 --- the indexed columns' blocks alone
@@ -1536,6 +1647,30 @@ test float_bounds_and_wide_columns_are_the_kernels[]
     seen = push[seen, _digest[made]]
     --- (recorded from the Rust kernel before it was deleted, 2026-10-28)
     assert[seen eq ['b615727a56f51938', '5544b4ab215154ec', '57f9e71445850c6a']]
+
+--- a float column kept in 32 bits is told of by the values its cells read
+--- back as: its bounds and its filter had been of the 64-bit ones, which
+--- the file does not hold, so a lookup of a value a read had answered was
+--- told no row holds it. A file read whole is the one it was read of,
+--- though another be written over it
+test a_narrow_column_is_told_of_by_what_it_holds[]
+    nothing = slice[['x'], 0, 0]
+    dir = 'target/crow_file_test'
+    made_dir = mkdir[dir]
+    path = '`dir`/narrow.batch'
+    kept = store[path, file_of[frame.new[px = [0.1, 0.7]], 2, 0, 1, nothing, nothing, ['px'], false]]
+    r = opened_whole[path]
+    e = entries[r, 0][0]
+    back = group_of[r, 0, wanted[r, ['px']]]
+    assert[back.px[0] ne 0.1 and e.lo.real eq back.px[0] and e.hi.real eq back.px[1]]
+    sieve = value_filter[r, e]
+    assert[bloom.admits[sieve, float_bytes[floats_of[back.px, 0, 1], 8, true]]]
+    kept = store[path, file_of[frame.new[px = [5.0, 6.0, 7.0]], 3, 0, 2, nothing, nothing, nothing, false]]
+    assert[len[group_of[r, 0, wanted[r, ['px']]]] eq 2]
+    assert[len[group_of[opened[path], 0, wanted[r, ['px']]]] eq 3]
+    assert[not opened_whole['`dir`/nosuch.batch'].ok]
+    short = store[path, sys.bytes['no file']]
+    assert['too short' in opened_whole[path].reason]
 
 --- a torn or foreign file is refused with its reason, in the kernel's words
 test a_torn_or_foreign_file_is_refused_with_its_reason[]

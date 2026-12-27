@@ -363,7 +363,9 @@ fn _part_of[path, column, query, atoms, stems]
         else
             only = []
             only = push[only, c]
-            frame_g = fileformat.group_of[r, g, only]
+            mine = []
+            mine = push[mine, ents]
+            frame_g = fileformat.group_by[r, g, only, mine]
             if not frame_g.ok
                 return error[frame_g.reason, 'magpie']
             groups = push[groups, _scanned[frame_g.`column`, query, atoms, stems, no_df, empty_ix]]
@@ -383,19 +385,6 @@ fn _kept_over[a, b]
         return a.group gt b.group
     return a.row gt b.row
 
---- whether a scored row comes before another in the answer: the greater
---- score, then the earlier position, file, group and row
-fn _ranks_before[a, b]
-    if a.score ne b.score
-        return a.score gt b.score
-    if a.pos ne b.pos
-        return a.pos lt b.pos
-    if a.file ne b.file
-        return a.file lt b.file
-    if a.group ne b.group
-        return a.group lt b.group
-    return a.row lt b.row
-
 --- the place of the least row kept
 fn _least_at[kept]
     at = 0
@@ -404,35 +393,107 @@ fn _least_at[kept]
             at = i
     return at
 
---- the k best with a row offered
-fn _offered[kept, s, k]
-    if k eq 0
-        return kept
+--- the k best with a group's rows offered, each with its score: the
+--- least of them found again only where a row takes its place
+fn _offered[kept, k, fi, g, rows, scores, positions]
+    out = kept
+    least = -1
+    if len[out] gte k
+        least = _least_at[out]
+    for i in range[len[rows]]
+        s = Scored[scores[i], _pos_at[positions, rows[i]], fi, g, rows[i]]
+        if least lt 0
+            out = push[out, s]
+            if len[out] gte k
+                least = _least_at[out]
+        else
+            if _kept_over[s, out[least]]
+                out[least] = s
+                least = _least_at[out]
+    return out
+
+--- the least of the k rows kept, which a row must come before to be
+--- kept (`whole` false until k are): its score and its position
+struct Bar [whole, score, pos]
+
+fn _bar_of[kept, k]
     if len[kept] lt k
-        return push[kept, s]
-    at = _least_at[kept]
-    if _kept_over[s, kept[at]]
-        kept[at] = s
-    return kept
+        return Bar[false, 0.0, -1]
+    s = kept[_least_at[kept]]
+    return Bar[true, s.score, s.pos]
 
---- the score a row must beat once k are kept (0 before)
-fn _threshold[kept, k]
-    if len[kept] lt k
-        return 0.0
-    return kept[_least_at[kept]].score
+--- whether no row of a bound can be kept: the bound under the least
+--- kept's score, or equal to it with every row at a later position (a
+--- row of an equal score and an earlier position takes its place: passed
+--- over on the score alone, the answer had depended on the order the
+--- groups were read in). `first` is the group's least position, -1 where
+--- the file says none
+fn _beaten[bound, first, bar]
+    return bar.whole and (bound lt bar.score or (bound eq bar.score and first gt bar.pos))
 
---- whether k rows are kept, so a bound can skip
-fn _full[kept, k]
-    return k gt 0 and len[kept] gte k
+--- the scored rows in the answer's order: the greater score first, then
+--- the earlier position, file, group and row
+fn _ranked[rows]
+    none = sys.bytes[0]
+    less = []
+    positions = []
+    files = []
+    groups = []
+    places = []
+    at = []
+    for i in range[len[rows]]
+        s = rows[i]
+        less = push[less, 0.0 - s.score]
+        positions = push[positions, s.pos]
+        files = push[files, s.file]
+        groups = push[groups, s.group]
+        places = push[places, s.row]
+        at = push[at, i]
+    order = frame.new[]
+    order.less = floats_column[less, none]
+    order.position = ints_column[positions, none]
+    order.file = ints_column[files, none]
+    order.group = ints_column[groups, none]
+    order.place = ints_column[places, none]
+    order.at = ints_column[at, none]
+    order = sort[order, ['less', 'position', 'file', 'group', 'place']]
+    out = []
+    for i in ints_of[order.at, 0, len[order]]
+        out = push[out, rows[i]]
+    return out
 
---- the positions of a group's rows (none where the file holds none)
-fn _positions_of[r, g]
+--- a file's positions as a search reads them: the column's place (-1
+--- where the file holds none) and its entries, read once for its groups
+struct Placed [column, ents]
+
+fn _placed[r]
     pc = _column_at[r, '_pos']
     if pc lt 0
-        return []
+        return Placed[-1, []]
     only = []
     only = push[only, pc]
-    f = fileformat.group_of[r, g, only]
+    ents = fileformat.entries_of[r, only]
+    if not ents.ok
+        return error[ents.reason, 'magpie']
+    return Placed[pc, ents]
+
+--- the least position of a group, as its statistics say it (-1 where
+--- they say none)
+fn _first_in[placed, g]
+    if placed.column lt 0
+        return -1
+    lo = placed.ents[0][g].lo
+    if lo.form ne 1
+        return -1
+    return lo.whole
+
+--- the positions of a group's rows (none where the file holds none)
+fn _positions_of[r, g, placed]
+    if placed.column lt 0
+        return []
+    only = []
+    only = push[only, placed.column]
+    f = fileformat.group_by[r, g, only, placed.ents]
     if not f.ok
         return error[f.reason, 'magpie']
     return ints_of[f._pos, 0, len[f]]
@@ -461,10 +522,6 @@ fn _group_rows[r, g]
     if not every.ok
         return error[every.reason, 'magpie']
     return fileformat.group_of[r, g, every]
-
---- one row of a group's rows
-fn _row_at[rows, row]
-    return frame.head[frame.tail[rows, len[rows] - row], 1]
 
 --- a row's position: its own, or its place in the group
 fn _pos_at[positions, row]
@@ -686,15 +743,14 @@ fn search_rows[paths, column, words, k, stems, snippet]
             total = total + c.words
             for i in range[len[atoms]]
                 df[i] = df[i] + c.df[i]
-    constant_only = true
-    for t in query
-        if t.form lt 3
-            constant_only = false
-    none_held = true
+    --- (nothing to find where no text holds a word asked and none is
+    --- asked by a prefix or a fuzzy word, which no count here tells of: a
+    --- word nobody wrote beside `kit*` had left the texts of `kit*` out)
+    unfound = not _asks_every[query]
     for d in df
         if d ne 0
-            none_held = false
-    if n eq 0 or (none_held and not constant_only)
+            unfound = false
+    if n eq 0 or k eq 0 or unfound
         return _empty_scored[shape, snippet gt 0]
     avgdl = float[total] / float[n]
     idf = map[]
@@ -722,16 +778,18 @@ fn search_rows[paths, column, words, k, stems, snippet]
     kept = []
     for fi in range[len[parts]]
         part = parts[fi]
+        placed = Placed[-1, []]
+        if not part.held
+            placed = _placed[readers['`fi`']]
+            if not placed.ok
+                return error[placed.reason, 'magpie']
         for g in range[len[part.groups]]
             c = part.groups[g]
-            if not c.indexed and len[c.rows] gt 0
-                positions = _held_positions[part]
-                if not part.held
-                    positions = _positions_of[readers['`fi`'], g]
-                if not positions.ok
-                    return error[positions.reason, 'magpie']
-                for j in range[len[c.rows]]
-                    h = c.hits[j]
+            rows = []
+            scores = []
+            if not c.indexed
+                rows = c.rows
+                for h in c.hits
                     s = 0.0
                     for i in range[len[query]]
                         if h.tf[i] gt 0
@@ -739,11 +797,12 @@ fn search_rows[paths, column, words, k, stems, snippet]
                         else
                             if h.matched[i]
                                 s = s + 1.0
-                    kept = _offered[kept, Scored[s, _pos_at[positions, c.rows[j]], fi, g, c.rows[j]], k]
-            if c.indexed
+                    scores = push[scores, s]
+            else
                 ix = c.ix
                 per_term = []
                 bounds = []
+                group_bound = 0.0
                 for i in range[len[query]]
                     runs = _runs_of[ix, query[i]]
                     if not runs.ok
@@ -759,20 +818,27 @@ fn search_rows[paths, column, words, k, stems, snippet]
                             bound = 1.0
                     per_term = push[per_term, runs]
                     bounds = push[bounds, bound]
-                group_bound = 0.0
-                for b in bounds
-                    group_bound = group_bound + b
-                threshold = _threshold[kept, k]
-                whole = _full[kept, k]
-                if not (group_bound lte threshold and whole)
+                    group_bound = group_bound + bound
+                bar = _bar_of[kept, k]
+                first = _first_in[placed, g]
+                if not _beaten[group_bound, first, bar]
                     acc = map[]
                     for i in range[len[query]]
-                        others = group_bound - bounds[i]
                         for b in per_term[i]
                             block_bound = 1.0
                             if query[i].form lt 3
                                 block_bound = weights[i] * _tf_norm[float[b.max_tf], float[b.min_len], avgdl]
-                            if not (block_bound + others lte threshold and whole)
+                            --- (summed as a row's score is, term by term in
+                            --- the query's order: the block's bound taken
+                            --- from the group's by a difference came out a
+                            --- rounding under a row it holds)
+                            most = 0.0
+                            for j in range[len[bounds]]
+                                if j eq i
+                                    most = most + block_bound
+                                else
+                                    most = most + bounds[j]
+                            if not _beaten[most, first, bar]
                                 for j in range[len[b.rows]]
                                     row = b.rows[j]
                                     s = 1.0
@@ -782,68 +848,56 @@ fn search_rows[paths, column, words, k, stems, snippet]
                                         acc[row] = acc[row] + s
                                     else
                                         acc = set[acc, row, 0.0 + s]
-                    if len[acc] gt 0
-                        positions = _held_positions[part]
-                        if not part.held
-                            positions = _positions_of[readers['`fi`'], g]
-                        if not positions.ok
-                            return error[positions.reason, 'magpie']
-                        for row in keys[acc]
-                            kept = _offered[kept, Scored[acc[row], _pos_at[positions, row], fi, g, row], k]
+                    for row in keys[acc]
+                        rows = push[rows, row]
+                        scores = push[scores, acc[row]]
+            if len[rows] gt 0
+                positions = _held_positions[part]
+                if not part.held
+                    positions = _positions_of[readers['`fi`'], g, placed]
+                if not positions.ok
+                    return error[positions.reason, 'magpie']
+                kept = _offered[kept, k, fi, g, rows, scores, positions]
     if len[kept] eq 0
         return _empty_scored[shape, snippet gt 0]
-    --- the rows of the k best read, best first
-    ranked = []
-    for s in kept
-        placed = false
-        out = []
-        for x in ranked
-            if not placed and _ranks_before[s, x]
-                out = push[out, s]
-                placed = true
-            out = push[out, x]
-        if not placed
-            out = push[out, s]
-        ranked = out
-    --- (the rows in the files' columns: a file written before the log's
-    --- columns grew is missing the newer ones' cells)
-    rows = []
-    rows = push[rows, fileformat.empty_frame[shape]]
-    labels = slice[['x'], 0, 0]
-    labels = push[labels, 'the files read']
-    scores = []
-    snip_bytes = sys.bytes[0]
-    snip_ends = []
-    --- (each group read once, however many of the k best it holds, as the
-    --- kernel read them: a group read per row had decoded a group's every
-    --- column again for each of its rows)
+    --- the rows of the k best read, best first, in the files' columns (a
+    --- file written before the log's columns grew is missing the newer
+    --- ones' cells), each group read once, however many of them it holds
+    ranked = _ranked[kept]
     fetched = map[]
+    sources = []
+    labels = slice[['x'], 0, 0]
+    which = []
+    rows = []
+    scores = []
     for s in ranked
         part = parts[s.file]
-        one = frame.new[]
-        if part.held
-            one = _row_at[part.rows, s.row]
-        else
-            at = '`s.file`:`s.group`'
-            if at not in fetched
+        at = '`s.file`:`s.group`'
+        if at not in fetched
+            fetched = set[fetched, at, len[sources]]
+            if part.held
+                sources = push[sources, part.rows]
+            else
                 got = _group_rows[readers['`s.file`'], s.group]
                 if not got.ok
                     return error[got.reason, 'magpie']
-                fetched = set[fetched, at, got]
-            one = _row_at[fetched[at], s.row]
-        rows = push[rows, one]
-        labels = push[labels, part.path]
+                sources = push[sources, got]
+            labels = push[labels, part.path]
+        which = push[which, fetched[at]]
+        rows = push[rows, s.row]
         scores = push[scores, s.score]
-        if snippet gt 0
-            cell = one.`column`
-            doc = sys.text[text_bytes_of[cell, 0, 1], '']
-            snip_bytes = concat[snip_bytes, sys.bytes[snippet_of[doc, query, snippet, stems]]]
-            snip_ends = push[snip_ends, len[snip_bytes]]
-    found = fileformat.stacked[rows, labels]
+    found = fileformat.rows_at[sources, labels, which, rows, shape]
     if not found.ok
         return error[found.reason, 'magpie']
     found.score = floats_column[scores, sys.bytes[0]]
     if snippet gt 0
+        snip_bytes = sys.bytes[0]
+        snip_ends = []
+        cell = found.`column`
+        for i in range[len[scores]]
+            doc = sys.text[text_bytes_of[cell, i, i + 1], '']
+            snip_bytes = concat[snip_bytes, sys.bytes[snippet_of[doc, query, snippet, stems]]]
+            snip_ends = push[snip_ends, len[snip_bytes]]
         found.snippet = text_column[snip_bytes, snip_ends, sys.bytes[0]]
     return found
 
@@ -903,6 +957,20 @@ test search_is_the_kernels[]
     log[shown.id]
     log[shown.score]
     log[shown.snippet]
+    --- a word no text holds, beside a prefix: the prefix's texts still
+    alone = search_rows[paths, 'note', ['kit*'], 100, false, 0]
+    beside = search_rows[paths, 'note', ['zzz', 'kit*'], 100, false, 0]
+    assert[len[alone] gt 0 and beside.id eq alone.id and beside.score eq alone.score]
+    assert[len[search_rows[paths, 'note', ['apples'], 0, false, 6]] eq 0]
+    --- equal scores in two groups, the earlier positions in the later one
+    --- (a segment lies in its keys' order): the earliest position still
+    tied = frame.new[id = [1, 2, 3, 4], note = ['red apples', 'red apples', 'red apples', 'red apples'], _pos = [3, 2, 1, 0]]
+    held = store['target/crow_search_tied.segment', fileformat.file_of[tied, 2, 0, 3, ['id'], ['note'], nothing, false]]
+    for q in [['apples'], ['app*'], ['red apples'], ['red', 'apples']]
+        best = search_rows[['target/crow_search_tied.segment'], 'note', q, 1, false, 0]
+        assert[best.id eq [4]]
+        two = search_rows[['target/crow_search_tied.segment'], 'note', q, 3, false, 0]
+        assert[two.id eq [4, 3, 2]]
     below = search_rows[paths, 'note', ['apples'], -1, false, 0]
     assert[below.reason eq 'batch: a search answers at most k rows, and k is -1']
     by_id = search_rows[paths, 'id', ['apples'], 3, false, 0]

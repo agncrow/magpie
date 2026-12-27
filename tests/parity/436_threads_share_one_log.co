@@ -1,0 +1,109 @@
+--- One log written, committed to, merged and read by nine threads of a
+--- program at once: every row is kept and given one position, two commits
+--- that read one counter are never both taken, no read finds a file gone
+--- or a row twice. Compiled, the threads race: a commit's check and its
+--- write were two steps, and both of two had been taken; two merges had
+--- folded the same batches, and one had removed the segment the other had
+--- just placed; a read whose files a merge had folded was refused. Under
+--- `crow run -i` the threads run one after another, and the answers are
+--- the same.
+use magpie, frame, memory
+
+--- whether a thread is done
+struct Done [yes]
+
+fn puts[dir, who, n]
+    for i in range[n]
+        p = magpie.put[dir, frame.new[id = ['`who`-`i`'], n = [i]]]
+        if not p.ok
+            log[p.reason]
+    remember['done.`who`', Done[true]]
+    return 0
+
+fn batches[dir, who, n]
+    for i in range[n]
+        p = magpie.batch[dir, frame.new[id = ['`who`-`i`'], n = [i]]]
+        if not p.ok
+            log[p.reason]
+    remember['done.`who`', Done[true]]
+    return 0
+
+fn merges[dir, who, n]
+    for i in range[n]
+        made = magpie.merge[dir]
+        if not made.ok
+            log[made.reason]
+    remember['done.`who`', Done[true]]
+    return 0
+
+--- the counter read, and written one higher where nobody wrote it since:
+--- empty where it was, else why it was not
+fn _counted[dir]
+    row = magpie.latest[dir, equal = ['count']]
+    if not row.ok
+        return row.reason
+    was = int[row.n[0]]
+    if not was.ok
+        return 'the count is no number'
+    at = int[row._pos[0]]
+    if not at.ok
+        return 'the position is no number'
+    wrote = magpie.commit[dir, frame.new[id = ['count'], n = [was + 1]], seen = at + 0, columns = ['id'], equal = ['count']]
+    if wrote.ok
+        return ''
+    return wrote.reason
+
+fn counts[dir, who, n]
+    for i in range[n]
+        why = _counted[dir]
+        while starts[why, 'conflict:']
+            why = _counted[dir]
+        if len[why] gt 0
+            log[why]
+    remember['done.`who`', Done[true]]
+    return 0
+
+fn reads[dir, who, n]
+    for i in range[n]
+        rows = magpie.scan[dir]
+        if not rows.ok
+            log[rows.reason]
+        else
+            seen = map[]
+            for at in rows._pos
+                key = '`at`'
+                if key in seen
+                    log['a row read twice, at `at`']
+                seen = set[seen, key, true]
+    remember['done.`who`', Done[true]]
+    return 0
+
+d = 'parity-436'
+gone = rm[d]
+first = magpie.batch[d, frame.new[id = ['count'], n = [0]], by = ['id']]
+later[puts, d, 'p1', 30]
+later[puts, d, 'p2', 30]
+later[batches, d, 'b1', 10]
+later[batches, d, 'b2', 10]
+later[merges, d, 'm1', 6]
+later[merges, d, 'm2', 6]
+later[counts, d, 'c1', 15]
+later[counts, d, 'c2', 15]
+later[reads, d, 'r1', 8]
+left = 9
+turns = 0
+while left gt 0 and turns lt 6000
+    left = 0
+    for who in ['p1', 'p2', 'b1', 'b2', 'm1', 'm2', 'c1', 'c2', 'r1']
+        done = recall['done.`who`', Done[false]]
+        if not done.yes
+            left = left + 1
+    if left gt 0
+        sleep[10]
+        turns = turns + 1
+log['threads not done: `left`']
+log['keys: `len[magpie.latest[d]]`']
+counter = magpie.latest[d, equal = ['count']]
+log['the count: `counter.n[0]`']
+log['the last position: `magpie.head[d]`']
+gone = rm[d]

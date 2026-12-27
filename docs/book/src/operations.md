@@ -36,4 +36,9 @@ true
 keeps by writing it to a log of its own. `backup` copies the live files
 and the manifest under a directory or an `s3://` prefix and writes a
 `listing` last, so a backup is whole only when its listing is; `restore` copies them back,
-and the batches written since are the rest of the log.
+and the batches written since are the rest of the log. A backup into a
+place that holds an older one copies the files that are new, and its
+listing says `unfinished` while files of the old one are replaced;
+`restore` refuses such a listing, and refuses a directory that holds
+batches or segments the backup does not, since the log there would be
+neither the one nor the other.

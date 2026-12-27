@@ -4,15 +4,20 @@
 --- flag for a deleted key; the sequencer's image answers a GET in
 --- memory and a SET is a put, flushed by the sequencer's thread. A
 --- stream is a log of its own, `<root>/<name>`: XADD a put, the entry's
---- id its position, XRANGE and XREAD reads by position. The protocol is
---- RESP2 as redis-cli and every client library write it: a request an
---- array of bulk strings, a reply a simple string, a bulk string, an
---- int, an array or an error. One loop serves every connection, each
---- polled in turn, as the Kafka door does. The tests are the module's
---- own and tests/doors.py, which drives the door with a client.
+--- id its position and `-1` (`0-1`, `1-1`, …: Redis's least id is `0-1`,
+--- so a client that reads from `0` reads from the first), XRANGE and
+--- XREAD reads by position. The protocol is RESP2 as redis-cli and every
+--- client library write it: a request an array of bulk strings, a reply a
+--- simple string, a bulk string, an int, an array or an error. What a log
+--- cannot keep is refused, never dropped: a value that is no UTF-8 text,
+--- a time to live, a trimmed stream, an entry's id of the client's own.
+--- One loop serves every connection, each polled in turn, as the Kafka
+--- door does. The tests are the module's own and tests/doors.py, which
+--- drives the door with a client.
 use sys
 use frame
 use magpie
+use doors
 
 --- a RESP simple string, bulk string, nil, int, error and array
 fn _simple[s]
@@ -29,126 +34,510 @@ fn _nil[]
 fn _int[n]
     return sys.bytes[':`n`\r\n']
 
+--- an error is one line, so a line break in its reason is a space: it had
+--- ended the reply there, and the rest was read as the replies after it
 fn _err[s]
-    return sys.bytes['-ERR `s`\r\n']
+    said = replace[replace[s, '\r', ' '], '\n', ' ']
+    return sys.bytes['-ERR `said`\r\n']
 
 fn _array[parts]
     nl = '\r\n'
     n = len[parts]
-    out = sys.bytes['*`n``nl`']
+    whole = []
+    whole = push[whole, sys.bytes['*`n``nl`']]
     for p in parts
-        out = concat[out, p]
-    return out
+        whole = push[whole, p]
+    return concat[whole]
 
---- one request read from what the connection holds, without waiting:
---- the command's words, nothing_yet where none has arrived whole yet; an
---- inline command (`PING`) read as its words too
-fn _request[c]
-    have = leftover[c]
-    got = sys.recv[stream_of[c], 65536, 0.002]
-    if not got.ok
-        if not starts[got.reason, 'no data']
-            unread[c, have]
-            return error[got.reason, 'redis']
-    else
-        if len[got] eq 0
-            return error['closed', 'redis']
-        have = concat[have, got]
-    parsed = _words_of[have]
-    if not parsed.ok
-        unread[c, have]
-        return error[parsed.reason, 'redis']
-    taken = int[parsed.taken]
-    if taken eq 0
-        unread[c, have]
-        blank = []
-        pinned = push[blank, '']
-        return blank
-    unread[c, slice[have, taken, len[have]]]
-    out = []
-    for w in parsed.words
-        out = push[out, str[w]]
-    return out
+--- a request as the door reads it: `state` 0 where none has arrived
+--- whole yet, 1 for a whole one, 2 for bytes that are none (what follows
+--- them cannot be read, so the connection is let go); where it ends, its
+--- words, and why it is refused where it is
+struct Asked [state, until, words, why]
 
---- the words of the first whole request in the bytes, and how many
---- bytes it took (0 where it is not whole yet), as a parsed value
-fn _words_of[have]
+fn _no_words[]
+    return slice[['x'], 0, 0]
+
+--- a request's header line — `*3`, `$5` — its mark, what follows it, and
+--- where the line ends: -1 where it has not arrived whole, -2 where it is
+--- longer than any
+struct Header [mark, said, until]
+
+fn _header_at[have, at]
+    cut = slice[have, at, min[len[have], at + 64]]
+    nl = find[cut, sys.bytes['\r\n']]
+    if nl lt 0
+        if len[cut] eq 64
+            return Header['', '', -2]
+        return Header['', '', -1]
+    said = sys.text[slice[cut, 0, nl], '?']
+    if len[said] eq 0
+        return Header['', '', at + nl + 2]
+    return Header[slice[said, 0, 1], slice[said, 1, len[said]], at + nl + 2]
+
+--- a header's count: digits alone, -1 for another (a word of `$-5` bytes
+--- had been cut from before its own start, which stopped the door)
+fn _count_said[said]
+    if len[said] eq 0 or len[said] gt 10
+        return -1
+    for d in split[said, '']
+        if d lt '0' or d gt '9'
+            return -1
+    return int[said]
+
+--- the first request in the bytes a connection holds, from a position: an
+--- array of bulk strings, or an inline command (`PING`), one line of
+--- words. Redis's own bounds: 64 KB an inline command, 1,048,576 words,
+--- 512 MB a word
+fn _asked[have, begin]
     n = len[have]
-    nothing_yet = '{"taken": 0, "words": []}'
-    if n eq 0
-        return json[nothing_yet]
-    lead = sys.text[slice[have, 0, 1], '?']
-    nl = sys.bytes['\r\n']
-    if lead ne '*'
-        --- an inline command: one line of words
-        at = find[have, nl]
-        if at lt 0
-            return json[nothing_yet]
-        cmd_line = sys.text[slice[have, 0, at], '?']
-        inline_words = split[trim[cmd_line], ' ']
-        taken = at + 2
-        packed = encode[inline_words]
-        return json['{"taken": `taken`, "words": `packed`}']
-    at = find[have, nl]
-    if at lt 0
-        return json[nothing_yet]
-    count = int[sys.text[slice[have, 1, at], '?']]
-    if not count.ok
-        return error['a request begins with its word count', 'redis']
-    total = count + 0
-    pos = at + 2
-    words = []
-    for i in range[total]
-        rest = slice[have, pos, n]
-        dollar = find[rest, nl]
-        if dollar lt 0
-            return json[nothing_yet]
-        sz = int[sys.text[slice[rest, 1, dollar], '?']]
-        if not sz.ok
-            return error['a word begins with its size', 'redis']
-        wlen = sz + 0
-        begin = pos + dollar + 2
-        if begin + wlen + 2 gt n
-            return json[nothing_yet]
-        words = push[words, sys.text[slice[have, begin, begin + wlen], '?']]
-        pos = begin + wlen + 2
-    taken = pos
-    packed = encode[words]
-    return json['{"taken": `taken`, "words": `packed`}']
+    none = _no_words[]
+    if begin gte n
+        return Asked[0, begin, none, '']
+    if byte[have, begin] ne 42
+        cut = slice[have, begin, min[n, begin + 65538]]
+        nl = find[cut, sys.bytes['\n']]
+        if nl lt 0
+            if len[cut] eq 65538
+                return Asked[2, n, none, 'Protocol error: too big inline request']
+            return Asked[0, begin, none, '']
+        typed = trim[sys.text[slice[cut, 0, nl], '?']]
+        inline_words = _no_words[]
+        for w in split[typed, ' ']
+            if len[w] gt 0
+                inline_words = push[inline_words, w]
+        return Asked[1, begin + nl + 1, inline_words, '']
+    lead = _header_at[have, begin]
+    if lead.until eq -1
+        return Asked[0, begin, none, '']
+    if lead.until gt 0 and lead.said eq '-1'
+        return Asked[1, lead.until, none, '']
+    total = _count_said[lead.said]
+    if lead.until lt 0 or total lt 0 or total gt 1048576
+        return Asked[2, n, none, 'Protocol error: invalid multibulk length']
+    at = lead.until
+    froms = []
+    tos = []
+    while len[froms] lt total
+        h = _header_at[have, at]
+        if h.until eq -1
+            return Asked[0, begin, none, '']
+        if h.until lt 0 or h.mark ne '$'
+            return Asked[2, n, none, 'Protocol error: expected \'$\', a word\'s size']
+        size = _count_said[h.said]
+        if size lt 0 or size gt 536870912
+            return Asked[2, n, none, 'Protocol error: invalid bulk length']
+        if h.until + size + 2 gt n
+            return Asked[0, begin, none, '']
+        froms = push[froms, h.until]
+        tos = push[tos, h.until + size]
+        at = h.until + size + 2
+    words = _no_words[]
+    for i in range[len[froms]]
+        w = sys.text[slice[have, froms[i], tos[i]]]
+        if not w.ok
+            return Asked[1, at, none, 'a key and a value are UTF-8 text here, and word `i + 1` of the request is not']
+        words = push[words, w]
+    return Asked[1, at, words, '']
+
+--- whether the door's root holds the key-value log yet
+fn _any_keys[root]
+    return exists['`root`/_kv/manifest']
 
 --- the key-value log's row for a key, as the image holds it; none for
---- a key never set or deleted
+--- a key never set or deleted, an error value where the log cannot be
+--- read (it had been answered as a key never set, and INCR began at 1)
 fn _row[root, key]
-    dir = '`root`/_kv'
-    if not exists[dir]
+    if not _any_keys[root]
         return frame.new[]
-    row = magpie.latest[dir, equal = [key]]
+    row = magpie.latest['`root`/_kv', equal = [key]]
     if not row.ok
-        return frame.new[]
+        return error[row.reason, 'redis']
     if len[row] eq 0
-        return row
+        return frame.new[]
     if row.dead[0]
         return frame.new[]
     return row
 
+--- the rows of the keys that are set
+fn _live[root]
+    if not _any_keys[root]
+        return frame.new[]
+    table = magpie.latest['`root`/_kv']
+    if not table.ok
+        return error[table.reason, 'redis']
+    if len[table] eq 0
+        return frame.new[]
+    return table[table.dead eq false]
+
 --- a key set to a value, or deleted
 fn _set[root, key, value, dead]
-    dir = '`root`/_kv'
-    return magpie.put[dir, frame.new[key = [key], value = [value], dead = [dead]], by = ['key']]
+    return _set_all[root, [key], [value], dead]
+
+--- several keys set in one write, so a reader sees all of them or none
+fn _set_all[root, names, new_values, dead]
+    flags = []
+    for k in names
+        flags = push[flags, dead]
+    return magpie.put['`root`/_kv', frame.new[key = names, value = new_values, dead = flags], by = ['key']]
 
 --- whether the words from a position pair up (field value field value …)
 fn _paired[n, lo_pos]
-    i = lo_pos
-    while i + 1 lt n
+    return n gt lo_pos and (n - lo_pos) % 2 eq 0
+
+--- SET key value [NX | XX] [GET] [KEEPTTL]. A time to live is refused: a
+--- key here does not expire, and one set to (`EX 60`) had stayed for good
+fn _set_asked[root, words]
+    only_new = false
+    only_there = false
+    old_back = false
+    for option in slice[words, 3, len[words]]
+        said = upper[option]
+        if said eq 'NX'
+            only_new = true
+        if said eq 'XX'
+            only_there = true
+        if said eq 'GET'
+            old_back = true
+        if said not in ['NX', 'XX', 'GET', 'KEEPTTL']
+            return _err['SET takes NX, XX, GET and KEEPTTL here, not `option`: a key does not expire']
+    if only_new and only_there
+        return _err['syntax error']
+    before = _nil[]
+    if only_new or only_there or old_back
+        row = _row[root, words[1]]
+        if not row.ok
+            return _err[row.reason]
+        there = len[row] gt 0
+        if there and old_back
+            before = _bulk[str[row.value[0]]]
+        if (only_new and there) or (only_there and not there)
+            return before
+    written = _set[root, words[1], words[2], false]
+    if not written.ok
+        return _err[written.reason]
+    if old_back
+        return before
+    return _simple['OK']
+
+--- INCR key, INCRBY key by: an int of 64 bits, as Redis's is
+fn _bumped[root, key, by]
+    row = _row[root, key]
+    if not row.ok
+        return _err[row.reason]
+    current = 0
+    if len[row] gt 0
+        held = int[str[row.value[0]]]
+        if not held.ok
+            return _err['value is not an integer or out of range']
+        current = held + 0
+    total = current + by
+    if total gt 9223372036854775807 or total lt 0 - 9223372036854775807 - 1
+        return _err['increment or decrement would overflow']
+    written = _set[root, key, '`total`', false]
+    if not written.ok
+        return _err[written.reason]
+    return _int[total]
+
+--- a pattern of KEYS, cut into its pieces: `*` any run, `?` any one, `=c`
+--- the letter itself, `[…` and `^…` one of a set's letters and one of none
+--- of them, each range of a set (`a-c`) its two bounds
+fn _pattern[glob]
+    letters = split[glob, '']
+    n = len[letters]
+    pieces = _no_words[]
+    i = 0
+    while i lt n
+        c = letters[i]
+        piece = '=`c`'
+        if c eq '*' or c eq '?'
+            piece = c
+        if c eq '\\' and i + 1 lt n
+            i = i + 1
+            escaped = letters[i]
+            piece = '=`escaped`'
+        if c eq '['
+            kind = '['
+            i = i + 1
+            if i lt n and letters[i] eq '^'
+                kind = '^'
+                i = i + 1
+            bounds = ''
+            while i lt n and letters[i] ne ']'
+                if letters[i] eq '\\' and i + 1 lt n
+                    i = i + 1
+                low = letters[i]
+                high = low
+                if i + 2 lt n and letters[i + 1] eq '-' and letters[i + 2] ne ']'
+                    high = letters[i + 2]
+                    i = i + 2
+                bounds = '`bounds``low``high`'
+                i = i + 1
+            piece = '`kind``bounds`'
+        pieces = push[pieces, piece]
+        i = i + 1
+    return pieces
+
+--- whether one letter is what one piece of a pattern takes
+fn _takes[piece, c]
+    if piece eq '?'
+        return true
+    kind = slice[piece, 0, 1]
+    if kind eq '='
+        return piece eq '=`c`'
+    bounds = split[slice[piece, 1, len[piece]], '']
+    within = false
+    i = 0
+    while i + 1 lt len[bounds]
+        if (c gte bounds[i] and c lte bounds[i + 1]) or (c lte bounds[i] and c gte bounds[i + 1])
+            within = true
         i = i + 2
-    return i eq n
+    if kind eq '^'
+        return not within
+    return within
+
+--- whether a key is what a pattern takes, the whole of it: the last `*`
+--- met is gone back to where the pieces after it fail
+fn _matches[pieces, key]
+    letters = split[key, '']
+    n = len[letters]
+    m = len[pieces]
+    i = 0
+    j = 0
+    star = -1
+    held = 0
+    while i lt n
+        if j lt m and pieces[j] eq '*'
+            star = j
+            held = i
+            j = j + 1
+        else
+            if j lt m and _takes[pieces[j], letters[i]]
+                i = i + 1
+                j = j + 1
+            else
+                if star lt 0
+                    return false
+                held = held + 1
+                i = held
+                j = star + 1
+    while j lt m and pieces[j] eq '*'
+        j = j + 1
+    return j eq m
+
+--- a stream's directory: its name is one directory's under the root (it
+--- had been a path as the client wrote it, `../store`), and not one the
+--- doors keep their own rows in
+fn _stream_dir[root, name]
+    if not doors.plain[name] or name in ['_kv', '_offsets', '_groups']
+        return error['\'`name`\' names no stream: a stream is named by one directory\'s name', 'redis']
+    return '`root`/`name`'
+
+--- XADD stream * field value [field value …]: the entry a row of its
+--- fields as a JSON list, its id its position
+fn _added[root, words]
+    n = len[words]
+    dir = _stream_dir[root, words[1]]
+    if not dir.ok
+        return _err[dir.reason]
+    if upper[words[2]] in ['NOMKSTREAM', 'MAXLEN', 'MINID', 'LIMIT', 'KEEPREF', 'DELREF', 'ACKED']
+        return _err['XADD takes no `words[2]` here: a stream is a log, and keeps every entry']
+    if words[2] ne '*'
+        return _err['XADD takes * for an entry\'s id: the log gives each its own, its position']
+    if not _paired[n, 3]
+        return _err['wrong number of arguments for XADD']
+    attrs = slice[words, 3, n]
+    at = magpie.put[dir, frame.new[entry = [encode[attrs]]]]
+    if not at.ok
+        return _err[at.reason]
+    return _bulk['`at`-1']
+
+--- an id's two numbers, the second -1 where the id gives none; the first
+--- -1 for what is no id
+struct Id [first, second]
+
+fn _id_of[given]
+    pieces = split[given, '-']
+    if len[pieces] gt 2
+        return Id[-1, -1]
+    first = _digits[pieces[0]]
+    if len[pieces] eq 1
+        return Id[first, -1]
+    second = _digits[pieces[1]]
+    if second lt 0
+        return Id[-1, -1]
+    return Id[first, second]
+
+--- digits as an int, -1 for what is none
+fn _digits[said]
+    if len[said] eq 0 or len[said] gt 20
+        return -1
+    for d in split[said, '']
+        if d lt '0' or d gt '9'
+            return -1
+    return int[said]
+
+--- the first position whose id (`<position>-1`) is past an id, -1 for
+--- what is no id
+fn _past[given]
+    id = _id_of[given]
+    if id.first lt 0
+        return -1
+    if id.second lt 1
+        return id.first
+    return id.first + 1
+
+--- the first position XRANGE's start takes, -1 for what is no id: `-` the
+--- first, `(` before an id leaves the id itself out
+fn _range_from[given]
+    if given eq '-'
+        return 0
+    if starts[given, '(']
+        return _past[slice[given, 1, len[given]]]
+    id = _id_of[given]
+    if id.first lt 0
+        return -1
+    if id.second lte 1
+        return id.first
+    return id.first + 1
+
+--- the position after the last XRANGE's end takes, -1 for what is no id:
+--- `+` the last, an id with no second number every entry of its first
+fn _range_to[given, end_pos]
+    if given eq '+'
+        return end_pos + 1
+    open_ended = starts[given, '(']
+    said = given
+    if open_ended
+        said = slice[given, 1, len[given]]
+    id = _id_of[said]
+    if id.first lt 0
+        return -1
+    least = 1
+    if open_ended
+        least = 2
+    if id.second lt 0 or id.second gte least
+        return id.first + 1
+    return id.first
+
+--- the entries of a stream from a position up to another (not taken), at
+--- most `most` of them (every one for -1), each its id and its fields, as
+--- RESP arrays; an error value where the log is no stream's
+fn _entries[dir, lo_pos, stop_pos, most]
+    parts = []
+    from = lo_pos
+    while from lt stop_pos and (most lt 0 or len[parts] lt most)
+        --- (as many positions as are wanted at a time: a log's positions
+        --- may have gaps, which a later turn makes up for)
+        upto = stop_pos - 1
+        if most gte 0
+            upto = min[upto, from + max[most - len[parts], 256] - 1]
+        rows = magpie.since[dir, from, upto, []]
+        if not rows.ok
+            return error[rows.reason, 'redis']
+        if len[rows] gt 0
+            if 'entry' not in rows.columns
+                return error['the log at \'`dir`\' is no stream: it holds no column \'entry\'', 'redis']
+            for i in range[len[rows]]
+                if most lt 0 or len[parts] lt most
+                    attrs = json[str[rows.entry[i]]]
+                    if not attrs.ok
+                        return error['the log at \'`dir`\' is no stream: its entry at `rows._pos[i]` is no list of fields', 'redis']
+                    flat = []
+                    for a in attrs
+                        flat = push[flat, _bulk[str[a]]]
+                    id = '`rows._pos[i]`-1'
+                    parts = push[parts, _array[[_bulk[id], _array[flat]]]]
+        from = upto + 1
+    return parts
+
+--- the position after a stream's last entry, 0 for one never added to
+fn _end_of[dir]
+    if not exists[dir]
+        return 0
+    last = magpie.head[dir]
+    if not last.ok
+        return error[last.reason, 'redis']
+    return last + 1
+
+--- XRANGE stream start end [COUNT n]
+fn _ranged[root, words]
+    n = len[words]
+    dir = _stream_dir[root, words[1]]
+    if not dir.ok
+        return _err[dir.reason]
+    most = -1
+    if n eq 6 and upper[words[4]] eq 'COUNT'
+        most = _digits[words[5]]
+        if most lt 0
+            return _err['value is not an integer or out of range']
+    if n ne 4 and (n ne 6 or upper[words[4]] ne 'COUNT')
+        return _err['syntax error']
+    end_pos = _end_of[dir]
+    if not end_pos.ok
+        return _err[end_pos.reason]
+    lo_pos = _range_from[words[2]]
+    stop_pos = _range_to[words[3], end_pos - 1]
+    if lo_pos lt 0 or stop_pos lt 0
+        return _err['Invalid stream ID specified as stream command argument']
+    found = _entries[dir, lo_pos, min[stop_pos, end_pos + 0], most]
+    if not found.ok
+        return _err[found.reason]
+    return _array[found]
+
+--- XREAD [COUNT n] STREAMS stream … id …: the entries past each stream's
+--- id. A read that is to wait (`BLOCK`) is refused: the door has one loop,
+--- and one answered at once is asked again at once, for ever
+fn _read_streams[root, words]
+    n = len[words]
+    most = -1
+    at = 1
+    while at lt n and upper[words[at]] ne 'STREAMS'
+        option = upper[words[at]]
+        if option eq 'BLOCK'
+            return _err['XREAD takes no BLOCK here: a client asks again for what came since']
+        if option ne 'COUNT' or at + 1 gte n
+            return _err['syntax error']
+        given = _digits[words[at + 1]]
+        if given lt 0
+            return _err['value is not an integer or out of range']
+        if given gt 0
+            most = given
+        at = at + 2
+    named = n - at - 1
+    if named lt 2 or named % 2 ne 0
+        return _err['Unbalanced XREAD list of streams: for each stream key an ID or $ must be specified.']
+    half = int[named / 2]
+    out = []
+    for i in range[half]
+        label = words[at + 1 + i]
+        id = words[at + 1 + half + i]
+        dir = _stream_dir[root, label]
+        if not dir.ok
+            return _err[dir.reason]
+        end_pos = _end_of[dir]
+        if not end_pos.ok
+            return _err[end_pos.reason]
+        lo_pos = end_pos + 0
+        if id ne '$'
+            lo_pos = _past[id]
+            if lo_pos lt 0
+                return _err['Invalid stream ID specified as stream command argument']
+        found = _entries[dir, lo_pos, end_pos + 0, most]
+        if not found.ok
+            return _err[found.reason]
+        if len[found] gt 0
+            out = push[out, _array[[_bulk[label], _array[found]]]]
+    if len[out] eq 0
+        return _nil[]
+    return _array[out]
 
 --- the reply to one request
 fn _answer[root, words]
-    if len[words] eq 0
-        return _err['nothing_yet request']
-    command = upper[words[0]]
     n = len[words]
+    if n eq 0
+        return _err['no command']
+    command = upper[words[0]]
     if command eq 'PING'
         if n gt 1
             return _bulk[words[1]]
@@ -156,28 +545,34 @@ fn _answer[root, words]
     if command eq 'ECHO' and n eq 2
         return _bulk[words[1]]
     if command eq 'SET' and n gte 3
-        written = _set[root, words[1], words[2], false]
-        if not written.ok
-            return _err[written.reason]
-        return _simple['OK']
+        return _set_asked[root, words]
     if command eq 'GET' and n eq 2
         row = _row[root, words[1]]
+        if not row.ok
+            return _err[row.reason]
         if len[row] eq 0
             return _nil[]
         return _bulk[str[row.value[0]]]
     if command eq 'EXISTS' and n gte 2
         found = 0
         for i in range[1, n]
-            if len[_row[root, words[i]]] gt 0
+            row = _row[root, words[i]]
+            if not row.ok
+                return _err[row.reason]
+            if len[row] gt 0
                 found = found + 1
         return _int[found]
     if command eq 'DEL' and n gte 2
         gone = 0
         for i in range[1, n]
-            if len[_row[root, words[i]]] gt 0
+            row = _row[root, words[i]]
+            if not row.ok
+                return _err[row.reason]
+            if len[row] gt 0
                 written = _set[root, words[i], '', true]
-                if written.ok
-                    gone = gone + 1
+                if not written.ok
+                    return _err[written.reason]
+                gone = gone + 1
         return _int[gone]
     if (command eq 'INCR' and n eq 2) or (command eq 'INCRBY' and n eq 3)
         by = 1
@@ -186,22 +581,13 @@ fn _answer[root, words]
             if not delta.ok
                 return _err['value is not an integer or out of range']
             by = delta + 0
-        row = _row[root, words[1]]
-        current = 0
-        if len[row] gt 0
-            held = int[str[row.value[0]]]
-            if not held.ok
-                return _err['value is not an integer or out of range']
-            current = held + 0
-        bumped = current + by
-        written = _set[root, words[1], '`bumped`', false]
-        if not written.ok
-            return _err[written.reason]
-        return _int[bumped]
+        return _bumped[root, words[1], by]
     if command eq 'MGET' and n gte 2
         parts = []
         for i in range[1, n]
             row = _row[root, words[i]]
+            if not row.ok
+                return _err[row.reason]
             if len[row] eq 0
                 parts = push[parts, _nil[]]
             else
@@ -210,152 +596,135 @@ fn _answer[root, words]
     if command eq 'MSET' and n gte 3
         if not _paired[n, 1]
             return _err['wrong number of arguments for MSET']
+        names = _no_words[]
+        new_values = _no_words[]
         i = 1
         while i lt n
-            written = _set[root, words[i], words[i + 1], false]
-            if not written.ok
-                return _err[written.reason]
+            names = push[names, words[i]]
+            new_values = push[new_values, words[i + 1]]
             i = i + 2
+        written = _set_all[root, names, new_values, false]
+        if not written.ok
+            return _err[written.reason]
         return _simple['OK']
     if command eq 'KEYS' and n eq 2
-        dir = '`root`/_kv'
+        live = _live[root]
+        if not live.ok
+            return _err[live.reason]
+        pieces = _pattern[words[1]]
         parts = []
-        if exists[dir]
-            table = magpie.latest[dir]
-            if table.ok
-                live = table[table.dead eq false]
-                if live.ok
-                    for i in range[len[live]]
-                        if words[1] eq '*' or words[1] eq live.key[i]
-                            parts = push[parts, _bulk[str[live.key[i]]]]
+        for i in range[len[live]]
+            if _matches[pieces, str[live.key[i]]]
+                parts = push[parts, _bulk[str[live.key[i]]]]
         return _array[parts]
     if command eq 'DBSIZE' and n eq 1
-        dir = '`root`/_kv'
-        if not exists[dir]
-            return _int[0]
-        table = magpie.latest[dir]
-        if not table.ok
-            return _int[0]
-        live = table[table.dead eq false]
+        live = _live[root]
         if not live.ok
-            return _int[0]
+            return _err[live.reason]
         return _int[len[live]]
     if command eq 'XADD' and n gte 5
-        --- XADD stream * field value [field value …]: the entry a row of
-        --- its fields as a JSON list, its id the position
-        if not _paired[n, 3]
-            return _err['wrong number of arguments for XADD']
-        attrs = []
-        for i in range[3, n]
-            attrs = push[attrs, words[i]]
-        dir = '`root`/`words[1]`'
-        at = magpie.put[dir, frame.new[entry = [encode[attrs]]]]
-        if not at.ok
-            return _err[at.reason]
-        return _bulk['`at`-0']
+        return _added[root, words]
     if command eq 'XLEN' and n eq 2
-        dir = '`root`/`words[1]`'
-        if not exists[dir]
-            return _int[0]
-        return _int[magpie.head[dir] + 1]
-    if (command eq 'XRANGE' and n gte 4) or (command eq 'XREAD' and n gte 4)
-        return _stream_read[root, command, words]
+        dir = _stream_dir[root, words[1]]
+        if not dir.ok
+            return _err[dir.reason]
+        end_pos = _end_of[dir]
+        if not end_pos.ok
+            return _err[end_pos.reason]
+        return _int[end_pos]
+    if command eq 'XRANGE' and n gte 4
+        return _ranged[root, words]
+    if command eq 'XREAD' and n gte 4
+        return _read_streams[root, words]
     return _err['unknown command `words[0]`, or wrong number of arguments']
 
---- an entry's id read as a position: `-` is the start, `+` the end, `$`
---- past the end, `12-0` or `12` position 12
-fn _position[id, end_pos]
-    if id eq '-'
-        return 0
-    if id eq '+'
-        return end_pos
-    if id eq '$'
-        return end_pos + 1
-    pieces = split[id, '-']
-    n = int[pieces[0]]
-    if not n.ok
-        return -1
-    return n + 0
+--- the replies to the whole requests a connection holds, a thousand of
+--- them at most a turn, in one message: how many, and whether the
+--- connection is let go after them. (One request a turn had answered a
+--- client that sends many at once, a pipeline, one by one)
+struct Replied [data, count, last]
 
---- the entries of a stream lo_pos a position to a position, each its id
---- and its fields, as RESP arrays
-fn _entries[dir, lo_pos, upto]
-    rows = magpie.since[dir, lo_pos, upto, []]
+fn _replied[root, c]
+    got = doors.heard[c]
+    if not got.ok
+        return error[got.reason, 'redis']
+    have = got.data
     parts = []
-    if not rows.ok
-        return parts
-    for i in range[len[rows]]
-        attrs = json[str[rows.entry[i]]]
-        flat = []
-        for a in attrs
-            flat = push[flat, _bulk[str[a]]]
-        id = '`rows._pos[i]`-0'
-        parts = push[parts, _array[[_bulk[id], _array[flat]]]]
-    return parts
-
---- XRANGE stream start end [COUNT n]; XREAD [COUNT n] STREAMS stream id
---- (the entries past the id; a blocking read is not waited for)
-fn _stream_read[root, command, words]
-    n = len[words]
-    if command eq 'XRANGE'
-        dir = '`root`/`words[1]`'
-        if not exists[dir]
-            return _array[[]]
-        end_pos = magpie.head[dir]
-        lo_pos = _position[words[2], end_pos]
-        upto = _position[words[3], end_pos]
-        if lo_pos lt 0 or upto lt 0
-            return _err['invalid stream ID']
-        return _array[_entries[dir, lo_pos, upto]]
-    at = 1
-    while at lt n and upper[words[at]] ne 'STREAMS'
-        at = at + 1
-    if at + 2 gt n - 1
-        return _err['wrong number of arguments for XREAD']
-    label = words[at + 1]
-    dir = '`root`/`label`'
-    if not exists[dir]
-        return _nil[]
-    end_pos = magpie.head[dir]
-    lo_pos = _position[words[at + 2], end_pos]
-    if lo_pos lt 0
-        return _err['invalid stream ID']
-    entries = _entries[dir, lo_pos + 1, -1]
-    if len[entries] eq 0
-        return _nil[]
-    return _array[[_array[[_bulk[label], _array[entries]]]]]
+    parts = push[parts, sys.bytes['']]
+    at = 0
+    count = 0
+    last = false
+    while count lt 1000
+        r = _asked[have, at]
+        if r.state eq 0
+            last = got.closed
+            break
+        at = r.until
+        if len[r.why] gt 0
+            parts = push[parts, _err[r.why]]
+            count = count + 1
+            if r.state eq 2
+                last = true
+                break
+        else
+            --- (no words: an empty line, an empty array; passed over)
+            if len[r.words] gt 0
+                said = _answer[root, r.words]
+                if said.ok
+                    parts = push[parts, said]
+                else
+                    parts = push[parts, _err[said.reason]]
+                count = count + 1
+    unread[c, slice[have, at, len[have]]]
+    return Replied[concat[parts], count, last]
 
 --- `serve[root, port = 6379, host = '127.0.0.1', rounds = 0]`: the door
---- listens on the host's port and serves every connection lo_pos one loop
+--- listens on the host's port and serves every connection in one loop
 --- until `rounds` loops have run (forever with 0), answering how many
 --- requests it served; an error value of kind `'redis'` where the port
 --- cannot be bound. Answered: PING, ECHO, SET, GET, EXISTS, DEL, INCR,
 --- INCRBY, MGET, MSET, KEYS, DBSIZE, XADD, XLEN, XRANGE, XREAD
 fn serve[root, port = 6379, host = '127.0.0.1', rounds = 0]
     opened = mkdir[root]
+    if not opened.ok
+        return error[opened.reason, 'redis']
     l = sys.listen[host, port]
     if not l.ok
         return error[l.reason, 'redis']
     conns = []
     answered = 0
     turn = 0
+    quiet = 0
     while rounds eq 0 or turn lt rounds
         turn = turn + 1
-        arrived = accept[l, 0.005]
+        quiet = quiet + 1
+        wait = doors.patience[quiet]
+        if rounds gt 0
+            wait = 0.005
+        arrived = accept[l, wait]
         if arrived.ok
+            quiet = 0
             conns = push[conns, socket_of[arrived, address[arrived], sys.bytes['']]]
         kept = []
         for c in conns
-            words = _request[c]
-            if not words.ok
+            got = _replied[root, c]
+            if not got.ok
                 sys.close[stream_of[c]]
             else
-                if len[words] gt 0
-                    wire = _answer[root, words]
-                    sent = sys.send[stream_of[c], wire]
-                    answered = answered + 1
-                kept = push[kept, c]
+                gone = got.last
+                if len[got.data] gt 0
+                    quiet = 0
+                    answered = answered + got.count
+                    sent = sys.send[stream_of[c], got.data]
+                    if not sent.ok
+                        gone = true
+                if gone
+                    sys.close[stream_of[c]]
+                else
+                    kept = push[kept, c]
         conns = kept
+    for c in conns
+        sys.close[stream_of[c]]
     sys.close[l]
     return answered
 
@@ -379,15 +748,97 @@ test the_door_answers_the_commands[]
     assert[sys.text[_answer[root, ['GET', 'x']], '?'] eq '$-1\r\n']
     assert[sys.text[_answer[root, ['DBSIZE']], '?'] eq ':3\r\n']
     assert[sys.text[_answer[root, ['KEYS', 'y']], '?'] eq '*1\r\n$1\r\ny\r\n']
-    assert[sys.text[_answer[root, ['XADD', 's', '*', 'f', 'v', 'g', 'w']], '?'] eq '$3\r\n0-0\r\n']
-    assert[sys.text[_answer[root, ['XADD', 's', '*', 'f', 'v2']], '?'] eq '$3\r\n1-0\r\n']
+    assert[sys.text[_answer[root, ['XADD', 's', '*', 'f', 'v', 'g', 'w']], '?'] eq '$3\r\n0-1\r\n']
+    assert[sys.text[_answer[root, ['XADD', 's', '*', 'f', 'v2']], '?'] eq '$3\r\n1-1\r\n']
     assert[sys.text[_answer[root, ['XLEN', 's']], '?'] eq ':2\r\n']
-    assert[sys.text[_answer[root, ['XRANGE', 's', '-', '+']], '?'] eq '*2\r\n*2\r\n$3\r\n0-0\r\n*4\r\n$1\r\nf\r\n$1\r\nv\r\n$1\r\ng\r\n$1\r\nw\r\n*2\r\n$3\r\n1-0\r\n*2\r\n$1\r\nf\r\n$2\r\nv2\r\n']
-    assert[sys.text[_answer[root, ['XREAD', 'COUNT', '10', 'STREAMS', 's', '0']], '?'] eq '*1\r\n*2\r\n$1\r\ns\r\n*1\r\n*2\r\n$3\r\n1-0\r\n*2\r\n$1\r\nf\r\n$2\r\nv2\r\n']
-    assert[sys.text[_answer[root, ['XREAD', 'STREAMS', 's', '1']], '?'] eq '$-1\r\n']
+    assert[sys.text[_answer[root, ['XRANGE', 's', '-', '+']], '?'] eq '*2\r\n*2\r\n$3\r\n0-1\r\n*4\r\n$1\r\nf\r\n$1\r\nv\r\n$1\r\ng\r\n$1\r\nw\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$2\r\nv2\r\n']
+    assert[sys.text[_answer[root, ['XREAD', 'COUNT', '10', 'STREAMS', 's', '0-1']], '?'] eq '*1\r\n*2\r\n$1\r\ns\r\n*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$2\r\nv2\r\n']
+    assert[sys.text[_answer[root, ['XREAD', 'STREAMS', 's', '1-1']], '?'] eq '$-1\r\n']
     assert[sys.text[_answer[root, ['NOPE']], '?'] eq '-ERR unknown command NOPE, or wrong number of arguments\r\n']
-    parsed = _words_of[sys.bytes['*2\r\n$3\r\nGET\r\n$1\r\na\r\n']]
-    assert[int[parsed.taken] eq 20]
-    assert[int[_words_of[sys.bytes['*2\r\n$3\r\nGET\r\n$1\r\n']].taken] eq 0]
-    assert[int[_words_of[sys.bytes['PING\r\n']].taken] eq 6]
     gone = rm[root]
+
+--- a request is read where it has arrived whole; a size that is none is
+--- refused (it had stopped the door), and so is a word that is no UTF-8
+--- (it had been set with `?` for its bytes)
+test a_request_is_read_from_the_bytes_held[]
+    whole = _asked[sys.bytes['*2\r\n$3\r\nGET\r\n$1\r\na\r\n'], 0]
+    assert[whole.state eq 1 and whole.until eq 20 and whole.words eq ['GET', 'a']]
+    assert[_asked[sys.bytes['*2\r\n$3\r\nGET\r\n$1\r\n'], 0].state eq 0]
+    assert[_asked[sys.bytes['*2\r\n$3\r\nGET'], 0].state eq 0]
+    inline = _asked[sys.bytes['PING  hi\r\nPING\r\n'], 0]
+    assert[inline.until eq 10 and inline.words eq ['PING', 'hi']]
+    assert[_asked[sys.bytes['PING  hi\r\nPING\r\n'], 10].until eq 16]
+    assert[len[_asked[sys.bytes['\r\n'], 0].words] eq 0 and len[_asked[sys.bytes['*0\r\n'], 0].words] eq 0 and _asked[sys.bytes['*-1\r\n'], 0].state eq 1]
+    for bad in ['*1\r\n$-5\r\n', '*1\r\n$\r\n', '*x\r\n', '*1\r\nGET\r\n', '*99999999999\r\n', '*1\r\n$600000000\r\n']
+        assert[_asked[sys.bytes[bad], 0].state eq 2]
+    odd = concat[[sys.bytes['*1\r\n$1\r\n'], push[sys.bytes[0], 255], sys.bytes['\r\n']]]
+    refused = _asked[odd, 0]
+    assert[refused.state eq 1 and refused.until eq len[odd] and starts[refused.why, 'a key and a value are UTF-8 text']]
+
+--- what SET is asked besides is kept to, or refused: NX had overwritten,
+--- EX had been dropped
+test a_set_keeps_to_its_options[]
+    root = 'redis-test-set'
+    gone = rm[root]
+    assert[sys.text[_answer[root, ['SET', 'a', '1', 'NX']], '?'] eq '+OK\r\n']
+    assert[sys.text[_answer[root, ['SET', 'a', '2', 'nx']], '?'] eq '$-1\r\n']
+    assert[sys.text[_answer[root, ['SET', 'b', '2', 'XX']], '?'] eq '$-1\r\n']
+    assert[sys.text[_answer[root, ['SET', 'a', '3', 'XX', 'GET']], '?'] eq '$1\r\n1\r\n']
+    assert[starts[sys.text[_answer[root, ['SET', 'a', '4', 'EX', '60']], '?'], '-ERR SET takes NX, XX, GET']]
+    assert[sys.text[_answer[root, ['MGET', 'a', 'b']], '?'] eq '*2\r\n$1\r\n3\r\n$-1\r\n']
+    assert[sys.text[_answer[root, ['MSET', 'a', '5', 'c', '6', 'a', '7']], '?'] eq '+OK\r\n']
+    assert[sys.text[_answer[root, ['MGET', 'a', 'c']], '?'] eq '*2\r\n$1\r\n7\r\n$1\r\n6\r\n']
+    big = '9223372036854775807'
+    kept = _answer[root, ['SET', 'n', big]]
+    assert[sys.text[_answer[root, ['INCR', 'n']], '?'] eq '-ERR increment or decrement would overflow\r\n']
+    assert[sys.text[_answer[root, ['GET', 'n']], '?'] eq '$19\r\n9223372036854775807\r\n']
+    gone = rm[root]
+
+--- KEYS takes Redis's patterns (any but `*` and a whole name had found nothing)
+test keys_are_found_by_pattern[]
+    for ok in [['*', ''], ['*', 'abc'], ['a*', 'abc'], ['*c', 'abc'], ['a*c*', 'abcabd'], ['a?c', 'abc'], ['h[ae]llo', 'hallo'], ['h[^e]llo', 'hallo'], ['h[a-c]llo', 'hbllo'], ['a\\*', 'a*'], ['abc', 'abc'], ['a**c', 'ac']]
+        assert[_matches[_pattern[ok[0]], ok[1]]]
+    for no in [['', 'a'], ['a', ''], ['a*', 'ba'], ['a?c', 'ac'], ['h[^a]llo', 'hallo'], ['h[a-c]llo', 'hdllo'], ['a\\*', 'ab'], ['abc', 'abcd'], ['a*c', 'acb']]
+        assert[not _matches[_pattern[no[0]], no[1]]]
+
+--- a stream's reads by id: `0` is before the first entry, as every client
+--- that reads a stream from its start asks, COUNT is kept to, several
+--- streams are read at once; and its name is one directory's
+test a_stream_is_read_from_its_start[]
+    root = 'redis-test-stream'
+    gone = rm[root]
+    for i in range[5]
+        added = _answer[root, ['XADD', 's', '*', 'n', '`i`']]
+    other = _answer[root, ['XADD', 't', '*', 'n', 'x']]
+    assert[_first_line[_answer[root, ['XRANGE', 's', '-', '+']]] eq '*5']
+    assert[_first_line[_answer[root, ['XRANGE', 's', '-', '+', 'COUNT', '2']]] eq '*2']
+    assert[_first_line[_answer[root, ['XRANGE', 's', '1', '3']]] eq '*3']
+    assert[_first_line[_answer[root, ['XRANGE', 's', '(1-1', '(3-1']]] eq '*1']
+    assert[_first_line[_answer[root, ['XRANGE', 's', '(4-1', '+']]] eq '*0']
+    assert[starts[sys.text[_answer[root, ['XRANGE', 's', 'x', '+']], '?'], '-ERR Invalid stream ID']]
+    all_of = sys.text[_answer[root, ['XREAD', 'STREAMS', 's', '0']], '?']
+    assert['0-1' in all_of and '4-1' in all_of]
+    assert[sys.text[_answer[root, ['XREAD', 'STREAMS', 's', '0-0']], '?'] eq all_of]
+    some = sys.text[_answer[root, ['XREAD', 'COUNT', '2', 'STREAMS', 's', '1-1']], '?']
+    assert['1-1' not in some and '2-1' in some and '3-1' in some and '4-1' not in some]
+    two = sys.text[_answer[root, ['XREAD', 'STREAMS', 's', 't', '3-1', '0']], '?']
+    assert[starts[two, '*2\r\n'] and '4-1' in two and '3-1' not in two and '0-1' in two]
+    assert[_first_line[_answer[root, ['XREAD', 'STREAMS', 's', '$']]] eq '$-1']
+    assert[starts[sys.text[_answer[root, ['XREAD', 'STREAMS', 's', 't', '0']], '?'], '-ERR Unbalanced']]
+    assert[starts[sys.text[_answer[root, ['XREAD', 'BLOCK', '10', 'STREAMS', 's', '1-1']], '?'], '-ERR XREAD takes no BLOCK']]
+    --- what a log cannot keep is refused: it had been stored as fields
+    assert[starts[sys.text[_answer[root, ['XADD', 's', 'MAXLEN', '10', '*', 'n', '9']], '?'], '-ERR XADD takes no MAXLEN']]
+    assert[starts[sys.text[_answer[root, ['XADD', 's', '5-1', 'n', '9']], '?'], '-ERR XADD takes *']]
+    assert[sys.text[_answer[root, ['XLEN', 's']], '?'] eq ':5\r\n']
+    for name in ['', '..', '../up', 'a/b', '_kv']
+        assert[starts[sys.text[_answer[root, ['XADD', name, '*', 'n', '1']], '?'], '-ERR'] and starts[sys.text[_answer[root, ['XLEN', name]], '?'], '-ERR']]
+    assert[not exists['up'] and not exists['redis-test-stream/a']]
+    --- a log that is no stream's is no stream, and no reason to stop
+    kept = magpie.batch['`root`/plain', frame.new[qty = [1]]]
+    assert[starts[sys.text[_answer[root, ['XRANGE', 'plain', '-', '+']], '?'], '-ERR the log at']]
+    --- an error's reply is one line
+    assert[sys.text[_answer[root, ['A\r\n+OK']], '?'] eq '-ERR unknown command A  +OK, or wrong number of arguments\r\n']
+    gone = rm[root]
+
+fn _first_line[wire]
+    return split[sys.text[wire, '?'], '\r\n'][0]
