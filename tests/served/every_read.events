@@ -11,6 +11,7 @@
   {"expect": "summary: [4], [2]"},
   {"expect": "files of the log: 1"},
   {"expect": "figures: [2], [1]"},
+  {"expect": "as written: true"},
   {"expect": "nodes: ['ann', 'bo']"},
   {"expect": "edges: ['bo']"},
   {"expect": "neighbors: ['bo']"},
@@ -40,6 +41,7 @@
   {"expect": "as of: ['pear', 'plum']"},
   {"expect": "files of the log: 2"},
   {"expect": "figures: [4], [3]"},
+  {"expect": "as written: true"},
   {"expect": "nodes: ['ann', 'bo', 'cy']"},
   {"expect": "edges: ['bo', 'cy']"},
   {"expect": "neighbors: ['bo']"},
@@ -68,5 +70,6 @@
   {"expect": "summary: [7.5], [3]"},
   {"expect": "files of the log: 1"},
   {"expect": "figures: [3], [3]"},
+  {"expect": "as written: true"},
   {"expect": "settled: 3, 2 rows after 1"}
 ]

@@ -37,9 +37,10 @@ struct Loaded [s, rows]
 --- a segment the merge wrote: its name, its positions, its rows, its bytes
 struct Written [name, first, last, rows, bytes]
 
---- the segment being written, but for its bytes: each column's block, the
---- groups' row counts, its positions, its rows, and whether one is open
-struct Seg [blocks, groups, first, last, rows, open]
+--- the segment being written, but for its bytes: each column's block and
+--- its parts' checksums, the groups' row counts, its positions, its rows,
+--- and whether one is open
+struct Seg [blocks, sums, groups, first, last, rows, open]
 
 --- what a merge answers: the segments written, the last counter taken,
 --- the most rows it held at once
@@ -252,7 +253,9 @@ fn merge_into[dir, paths, keyed, texts, narrow, stems, every, taken, group_limit
     shapes = []
     labels = slice[['x'], 0, 0]
     for p in paths
-        r = fileformat.opened[p]
+        --- (strictly: what a merge reads it writes with checksums of its
+        --- own, so a value that was damaged would be one that matches)
+        r = fileformat.opened[p, strict = true]
         if not r.ok
             return error[r.reason, 'magpie']
         --- (a column of vectors read for its width: a segment's groups hold
@@ -446,9 +449,11 @@ struct Grouped [data, seg]
 --- a segment with no group yet, for a file of `n` columns
 fn _no_segment[n]
     no_blocks = []
+    no_sums = []
     for c in range[n]
         no_blocks = push[no_blocks, sys.bytes[0]]
-    return Seg[no_blocks, [], 0, -1, 0, false]
+        no_sums = push[no_sums, sys.bytes[0]]
+    return Seg[no_blocks, no_sums, [], 0, -1, 0, false]
 
 --- the group of the parts, encoded to lie at `base` of the segment
 fn _grouped[parts, shape, narrowed, stems, seg, base]
@@ -474,16 +479,18 @@ fn _grouped[parts, shape, narrowed, stems, seg, base]
             hi = x
     entries = made.entries
     blocks = []
+    sums = []
     for c in range[len[seg.blocks]]
         blocks = push[blocks, concat[seg.blocks[c], entries[c]]]
+        sums = push[sums, concat[seg.sums[c], made.sums[c]]]
     if seg.open
         lo = min[lo, seg.first]
         hi = max[hi, seg.last]
-    return Grouped[made.data, Seg[blocks, push[seg.groups, rows], lo, hi, seg.rows + rows, true]]
+    return Grouped[made.data, Seg[blocks, sums, push[seg.groups, rows], lo, hi, seg.rows + rows, true]]
 
 --- what follows the segment's groups in its file
 fn _ending[seg, size, shape, keyed]
-    return fileformat.ending[size, seg.blocks, seg.groups, shape, seg.first, seg.last, keyed, [], []]
+    return fileformat.ending[size, seg.blocks, seg.sums, seg.groups, shape, seg.first, seg.last, keyed, [], []]
 
 --- the JSON of a bound, as the kernel writes it (serde_json's forms: an
 --- exponent with no plus sign)
@@ -746,12 +753,25 @@ fn _batch_frame[b, rows]
     return frame.new[id = ids, name = names, price = prices]
 
 --- a directory's files digested — each name and its bytes, in name
---- order: what a recorded answer is held to
+--- order: what a recorded answer is held to. The files are taken without
+--- their checksums, which the kernel knew nothing of, and the manifest
+--- with the sizes its segments have then
 fn _dir_digest[dir]
     out = sys.bytes[0]
+    sizes = map[]
     for name in sort[ls[dir]]
+        data = fileformat.unsummed[file['`dir`/`name`']]
+        sizes = set[sizes, name, len[data]]
+        if name eq 'manifest'
+            m = manifest.listed[dir]
+            segs = m.segments
+            plain = []
+            for s in segs.name
+                plain = push[plain, sizes[s]]
+            segs.bytes = ints_column[plain, sys.bytes[0]]
+            data = fileformat.unsummed[manifest.listed_bytes[manifest.with_segments[m, segs]]]
         out = concat[out, sys.bytes[name]]
-        out = concat[out, file['`dir`/`name`']]
+        out = concat[out, data]
     return slice[hash[out, 'sha256'], 0, 16]
 
 --- a short digest of bytes
@@ -944,8 +964,13 @@ test segments_are_the_kernels[]
     kept = file['`dir`/manifest']
     assert[same[manifest.listed_bytes[m], kept]]
     names = manifest.catalog_of[dir].name
-    --- (the kernel's manifest, recorded before it was deleted, 2026-10-28)
-    assert[_digest[kept] eq '845bd20c59fe45c8']
+    --- (the kernel's manifest, recorded before it was deleted, 2026-10-28,
+    --- which knew no checksums and gave the segment the size it has
+    --- without them)
+    segs = m.segments
+    segs.bytes = ints_column[push[[], len[fileformat.unsummed[file[folded]]]], sys.bytes[0]]
+    plain = fileformat.unsummed[manifest.listed_bytes[manifest.with_segments[m, segs]]]
+    assert[_digest[plain] eq '845bd20c59fe45c8']
     assert[names eq ['S000000000001.segment']]
 
 --- a range is every row's: a key with a text too long to be a bound has

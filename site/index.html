@@ -548,6 +548,8 @@ ul.plain li, ol.plain li { margin: 7px 0; }
 <li><b>Bloom filters.</b> After each chunk comes a filter over the group's distinct values: 8 bits and 6 hashes per value, about 2% false positives. It is left out past 65,536 distinct values, and for the position column, whose minimum and maximum already prune a range.</li>
 <li><b>Full-text postings.</b> Merged segments add, for each text column, a filter over its words and the postings described under full-text search.</li>
 </ul>
+<h4>How damage is noticed</h4>
+<p>Every chunk, filter, column block and footer carries a CRC-32 checksum. Merges, backups, restores and followers check every byte of a file before they pass it on, and stop at a damaged one by name, so a backup never replaces a good copy with a damaged file. An operation named <code>verify</code> checks a whole log and names each file that is damaged or missing. Ordinary reads check the footer and the column blocks, and leave the cells unchecked for speed.</p>
 <h4>Why not Parquet or Arrow</h4>
 <p>Parquet keeps one footer that describes every column chunk of every row group, and a reader parses it whole before reading any column; on a wide, long table that footer grows large. Magpie's footer holds one small entry per column, pointing at that column's block of per-group entries, so a reader of two columns out of a thousand reads the footer and two columns' blocks. Magpie's chunks also match how a Crow frame holds its columns, so writing and reading need no conversion through another in-memory format. Programs that need Arrow, Parquet, CSV or JSON load and save them through Crow's table library.</p>
 <p>The manifest uses the same format: a one-group file that lists the live segments and what the log declared, replaced atomically when a merge finishes.</p>
@@ -1366,7 +1368,7 @@ str  int    float
 <h4>HTTP: Magpie's operations over the network</h4>
 <p>The HTTP server exposes the operations a Crow program calls. A request's path names the log and the operation, the query string carries the arguments, and a POST body carries rows as JSON records:</p>
 <ul class="plain">
-<li><b>GET</b> for reads: <code>latest</code>, <code>lookup</code>, <code>since</code>, <code>scan</code>, <code>search</code>, <code>nearest</code>, <code>summary</code>, <code>head</code>, and the catalog (<code>batches</code>, <code>metrics</code>).</li>
+<li><b>GET</b> for reads: <code>latest</code>, <code>lookup</code>, <code>since</code>, <code>scan</code>, <code>search</code>, <code>nearest</code>, <code>summary</code>, <code>head</code>, the catalog (<code>batches</code>, <code>metrics</code>), and the check of a log's files (<code>verify</code>).</li>
 <li><b>POST with rows</b> for writes and joins: <code>put</code>, <code>batch</code>, <code>commit</code>, <code>prior</code>.</li>
 <li><b>POST with no body</b> for <code>merge</code> and <code>sync</code>.</li>
 </ul>

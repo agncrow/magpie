@@ -12,6 +12,7 @@
 --- names a log's files carry are here too: a batch `000000000017.batch`
 --- by its number, a segment `S000000000003.segment` by its counter.
 use sys
+use bits
 use frame
 use memory
 use fileformat
@@ -293,6 +294,37 @@ fn _gapped[numbers, segments]
             at = n + 1
     return false
 
+--- `missing[numbers, segments]`: the batch files that are not there though
+--- a later one is, and that no segment covers — removed by hand, or lost —
+--- each run of them by its first and its last name
+fn missing[numbers, segments]
+    k = len[segments]
+    ordered = sort[segments, 'number']
+    lows = ints_of[ordered.number, 0, k]
+    highs = ints_of[ordered.high, 0, k]
+    out = slice[['x'], 0, 0]
+    at = 0
+    i = 0
+    j = 0
+    while i lt len[numbers] or j lt k
+        low = 0
+        high = 0
+        if j lt k and (i gte len[numbers] or lows[j] lte numbers[i])
+            low = lows[j]
+            high = highs[j]
+            j = j + 1
+        else
+            low = numbers[i]
+            high = low
+            i = i + 1
+        if low eq at + 1
+            out = push[out, '\'`batch_named[at]`\' is missing']
+        if low gt at + 1
+            out = push[out, '\'`batch_named[at]`\' to \'`batch_named[low - 1]`\' are missing']
+        if high gte at
+            at = high + 1
+    return out
+
 --- `listed_at[dir, path]`: the manifest of the log at `dir` as the file at
 --- `path` holds it (its own, or one a follower was handed and has not
 --- placed yet)
@@ -411,6 +443,7 @@ fn listed_bytes[m]
     cols = fileformat.columns_of[df, nothing]
     out = fileformat.magic[]
     blocks = []
+    sums = []
     groups = []
     n = len[df]
     if n gt 0
@@ -422,11 +455,13 @@ fn listed_bytes[m]
             return error[g.reason, 'magpie']
         out = concat[out, g.data]
         blocks = g.entries
+        sums = g.sums
         groups = push[groups, g.rows]
     else
         for c in cols.names
             blocks = push[blocks, sys.bytes[0]]
-    return fileformat.finish[out, blocks, groups, cols, 0, -1, m.keys, m.note_names, m.note_texts]
+            sums = push[sums, sys.bytes[0]]
+    return fileformat.finish[out, blocks, sums, groups, cols, 0, -1, m.keys, m.note_names, m.note_texts]
 
 --- `write_listed[dir, m]`: the manifest written — to a part of this
 --- process's own, flushed, moved over `manifest`, the directory flushed:
@@ -767,9 +802,9 @@ fn catalog_of[dir]
 fn _digest[b]
     return slice[hash[b, 'sha256'], 0, 16]
 
---- a manifest written here is the kernel's byte for byte and reads back
---- — keys, notes, the notes merged — and other keys are refused in the
---- kernel's words
+--- a manifest written here is the kernel's byte for byte, its checksums
+--- left out, and reads back — keys, notes, the notes merged — and other
+--- keys are refused in the kernel's words
 test a_manifest_is_the_kernels[]
     nothing = slice[['x'], 0, 0]
     dir = 'target/crow_manifest_b'
@@ -793,10 +828,10 @@ test a_manifest_is_the_kernels[]
     assert[same[listed_bytes[m], written]]
     --- (the kernel's manifests and words, recorded before it was deleted,
     --- 2026-10-28)
-    assert[_digest[written] eq '63550209c1d4c9b9']
+    assert[_digest[fileformat.unsummed[written]] eq '63550209c1d4c9b9']
     again = declare[dir, keyed, ['stem', 'time'], ['true', 'at']]
     second = file['`dir`/manifest']
-    assert[_digest[second] eq '98d9fa8fcdb504df']
+    assert[_digest[fileformat.unsummed[second]] eq '98d9fa8fcdb504df']
     assert[stems_of[listed[dir]]]
     wrong = declare[dir, ['id'], nothing, nothing]
     assert[not wrong.ok]
@@ -938,6 +973,13 @@ test a_look_finds_every_batch[]
     assert[look_at[dir, [batch_named[5]]].numbers eq [4, 5]]
     --- (one the merge that folded it had not removed yet)
     assert[not _gapped[[1, 4], two] and _gapped[[1, 5], two]]
+    --- what is missing, told by name: before the first file, between two,
+    --- and between two segments
+    assert[missing[[1, 4], two] eq nothing and missing[[1, 5], two] eq ['\'000000000004.batch\' is missing']]
+    assert[missing[[2, 9, 12], two] eq ['\'000000000004.batch\' to \'000000000008.batch\' are missing', '\'000000000010.batch\' to \'000000000011.batch\' are missing']]
+    apart = frame.new[name = [segment_named[2], segment_named[1]], level = [1, 1], number = [7, 1], high = [8, 3], first = [20, 0], last = [39, 19], rows = [20, 20], bytes = [9, 9], ranges = ['{}', '{}']]
+    assert[missing[_no_numbers[], apart] eq ['\'000000000000.batch\' is missing', '\'000000000004.batch\' to \'000000000006.batch\' are missing']]
+    assert[missing[_no_numbers[], _no_segments[]] eq nothing]
     gone_dir = rm[dir]
 
 --- a log whose manifest is gone says so, where its files tell that it had
@@ -1001,7 +1043,23 @@ test a_damaged_manifest_ends_no_program[]
     listed_two = frame.new[name = [segment_named[1], segment_named[2]], level = [1, 1], number = [0, 3], high = [2, 5], first = [0, 30], last = [29, 59], rows = [30, 28], bytes = [900, 880], ranges = ['{"id":[1,9]}', '{"id":[2,8]}']]
     placed = write_listed[dir, with_segments[m, listed_two]]
     path = '`dir`/manifest'
-    good = file[path]
+    summed = file[path]
+    --- every byte is held to a checksum but those the file begins with; one
+    --- of a filter, which no reader of a manifest looks at, is told by the
+    --- check of the file alone (`verify`)
+    for at in range[8, len[summed]]
+        kept = store[path, set[summed, at, bitxor[byte[summed, at], shift[1, at % 8]]]]
+        held = listed[dir]
+        why = ''
+        if held.ok
+            assert[held.segments.high eq [2, 5] and held.segments.rows eq [30, 28] and same_names[held.keys, ['id']]]
+            why = fileformat.damage[fileformat.opened_whole[path]]
+        else
+            why = held.reason
+        assert[starts[why, 'magpie: '] and '\'`path`\'' in why]
+    --- one from before the checksums
+    good = fileformat.unsummed[summed]
+    kept = store[path, good]
     held = listed[dir]
     assert[held.ok and len[held.segments] eq 2 and held.segments.high eq [2, 5]]
     refused = 0

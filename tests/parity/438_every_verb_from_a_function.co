@@ -8,8 +8,8 @@ use magpie, frame, sys
 use kg, features
 
 --- variables named as some of the package's functions name theirs: a
---- program is free to, and is answered the same (interpreted, a `t` had
---- stopped it at its first `commit`)
+--- program is free to, and is answered the same (with a `t`, a program
+--- that commits had been refused before its first line)
 t = 1
 n = 1
 f = 1
@@ -139,6 +139,12 @@ fn figures[dir]
     b = magpie.batches[dir]
     return '`len[m]` `m.rows[0]` `len[b] gt 0` `magpie.head[dir]`'
 
+fn as_written[dir]
+    v = magpie.verify[dir]
+    if not v.ok
+        return v.reason
+    return '`v.files eq magpie.metrics[dir].files` `v.summed eq v.files`'
+
 fn carried[dir, to, back]
     a = magpie.backup[dir, to]
     if not a.ok
@@ -195,6 +201,7 @@ log[told[a, 'id', 'qty', 'sum']]
 log[told_where[a, 'qty', 'max', 'id', 'gt', '2']]
 log[figures[a]]
 log[folded[a, false]]
+log[as_written[a]]
 log[folded[a, true]]
 log[figures[a]]
 log[carried[a, '`root`/saved', '`root`/back']]

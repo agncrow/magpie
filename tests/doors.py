@@ -62,15 +62,26 @@ def free_port():
     return port
 
 
-def wait_for(port, secs):
+def wait_for(port, secs, p=None):
+    """Whether something listens on the port within the seconds; a program
+    `p` that was to listen there and has ended is not waited for."""
     end = time.time() + secs
     while time.time() < end:
         try:
             socket.create_connection(('127.0.0.1', port), timeout=1).close()
             return True
         except OSError:
+            if p is not None and p.poll() is not None:
+                return False
             time.sleep(0.1)
     return False
+
+
+def unheard(p, port):
+    """Why a program was not heard on its port: what it said, if it has ended."""
+    if p.poll() is None:
+        return f'nothing listened on {port} in time'
+    return f'the program ended with {p.returncode} before it listened on {port}: {p.stderr.read()[-400:]!r}'
 
 
 def args_of(interpreted, file):
@@ -94,7 +105,9 @@ def start(d, interpreted, file):
 def stop(p):
     try:
         os.killpg(p.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # (gone already: macOS refuses a signal to a group whose last
+        # program has ended)
         pass
     p.wait()
 
@@ -197,7 +210,7 @@ NO_REQUESTS = [
 ]
 
 DOOR = "use magpie\n\nserved = magpie.door['store', {port}]\nlog[served]\n"
-CLIENT = "use magpie\nuse frame\n\nd = 'http://127.0.0.1:{port}/orders'\nlog[magpie.head[d]]\nlog[magpie.batch[d, frame.new[id = [3], qty = [30]]]]\nlog[magpie.latest[d].qty]\nlog[magpie.lookup[d, ['id'], ['2'], ['qty']].qty]\nlog[magpie.latest[d, equal = ['3']].qty]\nlog[magpie.summary[d, [], ['qty'], ['sum']].qty_sum]\nlog[magpie.since[d, 1, 2].qty]\nlog[magpie.put[d, frame.new[id = [4], qty = [40]]]]\nlog[magpie.sync[d] gte 1]\nlog[len[magpie.merge[d]] gt 0]\nlog[magpie.batches[d].form]\nlog[magpie.lookup[d, ['nosuch'], ['1']].kind]\ne = 'http://127.0.0.1:{port}/notes'\nlog[magpie.batch[e, frame.new[id = [1, 2], note = ['red, green', 'the tables']], by = ['id'], stem = true]]\nlog[magpie.batch[e, frame.new[id = [1], note = ['blue']]]]\nlog[len[magpie.merge[e, every = true]] gt 0]\nlog[len[magpie.scan[e]]]\nlog[magpie.lookup[e, ['note'], ['red, green']].id]\nlog[magpie.search[e, 'note', ['red, green']].id]\nlog[magpie.search[e, 'note', ['table']].id]\nfor none in [magpie.latest[e, equal = ['9']], magpie.lookup[e, ['note'], ['no such']], magpie.since[e, 90], magpie.search[e, 'note', ['nowhere']]]\n    log['`len[none]` `none.columns`']\n"
+CLIENT = "use magpie\nuse frame\n\nd = 'http://127.0.0.1:{port}/orders'\nlog[magpie.head[d]]\nlog[magpie.batch[d, frame.new[id = [3], qty = [30]]]]\nlog[magpie.latest[d].qty]\nlog[magpie.lookup[d, ['id'], ['2'], ['qty']].qty]\nlog[magpie.latest[d, equal = ['3']].qty]\nlog[magpie.summary[d, [], ['qty'], ['sum']].qty_sum]\nlog[magpie.since[d, 1, 2].qty]\nlog[magpie.put[d, frame.new[id = [4], qty = [40]]]]\nlog[magpie.sync[d] gte 1]\nlog[len[magpie.merge[d]] gt 0]\nlog[magpie.batches[d].form]\nv = magpie.verify[d]\nlog['`v.files` `v.summed` `v.bytes eq magpie.metrics[d].bytes`']\nlog[magpie.lookup[d, ['nosuch'], ['1']].kind]\ne = 'http://127.0.0.1:{port}/notes'\nlog[magpie.batch[e, frame.new[id = [1, 2], note = ['red, green', 'the tables']], by = ['id'], stem = true]]\nlog[magpie.batch[e, frame.new[id = [1], note = ['blue']]]]\nlog[len[magpie.merge[e, every = true]] gt 0]\nlog[len[magpie.scan[e]]]\nlog[magpie.lookup[e, ['note'], ['red, green']].id]\nlog[magpie.search[e, 'note', ['red, green']].id]\nlog[magpie.search[e, 'note', ['table']].id]\nfor none in [magpie.latest[e, equal = ['9']], magpie.lookup[e, ['note'], ['no such']], magpie.since[e, 90], magpie.search[e, 'note', ['nowhere']]]\n    log['`len[none]` `none.columns`']\n"
 
 # rows sent to a log by its URL and the same rows written to one in a
 # directory: moments, numbers JSON has none for, columns without a value,
@@ -245,8 +258,8 @@ def http_door(interpreted):
     write(d, 'door.co', DOOR.replace('{port}', str(port)))
     door = start(d, interpreted, 'door.co')
     try:
-        if not wait_for(port, 60 if interpreted else 600):
-            return check(name, False, f'the door did not listen on {port}')
+        if not wait_for(port, 60 if interpreted else 600, door):
+            return check(name, False, unheard(door, port))
         got = [
             http(port, 'POST', '/orders/batch?by=id', '[{"id": 1, "qty": 10}, {"id": 2, "qty": 20}]') == (200, '0'),
             http(port, 'GET', '/orders/head') == (200, '1'),
@@ -337,7 +350,7 @@ def http_door(interpreted):
         # a second program, through the verbs given the URL, in the other mode
         write(d, 'client.co', CLIENT.replace('{port}', str(port)))
         code, out, err = run(d, not interpreted, 'client.co')
-        want = "1\n2\n[10, 20, 30]\n[20]\n[30]\n[60]\n[20, 30]\n3\ntrue\ntrue\n['segment']\nmagpie\n0\n2\ntrue\n3\n[1]\n[1]\n[2]\n0 ['_pos', 'id', 'note']\n0 ['_pos', 'id', 'note']\n0 []\n0 ['_pos', 'id', 'note', 'score']\n"
+        want = "1\n2\n[10, 20, 30]\n[20]\n[30]\n[60]\n[20, 30]\n3\ntrue\ntrue\n['segment']\n[1] [1] true\nmagpie\n0\n2\ntrue\n3\n[1]\n[1]\n[2]\n0 ['_pos', 'id', 'note']\n0 ['_pos', 'id', 'note']\n0 []\n0 ['_pos', 'id', 'note', 'score']\n"
         check(name, out == want, f'the client printed {out!r}, wanted {want!r}: {err[-400:]}')
         write(d, 'kinds.co', KINDS.replace('{port}', str(port)))
         code, out, err = run(d, not interpreted, 'kinds.co')
@@ -360,8 +373,8 @@ def shared(leader_interpreted):
     write(leader, 'share.co', SHARE.replace('{port}', str(port)))
     door = start(leader, leader_interpreted, 'share.co')
     try:
-        if not wait_for(port, 60 if leader_interpreted else 600):
-            return check(f'a log shared by the {mode(leader_interpreted)} leader', False, f'the leader did not listen on {port}')
+        if not wait_for(port, 60 if leader_interpreted else 600, door):
+            return check(f'a log shared by the {mode(leader_interpreted)} leader', False, unheard(door, port))
         for follower_interpreted in (True, False):
             name = f'the {mode(follower_interpreted)} follower takes the log the {mode(leader_interpreted)} leader shares'
             follower = fresh('follower')
@@ -415,6 +428,36 @@ def astray(interpreted):
         check(name, code == 0 and out == want and not os.path.exists(os.path.join(d, 'astray')), f'{code} {out!r}, wanted {want!r}: {err[-400:]}')
     finally:
         l.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def damaged_follow(interpreted):
+    """A leader's batch with a byte changed on the disk takes no place in a
+    follower's directory: the pass is refused, naming it, and the copy
+    stays the log up to it. Once the leader's file is mended the follower
+    has the rest. (The damaged file had been taken, and read there.)"""
+    name = f'a follower takes no damaged file from its leader ({mode(interpreted)})'
+    d = fresh('damaged-follow')
+    port = free_port()
+    write(d, 'share.co', SHARE.replace('{port}', str(port)))
+    write(d, 'follow.co', "use magpie\n\ngot = magpie.follow['copy', '127.0.0.1', {port}]\nlog['`got.ok` `got.reason`']\nlog[sort[ls['copy']]]\ntop = magpie.head['copy']\nsound = magpie.verify['copy']\nlog['`top` `sound.ok`']\n".replace('{port}', str(port)))
+    door = start(d, interpreted, 'share.co')
+    try:
+        if not wait_for(port, 60 if interpreted else 600, door):
+            return check(name, False, unheard(door, port))
+        path = os.path.join(d, 'log', '000000000001.batch')
+        good = open(path, 'rb').read()
+        with open(path, 'wb') as f:
+            f.write(good[:20] + bytes([good[20] ^ 1]) + good[21:])
+        first = run(d, interpreted, 'follow.co')
+        with open(path, 'wb') as f:
+            f.write(good)
+        second = run(d, interpreted, 'follow.co')
+        said = f"false following '127.0.0.1:{port}': magpie: '000000000001.batch' is damaged: its "
+        want = "['000000000000.batch', 'manifest']\n1 true\n"
+        check(name, first[1].startswith(said) and first[1].endswith(want) and second[1] == "true \n['000000000000.batch', '000000000001.batch', 'manifest']\n3 true\n", f'{first}, then {second}')
+    finally:
+        stop(door)
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -925,7 +968,9 @@ def cut_claim(interpreted):
     try:
         write(d, 'first.co', CRASH.split('log[magpie.head')[0])
         write(d, 'merges.co', "use magpie\n\nm = magpie.merge['log']\nlog[len[m] gt 0]\n")
-        write(d, 'after.co', AFTER_CRASH)
+        # (the merge's own time, not the program's, which a busy machine
+        # may take a minute to start)
+        write(d, 'after.co', AFTER_CRASH.replace("m = magpie.merge['log']\n", "began = float[now[]]\nm = magpie.merge['log']\nlog[float[now[]] - began lt 40.0]\n"))
         code, out, err = run(d, True, 'first.co')
         if code != 0:
             return check(name, False, f'the log: {code} {out!r} {err[-400:]}')
@@ -939,14 +984,12 @@ def cut_claim(interpreted):
         ours = os.path.join(d, 'log', f'.changing.{machine}.01234567.{os.getpid()}.part')
         shutil.copy(os.path.join(d, 'log', left[0]), ours)
         os.utime(ours, (time.time() - 57, time.time() - 57))
-        began = time.time()
         code, out, err = run(d, True, 'after.co')
-        took = time.time() - began
-        want = "['batch', 'batch', 'batch']\n[25, 30, 15]\n4\ntrue\n['segment']\n[25, 30, 15]\n[25]\n5\n"
+        want = "['batch', 'batch', 'batch']\n[25, 30, 15]\n4\ntrue\ntrue\n['segment']\n[25, 30, 15]\n[25]\n5\n"
         if code != 0 or out != want:
             return check(name, False, f'after the cut: {code} {out!r}, wanted {want!r}: {err[-400:]}')
         left = files_in(d, '.part')
-        check(name, not any(n.startswith('.changing.') for n in left) and took < 40 and len(files_in(d, '.segment', '.batch')) == 2, f'the claims gone, and one segment and the batch written after: {left} {files_in(d, ".segment", ".batch")}, {took:.0f} s')
+        check(name, not any(n.startswith('.changing.') for n in left) and len(files_in(d, '.segment', '.batch')) == 2, f'the claims gone, and one segment and the batch written after: {left} {files_in(d, ".segment", ".batch")}')
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -1087,8 +1130,8 @@ def redis_door(interpreted):
     write(d, 'door.co', REDIS.replace('{port}', str(port)))
     door = start(d, interpreted, 'door.co')
     try:
-        if not wait_for(port, 60 if interpreted else 600):
-            return check(name, False, f'the door did not listen on {port}')
+        if not wait_for(port, 60 if interpreted else 600, door):
+            return check(name, False, unheard(door, port))
         s = socket.create_connection(('127.0.0.1', port), timeout=30)
         said = [
             (['PING'], '+PONG\r\n'),
@@ -1190,8 +1233,8 @@ def kafka_wire(interpreted):
     write(d, 'door.co', KAFKA.replace('{port}', str(port)))
     door = start(d, interpreted, 'door.co')
     try:
-        if not wait_for(port, 60 if interpreted else 600):
-            return check(name, False, f'the door did not listen on {port}')
+        if not wait_for(port, 60 if interpreted else 600, door):
+            return check(name, False, unheard(door, port))
         s = socket.create_connection(('127.0.0.1', port), timeout=30)
         named = kafka_ask(s, 3, 0, struct.pack('>i', 1) + b'\0\3one')
         if named is None or b'\0\3one' not in named:
@@ -1375,8 +1418,8 @@ def kafka_group(interpreted):
     door = start(d, interpreted, 'door.co')
     test = {'port': port, 'topics': ['t0', 't1', 't2', 't3'], 'over': threading.Event(), 'lock': threading.Lock(), 'seen': set(), 'turns': [], 'wrong': []}
     try:
-        if not wait_for(port, 60 if interpreted else 600):
-            return check(name, False, f'the door did not listen on {port}')
+        if not wait_for(port, 60 if interpreted else 600, door):
+            return check(name, False, unheard(door, port))
         s = socket.create_connection(('127.0.0.1', port), timeout=60)
         made = set()
 
@@ -1426,8 +1469,8 @@ def kafka_door(python, interpreted, script):
     write(d, 'door.co', KAFKA.replace('{port}', str(port)))
     door = start(d, interpreted, 'door.co')
     try:
-        if not wait_for(port, 60 if interpreted else 600):
-            return check(name, False, f'the door did not listen on {port}')
+        if not wait_for(port, 60 if interpreted else 600, door):
+            return check(name, False, unheard(door, port))
         p = subprocess.run([python, os.path.join(HERE, 'doors', script), f'127.0.0.1:{port}'], capture_output=True, text=True)
         check(name, p.returncode == 0 and 'OK' in p.stdout, f'{p.stdout[-600:]}\n{p.stderr[-600:]}')
     finally:
@@ -1457,6 +1500,7 @@ def checks():
         shared(interpreted)
         astray(interpreted)
         cut_follow(interpreted)
+        damaged_follow(interpreted)
         folded_follow(interpreted)
         redis_door(interpreted)
         kafka_wire(interpreted)

@@ -1053,9 +1053,9 @@ fn _committing[t, f, said, asked, seen, worded, id]
         return _refused[imaged, key.reason]
     known = recall['`t.dir`/#key/`key`', _unheld[]]
     if known.last gt seen
-        --- (the position under a name of its own: interpreted, Crow 0.9.0
-        --- reads a text's piece `known.at` wrongly where this function has
-        --- a `t` and the program calling it a variable `t` too)
+        --- (the position under a name of its own: Crow 0.9.0 reads a text's
+        --- piece `known.at` wrongly where this function has a `t` and the
+        --- program calling it a variable `t` too, and refuses the program)
         newest = known.at
         if newest gt seen
             return _refused[imaged, 'conflict: `worded` was written at position `newest`, after snapshot `seen`']

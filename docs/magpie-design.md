@@ -175,6 +175,11 @@ One format for batches, segments and the manifest. A file is:
   bloom filter. Per text column per group, from phase 4: the token
   filter, the document count, the word count. From phase 7: the postings
   and the term dictionary. From phase 10: the vector index.
+- **Checksums.** (2026-12-27) The CRC-32 of each part a reader reads by
+  itself: behind a column's entries, those of each group's chunk, filters
+  and postings; behind the footer's columns, those of the blocks and the
+  footer's own. A file without them is read as before, and a reader from
+  before them reads one that has them.
 - **The footer.** A table of sections and, within the index section, an
   offset table by column then group, so a reader seeks to one column's
   one entry; the file's own facts (format, rows, first, last, keys); the

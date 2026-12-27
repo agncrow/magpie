@@ -1,19 +1,23 @@
 --- `use magpie.fileformat`: a Magpie file, in Crow — one format for a batch, a
---- segment and the manifest, the kernel's bytes byte for byte
---- (docs/magpie-in-crow.md, section 3). The magic, then the row groups:
+--- segment and the manifest: the kernel's bytes, and checksums behind
+--- them (docs/magpie-in-crow.md, section 3). The magic, then the row groups:
 --- each column's chunk (magpie.columnchunk) followed by the column's filters
 --- over the group — a value filter where the distinct values are few
 --- enough, a token filter and the postings (magpie.postings) for a text
 --- column the log indexes; then a block per column, one entry per group
 --- (where its chunk lies, its rows, how many cells are missing, how many
 --- distinct values, its min and max, where its filters lie, and for an
---- indexed column the group's document and word counts); then the footer
+--- indexed column the group's document and word counts), and behind the
+--- entries the CRC-32 of each part they place; then the footer
 --- (the format, the rows, the first and last position, the keys, the
 --- notes, the groups' row counts, the columns with their kinds and where
---- their blocks lie), its length as four bytes, and the magic again. A
+--- their blocks lie, then the blocks' checksums and its own), its length
+--- as four bytes, and the magic again. A
 --- reader reads the last bytes, then the footer, then only what it is
 --- asked for: one column's block to prune by, one group's chunk to
---- decode, the groups decoded across the cores. The tests are the
+--- decode, the groups decoded across the cores. A file from before the
+--- checksums is read as it was, and a reader from before them reads this
+--- one: they stand where it does not look. The tests are the
 --- part's own: `crow test packages/magpie/fileformat.co`, held to the kernel
 --- through its test-only row until the kernel goes.
 use sys
@@ -44,23 +48,31 @@ struct Tokens [made, sieve, blob, docs, words]
 struct Columns [names, kinds, indexed]
 
 --- one group written: its bytes, one entry (as its block's bytes) per
---- column, its row count
-struct Group [data, entries, rows]
+--- column, its row count, and per column the checksums of the parts it
+--- wrote there (sixteen bytes: `Entry`'s `sums`)
+struct Group [data, entries, rows, sums]
 
---- one column over one group, as its block holds it
-struct Entry [chunk_off, chunk_len, rows, absent, distinct, lo, hi, bloom_off, bloom_len, indexed, tok_off, tok_len, docs, words, index_off, index_len]
+--- one column over one group, as its block holds it; `sums` the checksums
+--- of its chunk, its value filter, its token filter and its postings, four
+--- bytes each, where the file keeps them and its reader asks for them
+--- (`strict`), no bytes otherwise
+struct Entry [chunk_off, chunk_len, rows, absent, distinct, lo, hi, bloom_off, bloom_len, indexed, tok_off, tok_len, docs, words, index_off, index_len, sums]
 
 --- a column as the footer names it: its kind, whether it is indexed, where
---- its block lies
-struct Meta [name, cells, indexed, block_off, block_len]
+--- its block lies, and the block's checksum (no bytes in a file that keeps
+--- none)
+struct Meta [name, cells, indexed, block_off, block_len, sum]
 
 --- what the footer says: the rows, the first and last position, the keys,
---- the notes (names and texts), the groups' row counts, the columns
-struct Footer [rows, first, last, key_names, note_names, note_texts, groups, columns]
+--- the notes (names and texts), the groups' row counts, the columns, and
+--- whether the file keeps checksums
+struct Footer [rows, first, last, key_names, note_names, note_texts, groups, columns, summed]
 
---- a file open for reading: its path, its footer, and its bytes where it
---- was read whole (`opened_whole`), none where each part is read as asked
-struct Reader [path, footer, held]
+--- a file open for reading: its path, its footer, its bytes where it
+--- was read whole (`opened_whole`), none where each part is read as asked,
+--- and whether it is read strictly: each chunk, filter and postings held
+--- to its checksum, as the footer and the columns' blocks always are
+struct Reader [path, footer, held, strict]
 
 --- an entry read and the position after it
 struct Parsed [e, at]
@@ -74,8 +86,9 @@ struct Piece [s, at]
 --- what a file says of itself: the format, the rows, the first and last
 --- position, the keys, how many groups, the columns' names and kinds and
 --- whether each is indexed, and per column the documents and words its
---- index covers (0 for one with none)
-struct About [format, rows, first, last, key_names, groups, names, kinds, indexed, docs, words]
+--- index covers (0 for one with none), and whether the file keeps
+--- checksums
+struct About [format, rows, first, last, key_names, groups, names, kinds, indexed, docs, words, summed]
 
 --- whether cell `i` is present, by the bitmap (every cell is where the
 --- bitmap is empty)
@@ -90,6 +103,15 @@ fn magic[]
     m = sys.bytes['MAGPIE']
     m = push[m, 0]
     return push[m, 2]
+
+--- a part's checksum: its CRC-32 as `digest` answers it, four bytes, the
+--- greatest first
+fn _sum_of[data]
+    return digest[data, 'crc32']
+
+--- what a footer that ends in checksums says before its own
+fn _sums_mark[]
+    return sys.bytes['SUM1']
 
 --- a kind's byte in the footer
 fn _kind_byte[kind]
@@ -445,8 +467,8 @@ fn as_kept[df, names]
 --- `group_bytes[df, from, to, cols, narrow, stems, base]`: rows `from` to
 --- `to` (excluded) of the frame as one group of a file that holds `base`
 --- bytes so far — the group's bytes (each column's chunk, then its
---- filters), one entry per column as its block's bytes, and its row
---- count; `cols` the file's columns (`columns_of`), `narrow` whether each
+--- filters), one entry per column as its block's bytes, its row count,
+--- and per column its parts' checksums; `cols` the file's columns (`columns_of`), `narrow` whether each
 --- column is written in 32 bits (`halved`), `stems` whether the tokens are
 --- stemmed. An error value of kind `'magpie'` where the frame's columns
 --- are not the file's
@@ -456,6 +478,7 @@ fn group_bytes[df, from, to, cols, narrow, stems, base]
         return error['the group holds `len[names]` columns and the file `len[cols.names]`', 'magpie']
     out = sys.bytes[0]
     written = []
+    sums = []
     rows = to - from
     for c in range[len[names]]
         name = names[c]
@@ -496,29 +519,42 @@ fn group_bytes[df, from, to, cols, narrow, stems, base]
             index_off = base + len[out]
             index_len = len[tk.blob]
             out = concat[out, tk.blob]
-        e = Entry[chunk_off, chunk_len, rows, st.absent, st.distinct, st.lo, st.hi, bloom_off, bloom_len, tk.made, tok_off, tok_len, tk.docs, tk.words, index_off, index_len]
+        told = concat[_sum_of[piece], _sum_of[st.sieve]]
+        told = concat[told, _sum_of[tk.sieve]]
+        sums = push[sums, concat[told, _sum_of[tk.blob]]]
+        e = Entry[chunk_off, chunk_len, rows, st.absent, st.distinct, st.lo, st.hi, bloom_off, bloom_len, tk.made, tok_off, tok_len, tk.docs, tk.words, index_off, index_len, sys.bytes[0]]
         written = push[written, _entry_bytes[e]]
-    return Group[out, written, rows]
+    return Group[out, written, rows, sums]
 
---- `finish[out, blocks, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]`:
+--- `finish[out, blocks, sums, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]`:
 --- the column blocks and the footer written after the groups: the file's
 --- bytes, `out` the magic and the groups so far, `blocks` each column's
---- entries, `groups` the groups' row counts
-fn finish[out, blocks, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]
-    return concat[out, ending[len[out], blocks, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]]
+--- entries, `sums` each column's checksums (`Group`'s, group after
+--- group), `groups` the groups' row counts
+fn finish[out, blocks, sums, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]
+    return concat[out, ending[len[out], blocks, sums, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]]
 
---- `ending[size, blocks, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]`:
+--- `ending[size, blocks, sums, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]`:
 --- what `finish` writes after the `size` bytes of the magic and the
 --- groups, alone: a merge appends it where its segment lies, and holds no
---- second copy of it
-fn ending[size, blocks, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]
+--- second copy of it. With no `sums` at all the file keeps no checksums, as
+--- one from before them
+fn ending[size, blocks, sums, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]
     out = sys.bytes[0]
     offs = []
     lens = []
+    summed = len[sums] gt 0
+    told = sys.bytes[0]
     for c in range[len[blocks]]
+        --- (the checksums behind the entries: a reader from before them
+        --- reads an entry for each group, and no further)
+        block = blocks[c]
+        if summed
+            block = concat[block, sums[c]]
         offs = push[offs, size + len[out]]
-        lens = push[lens, len[blocks[c]]]
-        out = concat[out, blocks[c]]
+        lens = push[lens, len[block]]
+        told = concat[told, _sum_of[block]]
+        out = concat[out, block]
     rows = 0
     for g in groups
         rows = rows + g
@@ -547,6 +583,9 @@ fn ending[size, blocks, groups, cols, first_pos, last_pos, key_names, note_names
         footer = push[footer, flag]
         footer = concat[footer, pack[offs[c], 8, little = true]]
         footer = concat[footer, pack[lens[c], 4, little = true]]
+    if summed
+        footer = concat[concat[footer, told], _sums_mark[]]
+        footer = concat[footer, _sum_of[footer]]
     out = concat[out, footer]
     out = concat[out, pack[len[footer], 4, little = true]]
     out = concat[out, magic[]]
@@ -568,9 +607,11 @@ fn file_of[df, per, first_pos, last_pos, key_names, indexed_names, narrow_names,
         return error[cols.reason, 'magpie']
     narrow = []
     blocks = []
+    sums = []
     for c in range[len[cols.names]]
         narrow = push[narrow, halved[cols.kinds[c]] and cols.names[c] in narrow_names]
         blocks = push[blocks, sys.bytes[0]]
+        sums = push[sums, sys.bytes[0]]
     out = magic[]
     groups = []
     n = len[df]
@@ -585,13 +626,39 @@ fn file_of[df, per, first_pos, last_pos, key_names, indexed_names, narrow_names,
         out = concat[out, g.data]
         for c in range[len[cols.names]]
             blocks[c] = concat[blocks[c], g.entries[c]]
+            sums[c] = concat[sums[c], g.sums[c]]
         groups = push[groups, g.rows]
         begin = stop
     --- (no notes: lists of text with nothing in them, typed as the notes
     --- a manifest hands are — `[]` here had left them typed by nothing,
     --- and keys of another kind made the compiled notes that kind)
     nothing = slice[['x'], 0, 0]
-    return finish[out, blocks, groups, cols, first_pos, last_pos, key_names, nothing, nothing]
+    return finish[out, blocks, sums, groups, cols, first_pos, last_pos, key_names, nothing, nothing]
+
+--- `unsummed[data]`: a file's bytes without its checksums, as a Magpie from
+--- before them wrote it: what the tests hold to the answers recorded then,
+--- and make a log of that age of
+fn unsummed[data]
+    r = _opened_in['the bytes', data]
+    if not r.ok
+        return error[r.reason, 'magpie']
+    f = r.footer
+    if not f.summed
+        return data
+    size = len[magic[]]
+    blocks = slice[[data], 0, 0]
+    names = slice[['x'], 0, 0]
+    kinds = slice[['x'], 0, 0]
+    indexed = slice[[true], 0, 0]
+    for c in range[len[f.columns]]
+        m = f.columns[c]
+        if c eq 0
+            size = m.block_off
+        blocks = push[blocks, slice[data, m.block_off, m.block_off + m.block_len - 16 * len[f.groups]]]
+        names = push[names, m.name]
+        kinds = push[kinds, m.cells]
+        indexed = push[indexed, m.indexed]
+    return concat[slice[data, 0, size], ending[size, blocks, slice[blocks, 0, 0], f.groups, Columns[names, kinds, indexed], f.first, f.last, f.key_names, f.note_names, f.note_texts]]
 
 --- how many bytes a read of `n` at `at` lacks (0 where they are there)
 fn _short[data, at, n]
@@ -665,8 +732,9 @@ fn _holds[data, n]
 
 --- an entry read back from a block. (An offset is read signed: one past
 --- 2^63, which damaged bytes may spell, is a negative place, and no place
---- of a file: read unsigned, it ended the program)
-fn _entry[data, at]
+--- of a file: read unsigned, it ended the program.) `sums` its parts'
+--- checksums, which lie elsewhere
+fn _entry[data, at, sums]
     s = _short[data, at, 24]
     if s gt 0
         return error['the file ends `s` bytes early', 'magpie']
@@ -711,7 +779,7 @@ fn _entry[data, at]
         index_off = unpack[data, at + 20, 8, little = true]
         index_len = unpack[data, at + 28, 4, little = true, signed = false]
         at = at + 32
-    e = Entry[chunk_off, chunk_len, rows, absent, distinct, lo.b, hi.b, bloom_off, bloom_len, indexed, tok_off, tok_len, docs, wcount, index_off, index_len]
+    e = Entry[chunk_off, chunk_len, rows, absent, distinct, lo.b, hi.b, bloom_off, bloom_len, indexed, tok_off, tok_len, docs, wcount, index_off, index_len, sums]
     return Parsed[e, at]
 
 --- the footer parsed from its bytes, the refusals in the kernel's words
@@ -720,6 +788,14 @@ fn _footer[data, path]
     s = _short[data, 0, 25]
     if s gt 0
         return error['`bad`the file ends `s` bytes early', 'magpie']
+    --- the checksums behind the columns: each block's, the mark, the
+    --- footer's own. (No footer without them ends so: where the mark
+    --- stands, it holds the upper half of an offset)
+    size = len[data]
+    summed = same[slice[data, size - 8, size - 4], _sums_mark[]]
+    if summed
+        if not same[_sum_of[slice[data, 0, size - 4]], slice[data, size - 4, size]]
+            return error['magpie: \'`path`\' is damaged: its footer does not match its checksum', 'magpie']
     version = byte[data, 0]
     if version gt 2
         return error['magpie: \'`path`\' was written in format `version`, and this Crow reads format 2 — read it with the Crow that wrote it, or a newer one', 'magpie']
@@ -780,6 +856,12 @@ fn _footer[data, path]
     if not _holds[data, nc[0]]
         return error['`bad``nc[0]` columns in `len[data]` bytes', 'magpie']
     at = nc[1]
+    --- where the columns end: at the footer's own end, or at the checksums
+    stop = size
+    if summed
+        stop = size - 8 - 4 * nc[0]
+        if stop lt at
+            return error['`bad``nc[0]` columns in `len[data]` bytes', 'magpie']
     columns = []
     for i in range[nc[0]]
         p = _piece[data, at]
@@ -798,19 +880,30 @@ fn _footer[data, path]
         block_off = unpack[data, at + 2, 8, little = true]
         block_len = unpack[data, at + 10, 4, little = true, signed = false]
         at = at + 14
-        columns = push[columns, Meta[p.s, kind, indexed, block_off, block_len]]
+        told = sys.bytes[0]
+        if summed
+            told = slice[data, stop + 4 * i, stop + 4 * i + 4]
+        columns = push[columns, Meta[p.s, kind, indexed, block_off, block_len, told]]
+    --- (a file that keeps no checksums and goes on past its columns is one
+    --- whose mark was damaged)
+    if at ne stop
+        return error['`bad`its columns end at byte `at` of `stop`', 'magpie']
     counted = 0
     for g in groups
         counted = counted + g
     if counted ne rows
         return error['magpie: \'`path`\' is no Magpie file: its groups do not add up to its rows', 'magpie']
-    return Footer[rows, first, last, key_names, note_names, note_texts, groups, columns]
+    return Footer[rows, first, last, key_names, note_names, note_texts, groups, columns, summed]
 
---- `opened[path]`: the file open for reading, its footer parsed; an error
+--- `opened[path, strict = false]`: the file open for reading, its footer parsed; an error
 --- value of kind `'magpie'` where it cannot be read, is no Magpie file,
 --- is cut short or was written in a newer format — each said in the
---- kernel's words
-fn opened[path]
+--- kernel's words — or its footer does not match its checksum. Read
+--- strictly, each chunk, filter and postings asked for is held to its
+--- checksum too, and refused where it does not match: what a merge and a
+--- check of the file read by. (Crow 0.9.0 takes 2 ms for the checksum of
+--- a megabyte: asked of every read, a scan had taken three times as long)
+fn opened[path, strict = false]
     total = filesize[path]
     if not total.ok
         return error['magpie: `total.reason`', 'magpie']
@@ -836,28 +929,37 @@ fn opened[path]
     footer = _footer[data, path]
     if not footer.ok
         return error[footer.reason, 'magpie']
-    return Reader[path, footer, sys.bytes[0]]
+    return Reader[path, footer, sys.bytes[0], strict]
 
 --- `opened_whole[path]`: the file open for reading, its bytes read at once
 --- and every later read of it answered from them: for a file another writer
 --- may move a new one over (a manifest), where the footer read of one and
---- the chunks of the next had been two files read as one
+--- the chunks of the next had been two files read as one. It is read
+--- strictly (`opened`)
 fn opened_whole[path]
     data = file[path]
     if not data.ok
         return error['magpie: cannot read \'`path`\': `data.reason`', 'magpie']
     total = len[data]
+    if total gte 20
+        if not same[slice[data, total - 8, total], magic[]]
+            return opened[path, strict = true]
+    return _opened_in[path, data]
+
+--- a file's bytes open for reading, named by the path in a refusal
+fn _opened_in[path, data]
+    total = len[data]
     if total lt 20
         return error['magpie: \'`path`\' is no Magpie file: it is too short', 'magpie']
     if not same[slice[data, total - 8, total], magic[]]
-        return opened[path]
+        return error['magpie: \'`path`\' is no Magpie file: its end carries no magic', 'magpie']
     flen = unpack[data, total - 12, 4, little = true, signed = false]
     if flen + 20 gt total
         return error['magpie: \'`path`\' is no Magpie file: its footer is longer than the file', 'magpie']
     footer = _footer[slice[data, total - 12 - flen, total - 12], path]
     if not footer.ok
         return error[footer.reason, 'magpie']
-    return Reader[path, footer, data]
+    return Reader[path, footer, data, true]
 
 --- the `n` bytes at `at` of the file a reader reads: of the bytes it
 --- holds, or of the file
@@ -869,6 +971,24 @@ fn _region[r, at, n]
         return error['the region lies outside the file', 'magpie']
     return slice[r.held, at, at + n]
 
+--- a part of the file a reader reads, held to its checksum where one is
+--- given
+fn _part[r, at, n, told]
+    data = _region[r, at, n]
+    if not data.ok
+        return error['magpie: cannot read \'`r.path`\' at `at`: `data.reason`', 'magpie']
+    if len[told] gt 0
+        if not same[_sum_of[data], told]
+            return error['magpie: \'`r.path`\' is damaged: its `n` bytes at `at` do not match their checksum', 'magpie']
+    return data
+
+--- the checksum of an entry's chunk (0), value filter (1), token filter
+--- (2) or postings (3), no bytes where the entry was read without them
+fn _sum_at[e, i]
+    if len[e.sums] eq 0
+        return e.sums
+    return slice[e.sums, i * 4, i * 4 + 4]
+
 --- `entries[r, c]`: column `c`'s entries, one per group, read from its
 --- block; an error value of kind `'magpie'` for a column the file lacks
 --- or a block cut short
@@ -877,13 +997,20 @@ fn entries[r, c]
     if c lt 0 or c gte len[f.columns]
         return error['magpie: \'`r.path`\' has no column `c`', 'magpie']
     m = f.columns[c]
-    data = _region[r, m.block_off, m.block_len]
+    data = _part[r, m.block_off, m.block_len, m.sum]
     if not data.ok
-        return error['magpie: cannot read \'`r.path`\' at `m.block_off`: `data.reason`', 'magpie']
+        return error[data.reason, 'magpie']
     ents = []
     at = 0
+    --- (where the checksums begin, behind the entries)
+    behind = len[data] - 16 * len[f.groups]
+    if f.summed and behind lt 0
+        return error['magpie: \'`r.path`\', column \'`m.name`\': no room for its checksums', 'magpie']
+    sums = sys.bytes[0]
     for g in range[len[f.groups]]
-        got = _entry[data, at]
+        if f.summed and r.strict
+            sums = slice[data, behind + 16 * g, behind + 16 * g + 16]
+        got = _entry[data, at, sums]
         if not got.ok
             return error['magpie: \'`r.path`\', column \'`m.name`\': `got.reason`', 'magpie']
         if got.e.rows ne f.groups[g]
@@ -952,9 +1079,9 @@ fn wanted[r, names]
 fn value_filter[r, e]
     if e.bloom_len eq 0
         return error['magpie: \'`r.path`\': the column keeps no filter over the group', 'magpie']
-    data = _region[r, e.bloom_off, e.bloom_len]
+    data = _part[r, e.bloom_off, e.bloom_len, _sum_at[e, 1]]
     if not data.ok
-        return error['magpie: cannot read \'`r.path`\' at `e.bloom_off`: `data.reason`', 'magpie']
+        return error[data.reason, 'magpie']
     f = bloom.filter_of[data]
     if not f.ok
         return error['magpie: \'`r.path`\': `f.reason`', 'magpie']
@@ -965,9 +1092,9 @@ fn value_filter[r, e]
 fn token_filter[r, e]
     if not e.indexed
         return error['magpie: \'`r.path`\': the column keeps no token filter over the group', 'magpie']
-    data = _region[r, e.tok_off, e.tok_len]
+    data = _part[r, e.tok_off, e.tok_len, _sum_at[e, 2]]
     if not data.ok
-        return error['magpie: cannot read \'`r.path`\' at `e.tok_off`: `data.reason`', 'magpie']
+        return error[data.reason, 'magpie']
     f = bloom.filter_of[data]
     if not f.ok
         return error['magpie: \'`r.path`\': `f.reason`', 'magpie']
@@ -978,9 +1105,9 @@ fn token_filter[r, e]
 fn index_bytes[r, e]
     if not e.indexed
         return error['magpie: \'`r.path`\': the column keeps no index over the group', 'magpie']
-    data = _region[r, e.index_off, e.index_len]
+    data = _part[r, e.index_off, e.index_len, _sum_at[e, 3]]
     if not data.ok
-        return error['magpie: cannot read \'`r.path`\' at `e.index_off`: `data.reason`', 'magpie']
+        return error[data.reason, 'magpie']
     if postings.rows_in[data] ne e.rows
         return error['magpie: \'`r.path`\': an index of `postings.rows_in[data]` rows over a group of `e.rows`', 'magpie']
     return data
@@ -989,15 +1116,86 @@ fn index_bytes[r, e]
 --- the entry's chunk
 fn chunk_of[r, c, e]
     m = r.footer.columns[c]
-    data = _region[r, e.chunk_off, e.chunk_len]
+    data = _part[r, e.chunk_off, e.chunk_len, _sum_at[e, 0]]
     if not data.ok
-        return error['magpie: cannot read \'`r.path`\' at `e.chunk_off`: `data.reason`', 'magpie']
+        return error[data.reason, 'magpie']
     if columnchunk.rows_in[data] ne e.rows
         return error['magpie: \'`r.path`\', column \'`m.name`\': `columnchunk.rows_in[data]` cells in a group of `e.rows` rows', 'magpie']
     col = columnchunk.unchunk[data, m.cells]
     if not col.ok
         return error['magpie: \'`r.path`\', column \'`m.name`\': `col.reason`', 'magpie']
     return col
+
+--- `damage[r, decoded = false]`: what is wrong with an opened file, empty
+--- text where nothing is: every column's block and every part of every
+--- group read, one at a time, and held to its checksum. A file from before
+--- the checksums has none to be held to: where `decoded`, its cells,
+--- filters and words are read as its readers read them, which tells a file
+--- that cannot be read, and not one whose values are others than were
+--- written
+fn damage[r, decoded = false]
+    f = r.footer
+    own = Reader[r.path, f, r.held, true]
+    --- (the bytes it begins with, which no reader looks at)
+    front = _region[r, 0, len[magic[]]]
+    if not front.ok
+        return 'magpie: cannot read \'`r.path`\' at 0: `front.reason`'
+    if not same[front, magic[]]
+        return 'magpie: \'`r.path`\' is damaged: it does not begin as a Magpie file does'
+    for c in range[len[f.columns]]
+        ents = entries[own, c]
+        if not ents.ok
+            return ents.reason
+        for e in ents
+            why = ''
+            if f.summed
+                why = _unmatched[own, e]
+            else
+                if decoded
+                    why = _unreadable[own, c, e]
+            if len[why] gt 0
+                return why
+    return ''
+
+--- why a column's parts over a group do not match their checksums, empty
+--- text where they do
+fn _unmatched[r, e]
+    part = _part[r, e.chunk_off, e.chunk_len, _sum_at[e, 0]]
+    if part.ok and e.bloom_len gt 0
+        part = _part[r, e.bloom_off, e.bloom_len, _sum_at[e, 1]]
+    if part.ok and e.indexed
+        part = _part[r, e.tok_off, e.tok_len, _sum_at[e, 2]]
+    if part.ok and e.indexed
+        part = _part[r, e.index_off, e.index_len, _sum_at[e, 3]]
+    if not part.ok
+        return part.reason
+    return ''
+
+--- why a column's parts over a group cannot be read, empty text where they
+--- can
+fn _unreadable[r, c, e]
+    col = chunk_of[r, c, e]
+    if not col.ok
+        return col.reason
+    if e.bloom_len gt 0
+        sieve = value_filter[r, e]
+        if not sieve.ok
+            return sieve.reason
+    if e.indexed
+        words_sieve = token_filter[r, e]
+        if not words_sieve.ok
+            return words_sieve.reason
+        blob = index_bytes[r, e]
+        if not blob.ok
+            return blob.reason
+        ix = postings.parsed[blob]
+        if not ix.ok
+            return 'magpie: \'`r.path`\': `ix.reason`'
+        for w in range[len[ix.terms]]
+            posted = postings.blocks_of[ix, w]
+            if not posted.ok
+                return 'magpie: \'`r.path`\': `posted.reason`'
+    return ''
 
 --- one group's frame from the chunks read for it (`pieces`, group-major,
 --- `n` columns each), `counts` the groups' rows
@@ -1079,9 +1277,9 @@ fn groups_by[r, groups, cols, ents]
             if g lt 0 or g gte len[es]
                 return error['magpie: \'`r.path`\' has no group `g`', 'magpie']
             e = es[g]
-            data = _region[r, e.chunk_off, e.chunk_len]
+            data = _part[r, e.chunk_off, e.chunk_len, _sum_at[e, 0]]
             if not data.ok
-                return error['magpie: cannot read \'`r.path`\' at `e.chunk_off`: `data.reason`', 'magpie']
+                return error[data.reason, 'magpie']
             pieces = push[pieces, data]
     names = []
     kinds = []
@@ -1184,7 +1382,7 @@ fn about[path]
                     w = w + e.words
         docs = push[docs, d]
         word_counts = push[word_counts, w]
-    return About[2, f.rows, f.first, f.last, f.key_names, len[f.groups], names, kinds, indexed, docs, word_counts]
+    return About[2, f.rows, f.first, f.last, f.key_names, len[f.groups], names, kinds, indexed, docs, word_counts, f.summed]
 
 --- the columns several files or frames hold, as one: each name once, in
 --- order, its kind, and a column of vectors its width (0 where nothing
@@ -1906,7 +2104,8 @@ fn _same_frames[a, b]
 fn _digest[b]
     return slice[hash[b, 'sha256'], 0, 16]
 
---- a file of two groups is the kernel's byte for byte — plain, narrow and
+--- a file of two groups is the kernel's byte for byte but for the
+--- checksums it knew nothing of (`unsummed`) — plain, narrow and
 --- stemmed — and reads back by column and by group as the kernel reads it
 test a_file_of_two_groups_is_the_kernels_and_reads_back[]
     seen = []
@@ -1915,9 +2114,9 @@ test a_file_of_two_groups_is_the_kernels_and_reads_back[]
     texts = ['name']
     nothing = slice[['x'], 0, 0]
     made = file_of[df, 3, 0, 4, keyed, texts, nothing, false]
-    seen = push[seen, _digest[made]]
-    seen = push[seen, _digest[file_of[df, 3, 0, 4, keyed, texts, ['price'], true]]]
-    seen = push[seen, _digest[file_of[df, 5, 0, 4, nothing, nothing, nothing, false]]]
+    seen = push[seen, _digest[unsummed[made]]]
+    seen = push[seen, _digest[unsummed[file_of[df, 3, 0, 4, keyed, texts, ['price'], true]]]]
+    seen = push[seen, _digest[unsummed[file_of[df, 5, 0, 4, nothing, nothing, nothing, false]]]]
     assert[rows_per_group[df] eq 89240]
     assert[not file_of[df, 3, 0, 4, keyed, ['ok'], nothing, false].ok]
     assert[not file_of[df, 3, 0, 4, keyed, ['nosuch'], nothing, false].ok]
@@ -1984,12 +2183,12 @@ test float_bounds_and_wide_columns_are_the_kernels[]
     f = frame.new[]
     f.z = floats_column[concat[zs, more], sys.bytes[0]]
     f.n = ints_column[range[10], sys.bytes[0]]
-    seen = push[seen, _digest[file_of[f, 2, 0, 9, nothing, nothing, nothing, false]]]
-    seen = push[seen, _digest[file_of[f, 5, 0, 9, nothing, nothing, nothing, false]]]
+    seen = push[seen, _digest[unsummed[file_of[f, 2, 0, 9, nothing, nothing, nothing, false]]]]
+    seen = push[seen, _digest[unsummed[file_of[f, 5, 0, 9, nothing, nothing, nothing, false]]]]
     wide = frame.new[]
     wide.k = ints_column[range[70000], sys.bytes[0]]
     made = file_of[wide, 70000, 0, 69999, nothing, nothing, nothing, false]
-    seen = push[seen, _digest[made]]
+    seen = push[seen, _digest[unsummed[made]]]
     --- (recorded from the Rust kernel before it was deleted, 2026-10-28)
     assert[seen eq ['b615727a56f51938', '5544b4ab215154ec', '57f9e71445850c6a']]
 
@@ -2222,7 +2421,9 @@ fn _reads_whole[r]
 --- the program that read it, or kept it busy for good)
 test a_damaged_file_ends_no_program[]
     nothing = slice[['x'], 0, 0]
-    made = file_of[_frame[], 3, 0, 4, ['id'], ['name'], nothing, true]
+    --- (one from before the checksums, whose damage only its reader can
+    --- tell)
+    made = unsummed[file_of[_frame[], 3, 0, 4, ['id'], ['name'], nothing, true]]
     dir = 'target/crow_file_damage'
     made_dir = mkdir[dir]
     path = '`dir`/one.batch'
@@ -2258,4 +2459,94 @@ test a_damaged_file_ends_no_program[]
     foot = len[made] - 12 - unpack[made, len[made] - 12, 4, little = true, signed = false]
     kept = store[path, set[made, foot + 24, 127]]
     assert['has an unreadable footer: 5 rows at the positions 0 to ' in opened_whole[path].reason]
+    gone = rm[dir]
+
+--- every part of a file is held to its checksum: with any byte of it
+--- changed the check of the file names it, and a strict reader refuses it
+--- (of one from before the checksums, one change in four read as a value
+--- like any other), but for the bytes it begins with, which no reader
+--- looks at
+test every_part_of_a_file_is_held_to_its_checksum[]
+    nothing = slice[['x'], 0, 0]
+    assert[hex[_sum_of[sys.bytes['123456789']]] eq 'cbf43926']
+    made = file_of[_frame[], 3, 0, 4, ['id'], ['name'], nothing, true]
+    dir = 'target/crow_file_sums'
+    made_dir = mkdir[dir]
+    path = '`dir`/one.batch'
+    kept = store[path, made]
+    r = opened[path, strict = true]
+    assert[r.ok and damage[r] eq '' and _reads_whole[r] and about[path].summed]
+    e = entries[r, 1][1]
+    assert[len[e.sums] eq 16 and len[entries[opened[path], 1][1].sums] eq 0]
+    assert[same[_sum_of[slice[made, e.chunk_off, e.chunk_off + e.chunk_len]], slice[e.sums, 0, 4]]]
+    assert[same[_sum_of[slice[made, e.bloom_off, e.bloom_off + e.bloom_len]], slice[e.sums, 4, 8]]]
+    assert[same[_sum_of[slice[made, e.tok_off, e.tok_off + e.tok_len]], slice[e.sums, 8, 12]]]
+    assert[same[_sum_of[slice[made, e.index_off, e.index_off + e.index_len]], slice[e.sums, 12, 16]]]
+    for at in range[len[made]]
+        torn = set[made, at, bitxor[byte[made, at], shift[1, at % 8]]]
+        kept = store[path, torn]
+        r = opened[path, strict = true]
+        why = ''
+        if r.ok
+            why = damage[r]
+            assert[_reads_whole[r] eq (at lt 8) and damage[opened[path]] eq why]
+        else
+            why = r.reason
+        assert[starts[why, 'magpie: \'`path`\' ']]
+    --- what is refused: the footer, a block, a part of a group. A reader
+    --- that is not strict is told of the first two
+    foot = len[made] - 12 - unpack[made, len[made] - 12, 4, little = true, signed = false]
+    kept = store[path, set[made, foot + 1, 6]]
+    assert[opened[path].reason eq 'magpie: \'`path`\' is damaged: its footer does not match its checksum']
+    assert[not opened_whole[path].ok]
+    kept = store[path, made]
+    m = opened[path].footer.columns[4]
+    kept = store[path, set[made, m.block_off + 30, 1]]
+    assert[entries[opened[path], 4].reason eq 'magpie: \'`path`\' is damaged: its `m.block_len` bytes at `m.block_off` do not match their checksum']
+    kept = store[path, made]
+    p = entries[opened[path], 4][0]
+    last_byte = p.chunk_off + p.chunk_len - 1
+    kept = store[path, set[made, last_byte, bitxor[byte[made, last_byte], 1]]]
+    why = 'magpie: \'`path`\' is damaged: its `p.chunk_len` bytes at `p.chunk_off` do not match their checksum'
+    r = opened[path, strict = true]
+    prices = wanted[r, ['price']]
+    assert[damage[r] eq why and group_of[r, 0, prices].reason eq why and chunk_of[r, 4, entries[r, 4][0]].reason eq why]
+    assert[group_of[opened[path], 0, prices].ok and group_of[r, 1, prices].ok]
+    gone = rm[dir]
+
+--- a file from before the checksums is read as it was, strictly too, and
+--- written by the names it is told with none; what cannot be read of it is
+--- told where its cells are asked for
+test a_file_from_before_the_checksums_reads_as_it_did[]
+    nothing = slice[['x'], 0, 0]
+    df = _frame[]
+    made = file_of[df, 3, 0, 4, ['id'], ['name'], nothing, false]
+    old = unsummed[made]
+    assert[_digest[old] eq 'a692879fde2188b8' and same[unsummed[old], old] and len[made] - len[old] eq 5 * 2 * 16 + 5 * 4 + 8]
+    assert[not unsummed[slice[made, 0, 90]].ok and not unsummed[slice[made, 0, 9]].ok]
+    dir = 'target/crow_file_unsummed'
+    made_dir = mkdir[dir]
+    path = '`dir`/one.batch'
+    kept = store[path, old]
+    for strict in [false, true]
+        r = opened[path, strict = strict]
+        assert[r.ok and not r.footer.summed and not about[path].summed]
+        assert[_same_frames[groups_of[r, range[2], wanted[r, nothing]], df] and _reads_whole[r]]
+        assert[damage[r] eq '' and damage[r, decoded = true] eq '']
+    r = opened[path]
+    e = entries[r, 0][1]
+    kept = store[path, set[old, e.chunk_off + 2, 9]]
+    assert[damage[r] eq '' and damage[r, decoded = true] eq 'magpie: \'`path`\', column \'id\': 9 cells in a group of 2 rows']
+    --- the checksums' mark damaged is no file without them
+    kept = store[path, set[made, len[made] - 20, 0]]
+    assert[' its columns end at byte ' in opened[path].reason]
+    --- a footer that counts more columns than it holds, its checksum right
+    --- all the same, is refused as well
+    size = len[made] - 12
+    from = size - unpack[made, size, 4, little = true, signed = false]
+    assert[byte[made, from + 39] eq 5]
+    for count in [0, 4, 6, 60, 127]
+        counted = set[slice[made, from, size - 4], 39, count]
+        kept = store[path, concat[concat[concat[slice[made, 0, from], counted], _sum_of[counted]], slice[made, size, len[made]]]]
+        assert[not opened[path].ok and not opened_whole[path].ok]
     gone = rm[dir]

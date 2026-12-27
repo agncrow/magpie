@@ -1291,6 +1291,159 @@ fn metrics[dir]
         total = total + _size_of[live.path[i]]
     return frame.new[files = [len[live] + 0], batches = [_counted[b, 'batch']], segments = [_counted[b, 'segment']], stale = [_counted[b, 'stale']], rows = [int[sum[live.rows]]], bytes = [total], head = [int[max[live.last]]]]
 
+--- `verify[dir]`: the log's live files read whole, each held to the
+--- checksums it was written with: its footer, its index and every column
+--- of every group. Answers the files there are as a frame of one row:
+--- `files`, their `bytes` on disk, and `summed`, how many of them keep
+--- checksums (one from before them keeps none until a merge folds it: its
+--- cells are read, which tells a file that cannot be, not one whose
+--- values are others than were written). An error value of kind
+--- `'magpie'` where a file is damaged, cannot be read or is missing,
+--- naming each and what is amiss with it. Rows put and not yet flushed
+--- are in no file, and are not looked at
+fn verify[dir]
+    if _remote[dir]
+        got = _asked[dir, 'verify', '']
+        if not got.ok
+            return error[got.reason, 'magpie']
+        return _verified_of[got]
+    seen = map[]
+    tries = 0
+    whole = false
+    parts = _parts_of[dir]
+    while parts.ok and not whole
+        --- (a file gone since it was listed: a merge folded it, and the
+        --- listing is made once more, as where one is missing)
+        whole = tries gte 9 or len[parts.lost] eq 0
+        for i in range[len[parts.names]]
+            name = parts.names[i]
+            if name not in seen
+                checked = _checked_file['`dir`/`name`', parts.rows[i], parts.firsts[i], parts.lasts[i]]
+                if tries lt 9 and manifest.gone[checked.why]
+                    whole = false
+                else
+                    seen = set[seen, name, checked]
+        tries = tries + 1
+        if not whole
+            parts = _parts_of[dir]
+    if not parts.ok
+        return error[parts.reason, 'magpie']
+    amiss = slice[['x'], 0, 0]
+    why = _manifest_amiss[dir]
+    if len[why] gt 0
+        amiss = push[amiss, _bare[why]]
+    total = 0
+    summed = 0
+    top = -1
+    for i in range[len[parts.names]]
+        name = parts.names[i]
+        checked = seen[name]
+        total = total + checked.size
+        if checked.summed
+            summed = summed + 1
+        if len[checked.why] gt 0
+            amiss = push[amiss, checked.why]
+        else
+            --- (a batch begins past the rows of every file before it: one
+            --- that does not is another's, put under its name)
+            if parts.rows[i] lt 0 and checked.first lte top and checked.last gte checked.first
+                amiss = push[amiss, '\'`dir`/`name`\' begins at the position `checked.first`, and the files before it end at `top`']
+            top = max[top, checked.last]
+    for why in parts.lost
+        amiss = push[amiss, why]
+    if len[amiss] gt 0
+        n = len[amiss]
+        most = ''
+        if n gt 10
+            most = ', and `n - 10` more'
+        said = join[slice[amiss, 0, min[n, 10]], '; ']
+        return error['the log at \'`dir`\' is not as it was written: `said``most`', 'magpie']
+    return frame.new[files = [len[parts.names] + 0], bytes = [total], summed = [summed]]
+
+--- the live files of a log in the order of their batches' numbers: what
+--- the manifest says of a segment (its rows, its first and last position;
+--- -1 for a batch, of which it says nothing), and the batch files that
+--- are missing (`manifest.missing`)
+struct Parts [names, rows, firsts, lasts, lost]
+
+fn _parts_of[dir]
+    found = ls[dir]
+    if not found.ok
+        return error['no log at \'`dir`\': `found.reason`', 'magpie']
+    look = manifest.look_at[dir, found]
+    if not look.ok
+        return error[look.reason, 'magpie']
+    segs = sort[look.held.segments, 'number']
+    names = slice[['x'], 0, 0]
+    rows = []
+    firsts = []
+    lasts = []
+    top = -1
+    i = 0
+    j = 0
+    while i lt len[look.numbers] or j lt len[segs]
+        if j lt len[segs] and (i gte len[look.numbers] or segs.number[j] lte look.numbers[i])
+            names = push[names, '`segs.name[j]`']
+            rows = push[rows, segs.rows[j] + 0]
+            firsts = push[firsts, segs.first[j] + 0]
+            lasts = push[lasts, segs.last[j] + 0]
+            top = max[top, segs.high[j] + 0]
+            j = j + 1
+        else
+            if look.numbers[i] gt top
+                names = push[names, manifest.batch_named[look.numbers[i]]]
+                rows = push[rows, -1]
+                firsts = push[firsts, -1]
+                lasts = push[lasts, -1]
+            i = i + 1
+    return Parts[names, rows, firsts, lasts, manifest.missing[look.numbers, segs]]
+
+--- a file as `verify` found it: what is amiss (empty text for nothing),
+--- its bytes on disk, whether it keeps checksums, and its rows' first and
+--- last position
+struct Checked [why, size, summed, first, last]
+
+--- `rows`, `first` and `last` what the manifest says of it (`Parts`)
+fn _checked_file[path, rows, first, last]
+    size = _size_of[path]
+    r = fileformat.opened[path, strict = true]
+    if not r.ok
+        return Checked[_bare[r.reason], size, false, 0, -1]
+    f = r.footer
+    why = _bare[fileformat.damage[r, decoded = true]]
+    if len[why] eq 0 and rows gte 0
+        if f.rows ne rows or f.first ne first or f.last ne last
+            why = '\'`path`\' holds `f.rows` rows at the positions `f.first` to `f.last`, where the manifest names `rows` at `first` to `last`'
+    return Checked[why, size, f.summed, f.first, f.last]
+
+--- a refusal without the package's name before it, as one of several is
+--- told
+fn _bare[why]
+    if starts[why, 'magpie: ']
+        return slice[why, 8, len[why]]
+    return why
+
+--- what is wrong with one file of a log, empty text where nothing is:
+--- every part of it held to its checksum
+fn _amiss[path]
+    r = fileformat.opened[path, strict = true]
+    if not r.ok
+        return r.reason
+    return fileformat.damage[r]
+
+--- the same of the log's manifest, where it has one: its bytes read at
+--- once, since a merge may put another in its place (`opened_whole`). The
+--- listing goes by a part of it, and its other bytes had gone into a
+--- backup that no restore would have taken
+fn _manifest_amiss[dir]
+    path = '`dir`/manifest'
+    if not exists[path]
+        return ''
+    r = fileformat.opened_whole[path]
+    if not r.ok
+        return r.reason
+    return fileformat.damage[r]
+
 --- how many of the catalog's files are of a form
 fn _counted[b, which]
     picked = b[b.form eq which]
@@ -1339,17 +1492,38 @@ fn _kept[path, data]
     return ''
 
 --- whether a backup's place, a directory, holds the file already, byte
---- for byte (an older backup of the log: a batch and a segment never
---- change), and whether it holds another file under the name
+--- for byte (1; an older backup of the log: a batch and a segment never
+--- change), no file under the name (0), another one (-1) or one that
+--- cannot be read (-2)
 fn _held_already[path, data]
     if starts[path, 's3://'] or not exists[path]
         return 0
     there = file[path]
     if not there.ok
-        return -1
+        return -2
     if len[there] eq len[data] and same[there, data]
         return 1
     return -1
+
+--- why a file that keeps no checksums is not copied over the one an older
+--- backup holds under its name, empty text where it may be. Neither ever
+--- changes, so one of the two is damaged or the backup is another log's,
+--- and nothing tells which: a damaged one had been written over the only
+--- good copy
+fn _in_doubt[path, copy]
+    if starts[copy, 's3://'] or not exists[copy]
+        return ''
+    r = fileformat.opened[path]
+    if not r.ok
+        return r.reason
+    if r.footer.summed
+        return ''
+    data = file[path]
+    if not data.ok
+        return data.reason
+    if _held_already[copy, data] ne -1
+        return ''
+    return '\'`path`\' keeps no checksums, and \'`copy`\' is another file: one of the two is damaged, or the backup there is another log\'s. Back up into another place'
 
 --- bytes read from a place: an S3 object, or a file
 fn _fetched[path]
@@ -1393,7 +1567,9 @@ fn _unfinished[]
 --- copies the batches and the segments beside its files first, then marks
 --- the listing unfinished while the manifest is replaced, so what is read
 --- there is the one version or the other. A merge on another thread waits
---- for it
+--- for it. A log one of whose files is damaged is refused before anything
+--- is copied (`verify` names every one), so a backup keeps the good copy
+--- it holds of that file
 fn backup[dir, to]
     said = '`dir`'
     place = '`to`'
@@ -1438,6 +1614,9 @@ fn _copied[dir, to]
             return error[again.reason, 'magpie']
         if not same[held, again]
             return error['the files of \'`dir`\' changed as they were listed: a merge folded them', 'magpie']
+        why = _bare[_manifest_amiss[dir]]
+        if len[why] gt 0
+            return error['the log is not backed up: `why`', 'magpie']
     placed = _place[to]
     if not placed.ok
         return error[placed.reason, 'magpie']
@@ -1445,7 +1624,18 @@ fn _copied[dir, to]
     listing = ''
     cut_short = sys.bytes['`_unfinished[]``nl`']
     copied = 0
-    for name in _shipped[dir, b]
+    shipped = _shipped[dir, b]
+    --- (each file held to its checksums before one is copied: a damaged one
+    --- had been written over the good copy an older backup held)
+    for name in shipped
+        if name ne 'manifest'
+            why = _amiss['`dir`/`name`']
+            if len[why] eq 0
+                why = _in_doubt['`dir`/`name`', '`to`/`name`']
+            if len[why] gt 0
+                why = _bare[why]
+                return error['the log is not backed up: `why`', 'magpie']
+    for name in shipped
         if name ne 'manifest'
             data = file['`dir`/`name`']
             if not data.ok
@@ -1478,10 +1668,12 @@ fn _copied[dir, to]
 
 --- `restore[saved, dir]`: the files a backup's listing names copied into
 --- `dir` (made where it is not yet; an empty directory, or one whose files
---- the backup's replace), each written whole, the manifest last. Answers
+--- the backup's replace), each written whole and held to its checksums
+--- before the first takes its name, the manifest last. Answers
 --- how many files were restored. A log is read by position, so a restore
 --- followed by the batches written since is the log as it was. Refused,
---- nothing copied: a backup that is not whole, a listing naming what is no
+--- nothing in the directory changed: a backup that is not whole or holds a
+--- damaged file, a listing naming what is no
 --- file of a log, a directory holding a batch or a segment the backup
 --- does not — the log there would be neither the one nor the other
 fn restore[saved, dir]
@@ -1515,27 +1707,62 @@ fn restore[saved, dir]
         return error[done.reason, 'magpie']
     return done.count
 
---- the files brought back, under the log's moves; the log's positions
+--- the files brought back, under the log's moves: all of them written
+--- beside their names first, then each moved to its own, so a backup that
+--- cannot be read to its end changes nothing here. The log's positions
 --- changed under this process, so its tail is forgotten
 fn _restored[was, saved, dir, names]
-    restored = 0
+    parts = slice[['x'], 0, 0]
     for name in names
-        data = _fetched['`saved`/`name`']
-        if not data.ok
-            return error[data.reason, 'magpie']
-        kept = _placed[dir, name, data]
-        if not kept.ok
-            return error[kept.reason, 'magpie']
-        restored = restored + 1
+        part = _brought[saved, dir, name]
+        if not part.ok
+            _let_go[parts]
+            return error[part.reason, 'magpie']
+        parts = push[parts, part]
+    for i in range[len[names]]
+        moved = move[parts[i], '`dir`/`names[i]`']
+        if not moved.ok
+            _let_go[slice[parts, i, len[parts]]]
+            return error[moved.reason, 'magpie']
+    swept = flushed[dir]
     forgotten = sequencer.forget_log[dir]
-    return Folded[was.made, restored]
+    return Folded[was.made, len[names]]
+
+--- one file of a backup fetched and written beside its name
+fn _brought[saved, dir, name]
+    data = _fetched['`saved`/`name`']
+    if not data.ok
+        return error[data.reason, 'magpie']
+    part = _parted[dir, name, data, '`saved`/`name`']
+    if not part.ok
+        return error[part.reason, 'magpie']
+    return part
+
+--- files written beside their names and not placed, removed
+fn _let_go[parts]
+    for p in parts
+        gone = rm[p]
 
 --- a file of a log written whole into its directory: beside its name,
 --- flushed, then moved over it, so a reader of the name sees all of it or
 --- none (a follower stopped half-way through a segment had kept the half,
---- and taken it for the segment at every pass after)
-fn _placed[dir, name, data]
+--- and taken it for the segment at every pass after); `source` what a
+--- refusal calls the file that was read
+fn _placed[dir, name, data, source]
     path = '`dir`/`name`'
+    part = _parted[dir, name, data, source]
+    if not part.ok
+        return error[part.reason, 'magpie']
+    moved = move[part, path]
+    if not moved.ok
+        gone = rm[part]
+        return error[moved.reason, 'magpie']
+    return path
+
+--- the file written beside its name and flushed, and held to its
+--- checksums there: one that was damaged where it came from, or on its
+--- way, takes no place here
+fn _parted[dir, name, data, source]
     part_name = manifest.part_named[name]
     part = '`dir`/`part_name`'
     written = store[part, data]
@@ -1546,11 +1773,11 @@ fn _placed[dir, name, data]
     if not synced.ok
         gone = rm[part]
         return error[synced.reason, 'magpie']
-    moved = move[part, path]
-    if not moved.ok
+    why = _amiss[part]
+    if len[why] gt 0
         gone = rm[part]
-        return error[moved.reason, 'magpie']
-    return path
+        return error[replace[why, part, source], 'magpie']
+    return part
 
 --- a line of a follower's request, read without waiting: empty text
 --- where none has arrived whole yet, the bytes past it kept for the next
@@ -1726,7 +1953,9 @@ fn _folded_since[]
 --- calls it again, and reads the log by position between calls, as any
 --- log is read. Answers how many files came. An error value of kind
 --- `'magpie'` where the server cannot be reached within the seconds, or
---- answers other than a log's server does — nothing let go then
+--- answers other than a log's server does — nothing let go then — or a
+--- file of the leader's is damaged: it takes no place here, and the copy
+--- stays the log up to it
 fn follow[dir, host, port, seconds = 5.0]
     log_dir = _opened[dir]
     if not log_dir.ok
@@ -1752,7 +1981,7 @@ fn _held_or_fetched[dir, c, name, size]
     data = _file_from[c, name]
     if not data.ok
         return error[data.reason, 'magpie']
-    kept = _placed[dir, name, data]
+    kept = _placed[dir, name, data, name]
     if not kept.ok
         return error[kept.reason, 'magpie']
     return 1
@@ -1847,13 +2076,13 @@ fn _passed[dir, c]
                 more = _file_from[c, name]
                 if not more.ok
                     return Passed[fetched, more.reason]
-                kept = _placed[dir, name, more]
+                kept = _placed[dir, name, more, name]
                 if not kept.ok
                     return Passed[fetched, kept.reason]
                 fetched = fetched + 1
             lows = push[lows, m.segments.number[i] + 0]
             highs = push[highs, m.segments.high[i] + 0]
-        kept = _placed[dir, 'manifest', data]
+        kept = _placed[dir, 'manifest', data, 'manifest']
         if not kept.ok
             return Passed[fetched, kept.reason]
         fetched = fetched + 1
@@ -2338,7 +2567,7 @@ fn _http_answer[root, r]
     if meth eq 'POST' and trim[payload] not in ['', '{}'] and verb not in ['put', 'batch', 'commit', 'prior']
         q = '`q`&`trim[payload]`'
     writes = verb in ['put', 'batch', 'commit', 'prior', 'merge', 'sync']
-    if not writes and verb not in ['head', 'since', 'scan', 'latest', 'lookup', 'search', 'nearest', 'summary', 'batches', 'metrics']
+    if not writes and verb not in ['head', 'since', 'scan', 'latest', 'lookup', 'search', 'nearest', 'summary', 'batches', 'metrics', 'verify']
         return _http_reply[404, encode[map[error = 'no such verb: `verb`']]]
     if writes and meth ne 'POST'
         return _http_reply[405, encode[map[error = '`verb` is asked by POST']], more = 'Allow: POST\r\n']
@@ -2402,6 +2631,11 @@ fn _http_answer[root, r]
         if not answered_metrics.ok
             return _refusal[root, answered_metrics.reason]
         return _framed[answered_metrics, q]
+    if verb eq 'verify'
+        answered_verify = verify[dir]
+        if not answered_verify.ok
+            return _refusal[root, answered_verify.reason]
+        return _framed[answered_verify, q]
     if verb eq 'put' or verb eq 'batch'
         rows = _rows_in[dir, payload, q]
         if not rows.ok
@@ -2448,8 +2682,8 @@ fn _http_answer[root, r]
 --- every log under the root served over JSON, a request's path naming
 --- the log and the verb (`/orders/since`, `/orders/latest`, `/orders/lookup`,
 --- `/orders/search`, `/orders/summary`, `/orders/head`,
---- `/orders/batches`, `/orders/metrics` by GET, their arguments in the
---- query, lists as comma-separated values; `/orders/put`, `/orders/batch`,
+--- `/orders/batches`, `/orders/metrics`, `/orders/verify` by GET, their
+--- arguments in the query, lists as comma-separated values; `/orders/put`, `/orders/batch`,
 --- `/orders/commit`, `/orders/prior` by POST with the rows as JSON records
 --- in the body, `/orders/merge` and `/orders/sync` by POST), answering a
 --- frame as JSON records, a number as itself, a refusal as `{"error": …}`
@@ -2728,6 +2962,17 @@ fn _metrics_of[f]
         return error['the door answered metrics whose figures are no numbers', 'magpie']
     return frame.new[files = [n_files + 0], batches = [n_batches + 0], segments = [n_segments + 0], stale = [n_stale + 0], rows = [n_rows + 0], bytes = [n_bytes + 0], head = [n_head + 0]]
 
+--- a door's check read back into the frame `verify` builds
+fn _verified_of[f]
+    if len[f] ne 1
+        return error['the door answered no check of the files', 'magpie']
+    n_files = int[f.files[0]]
+    n_bytes = int[f.bytes[0]]
+    n_summed = int[f.summed[0]]
+    if not n_files.ok or not n_bytes.ok or not n_summed.ok
+        return error['the door answered a check whose figures are no numbers', 'magpie']
+    return frame.new[files = [n_files + 0], bytes = [n_bytes + 0], summed = [n_summed + 0]]
+
 --- a list as a query's value: separated by commas, or — where a value
 --- holds a comma, or is empty — as a JSON list under `<label>_json`
 fn _joined[label, xs]
@@ -2809,6 +3054,16 @@ test the_http_door_answers_the_verbs[]
     assert[_http_status[root, 'GET', '/../orders/head', '', ''] eq 404]
     assert[_http_status[root, 'POST', '/orders/put', 'x=1', ''] eq 400]
     assert[_http_status[root, 'POST', '/orders/sync', '', ''] eq 200]
+    --- the files held to their checksums, a damaged one named as the
+    --- request names the log
+    checked = frame_of_json[_http_body[root, 'GET', '/orders/verify', '', '']]
+    assert[checked.files eq [2] and checked.summed eq [2] and checked.bytes eq metrics['`root`/orders'].bytes]
+    assert[_http_status[root, 'POST', '/orders/verify', '', ''] eq 200 and _http_status[root, 'GET', '/orders/verify', 'upto=1', ''] eq 400]
+    good = file['`root`/orders/000000000001.batch']
+    kept = store['`root`/orders/000000000001.batch', set[good, len[good] - 14, bitxor[byte[good, len[good] - 14], 4]]]
+    told = json[_http_body[root, 'GET', '/orders/verify', '', '']]
+    assert[str[told.error] eq 'the log at \'orders\' is not as it was written: \'orders/000000000001.batch\' is damaged: its footer does not match its checksum']
+    kept = store['`root`/orders/000000000001.batch', good]
     --- a log is made by its first batch, as a path under the root
     assert[_http_body[root, 'POST', '/fresh/batch', 'x=1&by=id', posted] eq '0' and _http_body[root, 'GET', '/fresh/head', '', ''] eq '0']
     assert[_param['a=1&b=x%20y', 'b'] eq 'x y' and _param['a=1', 'c'] eq '' and _params['cols=a,b', 'cols'] eq ['a', 'b'] and _param_int['k=7', 'k', 10] eq 7 and _param_int['z=7', 'k', 10] eq 10]
@@ -4159,6 +4414,121 @@ test a_backup_is_whole_or_refused[]
     foreign = store['`copy`/listing', sys.bytes['../magpie-test-whole/manifest\n']]
     assert['which is no file of a log' in restore[copy, 'magpie-test-whole-none'].reason]
     for used in [dir, copy, 'magpie-test-whole-back']
+        gone = rm[used]
+
+--- a file whose bytes are not the ones written is told by its name, and
+--- goes no further: no merge folds it, no backup writes it over the good
+--- copy an older one holds (each had), no restore and no follower places
+--- it, nothing else changed
+test a_damaged_file_is_told_and_goes_no_further[]
+    dir = _scratch['magpie-test-verify']
+    copy = _scratch['magpie-test-verify-copy']
+    back = _scratch['magpie-test-verify-back']
+    for i in range[3]
+        a = batch[dir, frame.new[id = [i, i + 1], px = [1.5, 2.5 + i], note = ['row `i`', 'a jar']], by = ['id']]
+    sound = verify[dir]
+    assert[sound.files eq [3] and sound.summed eq [3] and sound.bytes eq metrics[dir].bytes]
+    assert[backup[dir, copy] eq 4]
+    --- a price of the second batch is another one
+    name = '000000000001.batch'
+    path = '`dir`/`name`'
+    good = file[path]
+    r = fileformat.opened[path]
+    e = fileformat.entries[r, fileformat.wanted[r, ['px']][0]][0]
+    at = e.chunk_off + e.chunk_len - 2
+    torn = set[good, at, bitxor[byte[good, at], 1]]
+    kept = store[path, torn]
+    where = 'is damaged: its `e.chunk_len` bytes at `e.chunk_off` do not match their checksum'
+    told = verify[dir]
+    assert[told.kind eq 'magpie' and told.reason eq 'the log at \'`dir`\' is not as it was written: \'`path`\' `where`']
+    folded = merge[dir]
+    assert[folded.reason eq 'magpie: \'`path`\' `where`' and sort[ls[dir]] eq ['000000000000.batch', name, '000000000002.batch', 'manifest']]
+    refused = backup[dir, copy]
+    assert[refused.reason eq 'the log is not backed up: \'`path`\' `where`' and same[file['`copy`/`name`'], good]]
+    assert[restore[copy, back] eq 4 and verify[back].files eq [3]]
+    --- the backup brings it back; one that is damaged itself changes nothing
+    assert[restore[copy, dir] eq 4 and verify[dir].ok]
+    kept = store['`copy`/`name`', torn]
+    refused = restore[copy, dir]
+    assert[refused.reason eq 'magpie: \'`copy`/`name`\' `where`' and same[file[path], good] and len[ls[dir]] eq 4]
+    gone = rm[back]
+    refused = restore[copy, back]
+    assert[not refused.ok and len[ls[back]] eq 0]
+    placed = _placed[back, name, torn, name]
+    assert[placed.reason eq 'magpie: \'`name`\' `where`' and len[ls[back]] eq 0]
+    --- a file cut short, one that is missing, one that is another's
+    kept = store[path, slice[good, 0, 100]]
+    assert[verify[dir].reason eq 'the log at \'`dir`\' is not as it was written: \'`path`\' is cut short: its end carries no footer']
+    gone = rm[path]
+    assert[verify[dir].reason eq 'the log at \'`dir`\' is not as it was written: \'`name`\' is missing']
+    kept = store[path, file['`dir`/000000000000.batch']]
+    assert[verify[dir].reason eq 'the log at \'`dir`\' is not as it was written: \'`path`\' begins at the position 0, and the files before it end at 1']
+    --- a segment that is not the one the manifest names, and a manifest
+    --- that is damaged
+    kept = store[path, good]
+    seg = merge[dir]
+    assert[verify[dir].files eq [1] and verify[dir].summed eq [1]]
+    segment = file[seg]
+    kept = store[seg, good]
+    assert[verify[dir].reason eq 'the log at \'`dir`\' is not as it was written: \'`seg`\' holds 2 rows at the positions 2 to 3, where the manifest names 4 at 0 to 5']
+    kept = store[seg, segment]
+    listing = file['`dir`/manifest']
+    kept = store['`dir`/manifest', set[listing, 40, 7]]
+    assert['\'`dir`/manifest\'' in verify[dir].reason and not verify[dir].ok]
+    --- (where no reader looks as well: a filter over the segments' names)
+    r = fileformat.opened['`dir`/manifest']
+    e = fileformat.entries[r, fileformat.wanted[r, ['name']][0]][0]
+    assert[e.bloom_len gt 0]
+    kept = store['`dir`/manifest', set[listing, e.bloom_off, bitxor[byte[listing, e.bloom_off], 1]]]
+    where = '\'`dir`/manifest\' is damaged: its `e.bloom_len` bytes at `e.bloom_off` do not match their checksum'
+    assert[scan[dir].ok and verify[dir].reason eq 'the log at \'`dir`\' is not as it was written: `where`']
+    assert[backup[dir, copy].reason eq 'the log is not backed up: `where`']
+    assert[starts[verify['magpie-test-nowhere'].reason, 'no log at \'magpie-test-nowhere\'']]
+    for used in [dir, copy, back]
+        gone = rm[used]
+
+--- a log from before the checksums is read, backed up and restored as it
+--- was, and holds newer files beside the old ones; what `verify` can tell
+--- of its files is that they cannot be read; a merge folds them into one
+--- that keeps checksums
+test a_log_from_before_the_checksums[]
+    dir = _scratch['magpie-test-before-sums']
+    copy = _scratch['magpie-test-before-sums-copy']
+    for i in range[3]
+        a = batch[dir, frame.new[id = [i, i + 1], px = [1.5, 2.5 + i], note = ['row `i`', 'a jar']], by = ['id']]
+    for name in ls[dir]
+        kept = store['`dir`/`name`', fileformat.unsummed[file['`dir`/`name`']]]
+    old = verify[dir]
+    assert[old.files eq [3] and old.summed eq [0] and old.bytes eq metrics[dir].bytes]
+    assert[latest[dir].px eq [1.5, 1.5, 1.5, 4.5] and scan[dir].id eq [0, 1, 1, 2, 2, 3]]
+    assert[backup[dir, copy] eq 4 and same[file['`copy`/000000000001.batch'], file['`dir`/000000000001.batch']]]
+    b = batch[dir, frame.new[id = [3, 9], px = [7.5, 8.5], note = ['a jar', 'new']]]
+    assert[b eq 6 and verify[dir].files eq [4] and verify[dir].summed eq [1]]
+    path = '`dir`/000000000001.batch'
+    good = file[path]
+    --- a price that is another one reads as well as the one written: it is
+    --- not copied over the backup's, which may be the good one. One that
+    --- the backup holds the same, and a file it lacks, are
+    e = fileformat.entries[fileformat.opened[path], 1][0]
+    at = e.chunk_off + e.chunk_len - 2
+    kept = store[path, set[good, at, bitxor[byte[good, at], 1]]]
+    assert[verify[dir].ok and scan[dir].px[2] ne 1.5 or scan[dir].px[3] ne 3.5]
+    refused = backup[dir, copy]
+    assert[refused.reason eq 'the log is not backed up: \'`path`\' keeps no checksums, and \'`copy`/000000000001.batch\' is another file: one of the two is damaged, or the backup there is another log\'s. Back up into another place']
+    assert[same[file['`copy`/000000000001.batch'], good] and len[ls[copy]] eq 5 and 'unfinished' not in read['`copy`/listing']]
+    kept = store[path, good]
+    assert[backup[dir, copy] eq 5 and len[ls[copy]] eq 6]
+    --- (its cells are read: a count that cannot be is told)
+    e = fileformat.entries[fileformat.opened[path], 0][0]
+    kept = store[path, set[good, e.chunk_off + 2, 9]]
+    assert[verify[dir].reason eq 'the log at \'`dir`\' is not as it was written: \'`path`\', column \'id\': 9 cells in a group of 2 rows']
+    kept = store[path, good]
+    seg = merge[dir]
+    assert[seg.ok and verify[dir].files eq [1] and verify[dir].summed eq [1]]
+    assert[latest[dir].px eq [1.5, 1.5, 1.5, 7.5, 8.5] and search[dir, 'note', ['jar']].id eq [3]]
+    gone = rm[dir]
+    assert[restore[copy, dir] eq 5 and verify[dir].summed eq [1] and scan[dir].id eq [0, 1, 1, 2, 2, 3, 3, 9]]
+    for used in [dir, copy]
         gone = rm[used]
 
 --- a log in a directory whose name begins as the pending rows' path does is

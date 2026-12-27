@@ -92,6 +92,10 @@ derive figures
     seen = written
     return magpie.metrics[_orders[]]
 
+derive as_written
+    seen = written
+    return magpie.verify[_orders[]]
+
 derive graph_nodes
     seen = written
     return kg.nodes[_graph[]]
@@ -189,6 +193,7 @@ view render[]
         p['as of: `as_of.item`'],
         p['files of the log: `len[files]`'],
         p['figures: `figures.rows`, `figures.head`'],
+        p['as written: `as_written.ok`'],
         p['nodes: `graph_nodes.id`'],
         p['edges: `graph_edges.dst`'],
         p['neighbors: `neighbors.dst`'],
