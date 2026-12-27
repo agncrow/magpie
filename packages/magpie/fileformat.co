@@ -505,10 +505,18 @@ fn group_bytes[df, from, to, cols, narrow, stems, base]
 --- bytes, `out` the magic and the groups so far, `blocks` each column's
 --- entries, `groups` the groups' row counts
 fn finish[out, blocks, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]
+    return concat[out, ending[len[out], blocks, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]]
+
+--- `ending[size, blocks, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]`:
+--- what `finish` writes after the `size` bytes of the magic and the
+--- groups, alone: a merge appends it where its segment lies, and holds no
+--- second copy of it
+fn ending[size, blocks, groups, cols, first_pos, last_pos, key_names, note_names, note_texts]
+    out = sys.bytes[0]
     offs = []
     lens = []
     for c in range[len[blocks]]
-        offs = push[offs, len[out]]
+        offs = push[offs, size + len[out]]
         lens = push[lens, len[blocks[c]]]
         out = concat[out, blocks[c]]
     rows = 0
@@ -883,6 +891,40 @@ fn entries[r, c]
         ents = push[ents, got.e]
         at = got.at
     return ents
+
+--- `group_load[r]`: about how many bytes the file's first group, its
+--- largest, takes once it is read — a cell 8 bytes, and a text or a
+--- vector what its chunk says the column unpacks to: where that is a
+--- dictionary, the mean of its texts for each row (its codes, as many
+--- bits each as number them, left out), since a document that many rows
+--- repeat takes next to nothing in the file and its whole length per row
+--- in a merge
+fn group_load[r]
+    f = r.footer
+    if len[f.groups] eq 0
+        return 0
+    rows = f.groups[0]
+    weight = 0
+    for c in range[len[f.columns]]
+        weight = weight + 8 * rows
+        kind = f.columns[c].cells
+        if kind eq 'text' or kind eq 'vector'
+            ents = entries[r, c]
+            if ents.ok
+                e = ents[0]
+                begun = _region[r, e.chunk_off, columnchunk.header[]]
+                if begun.ok
+                    raw = unpack[begun, 6, 4, little = true, signed = false]
+                    if byte[begun, 0] eq 4 and e.distinct gt 0
+                        width = 0
+                        while width lt 32 and shift[1, width] lt e.distinct
+                            width = width + 1
+                        texts = max[raw - rows * width / 8, 0]
+                        raw = int[texts * rows / e.distinct]
+                    if byte[begun, 0] eq 9
+                        raw = raw * 2
+                    weight = weight + raw
+    return weight
 
 --- `wanted[r, names]`: the columns named, as their places in the file, in
 --- the order asked — every column when none is named; an error value of
@@ -1974,6 +2016,41 @@ test a_narrow_column_is_told_of_by_what_it_holds[]
     assert[not opened_whole['`dir`/nosuch.batch'].ok]
     short = store[path, sys.bytes['no file']]
     assert['too short' in opened_whole[path].reason]
+
+--- what a file's group takes in memory is told from the file: a text many
+--- rows repeat counts for each of them, where the file holds it once
+test a_groups_load_counts_what_it_unpacks_to[]
+    long = repeat['a document of a thousand letters ', 30]
+    n = 2000
+    ids = range[n]
+    texts = []
+    words = []
+    for i in range[n]
+        texts = push[texts, long]
+        words = push[words, 'w`i`']
+    nothing = slice[['x'], 0, 0]
+    dir = 'target/crow_group_load'
+    gone = rm[dir]
+    made = mkdir[dir]
+    for spec in [['same', '2000000'], ['words', '48000'], ['ints', '16000']]
+        f = frame.new[id = ids]
+        if spec[0] eq 'same'
+            f.note = texts
+        if spec[0] eq 'words'
+            f.note = words
+            f.two = ids
+        path = '`dir`/`spec[0]`'
+        put = store[path, file_of[f, rows_per_group[f], 0, n - 1, ['id'], nothing, nothing, false]]
+        r = opened[path]
+        weight = group_load[r]
+        least = int[spec[1]]
+        if least.ok
+            assert[weight gte least and weight lt least * 1.4]
+    assert[filesize['`dir`/same'] lt 20000]
+    e = frame.new[id = [1, 2], v = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]]
+    put = store['`dir`/vectors', file_of[e, 1024, 0, 1, ['id'], nothing, ['v'], false]]
+    assert[group_load[opened['`dir`/vectors']] eq 2 * 8 + 2 * 8 + (4 + 6 * 4) * 2]
+    gone = rm[dir]
 
 --- a torn or foreign file is refused with its reason, in the kernel's words
 test a_torn_or_foreign_file_is_refused_with_its_reason[]

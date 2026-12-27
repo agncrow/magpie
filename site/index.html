@@ -701,7 +701,7 @@ ul.plain li, ol.plain li { margin: 7px 0; }
 <text class="t2" x="490" y="281">rewrites only a slice of the log.</text>
 </svg>
 </div>
-<figcaption><span class="tag">Illustrative</span>The merge holds one row group per input, so its memory stays small whatever the log's size. Readers see either the old file set or the new one, never a mix, because the manifest switches in one step.</figcaption>
+<figcaption><span class="tag">Illustrative</span>The merge holds one row group of each file it folds and the segment it writes, at most 1 GB, so its memory does not grow with the log. Readers see either the old file set or the new one, never a mix, because the manifest switches in one step.</figcaption>
 </figure>
 <div class="prose">
 <p>The retention mode determines what survives:</p>

@@ -1216,7 +1216,8 @@ fn _cands_of[df, keyed, time, bring, places, latest, latest_part, upto]
 --- `labels` — the log's keys (`keyed`) and a moment in its `time` column,
 --- each read as the log's kind where it is of another — the
 --- newest row of the files with the same keys at or before the moment
---- (by time, then by position), its `asked` columns (every column of
+--- (by time, then by position; a time that is one of the keys is matched
+--- as the time, and the row found by the others), its `asked` columns (every column of
 --- the log not among the labels' when none is named) beside the label's;
 --- missing cells where none precedes. The labels' columns come first. A
 --- row past the position `upto` (-1 for no bound) is no candidate.
@@ -1232,6 +1233,13 @@ fn asof_rows[paths, labels, keyed, time, asked, upto, waiting = []]
             return error['batch: the labels lack the key column \'`k`\'', 'magpie']
     if time not in labels.columns
         return error['batch: the labels lack the time column \'`time`\'', 'magpie']
+    --- (bars keyed by symbol and time are joined by symbol: held to its
+    --- time as a key too, a label had found the row of that very moment or
+    --- none, and nothing said)
+    same_keys = slice[['x'], 0, 0]
+    for k in keyed
+        if k ne time
+            same_keys = push[same_keys, k]
     if len[paths] eq 0
         return _joined_none[labels, asked, fileformat.no_shape[]]
     --- the log's columns to bring: every one its files hold (a file
@@ -1247,15 +1255,15 @@ fn asof_rows[paths, labels, keyed, time, asked, upto, waiting = []]
         for name in shape.names
             if name not in labels.columns and name ne '_pos'
                 bring = push[bring, name]
-    for name in concat[concat[keyed, bring], [time]]
+    for name in concat[concat[same_keys, bring], [time]]
         if name not in kinds
             return error['batch: column \'`name`\' is in none of the files read', 'magpie']
-    as_log = _asked_as[labels, keyed, time, kinds]
+    as_log = _asked_as[labels, same_keys, time, kinds]
     if not as_log.ok
         return error[as_log.reason, 'magpie']
     nl = len[labels]
     lkeys = []
-    for k in keyed
+    for k in same_keys
         lkeys = push[lkeys, _cells_of[as_log.`k`]]
     ltimes = _cells_of[as_log.`time`]
     --- each label's key, as its place among the labels' keys (-1 where it
@@ -1299,7 +1307,7 @@ fn asof_rows[paths, labels, keyed, time, asked, upto, waiting = []]
     if len[latest] eq 0 or len[bring] eq 0
         return _joined_none[labels, bring, shape]
     needed = slice[['x'], 0, 0]
-    for k in keyed
+    for k in same_keys
         needed = push[needed, k]
     needed = push[needed, time]
     needed = push[needed, '_pos']
@@ -1322,7 +1330,7 @@ fn asof_rows[paths, labels, keyed, time, asked, upto, waiting = []]
             fit = _fit_to[df, shape, needed]
             if not fit.ok
                 return error['magpie: \'`p`\': `fit.reason`', 'magpie']
-            parts_read = push[parts_read, _cands_of[fit, keyed, time, bring, places, latest, latest_part, upto]]
+            parts_read = push[parts_read, _cands_of[fit, same_keys, time, bring, places, latest, latest_part, upto]]
         else
             r = fileformat.opened[p]
             if not r.ok
@@ -1342,7 +1350,7 @@ fn asof_rows[paths, labels, keyed, time, asked, upto, waiting = []]
                 fit = _fit_to[df, shape, needed]
                 if not fit.ok
                     return error['magpie: \'`p`\': `fit.reason`', 'magpie']
-                parts_read = push[parts_read, _cands_of[fit, keyed, time, bring, places, latest, latest_part, upto]]
+                parts_read = push[parts_read, _cands_of[fit, same_keys, time, bring, places, latest, latest_part, upto]]
         for part in parts_read
             if len[part.places] gt 0
                 for x in part.places
@@ -1651,6 +1659,12 @@ test asof_is_the_kernels[]
     lone = frame.new[sym = ['s9'], ts = [5]]
     for asked in [asof_rows[paths, lone, ['sym'], 'ts', ['_pos'], -1], asof_rows[paths, frame.new[sym = ['s1'], ts = [5]], ['sym'], 'ts', ['_pos'], -1], asof_rows[paths, frame.head[lone, 0], ['sym'], 'ts', ['_pos'], -1]]
         assert[cell_kind[asked._pos] eq 'int' and not fileformat.holds_cells[asked._pos]]
+    --- a time that is one of the log's keys is matched as the time it is:
+    --- by the other keys, or by none
+    every = asof_rows[paths, labels, ['sym', 'ts'], 'ts', ['px'], -1]
+    assert[_image[every] eq _image[picked]]
+    alone = asof_rows[paths, frame.new[ts = [5, 2990, -1]], ['ts'], 'ts', ['_pos', 'sym'], -1]
+    assert[alone._pos[0] eq 0 and alone._pos[1] eq 299 and alone.sym[1] eq 's4' and not alone.sym[2].ok]
     unkeyed = asof_rows[paths, labels, nothing, 'ts', nothing, -1]
     assert[unkeyed.reason eq 'batch: an as-of join needs the log\'s keys']
     other = asof_rows[paths, labels, ['day'], 'ts', nothing, -1]

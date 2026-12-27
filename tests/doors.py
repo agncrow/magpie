@@ -172,6 +172,17 @@ NO_REQUESTS = [
     (b'POST /orders/head HTTP/1.1\r\nContent-Length: 9223372036854775807\r\n\r\n', 400),
     (b'POST /orders/head HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n', 501),
     (b'\r\n\r\n', 400),
+    (b'POST /orders/head HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n&&', 400),
+    # a method no verb is asked by, and a write asked by GET
+    (b'DELETE /orders/latest HTTP/1.1\r\nConnection: close\r\n\r\n', 405),
+    (b'GET /orders/merge HTTP/1.1\r\nConnection: close\r\n\r\n', 405),
+    # a parameter misspelt, given twice, or no truth: each had been
+    # passed over, the commit's rows written with nothing checked
+    (b'POST /orders/commit?sen=0&columns=id&equal=9 HTTP/1.1\r\nConnection: close\r\nContent-Length: 10\r\n\r\n[{"id":9}]', 400),
+    (b'POST /orders/commit?seen=0 HTTP/1.1\r\nConnection: close\r\nContent-Length: 10\r\n\r\n[{"id":9}]', 400),
+    (b'GET /orders/since?form=1 HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
+    (b'GET /orders/lookup?on=id&equal=1&equal=2 HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
+    (b'POST /orders/merge HTTP/1.1\r\nConnection: close\r\nContent-Length: 9\r\n\r\nevery=yes', 400),
     (b'GET /orders/latest?equal=%zz HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
     (b'GET /orders/nearest?column=e&vector=x HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
     # a list that is none, a count past 64 bits, a number no int equals,
@@ -301,6 +312,28 @@ def http_door(interpreted):
         s.close()
         if both.count(b'HTTP/1.1 ') != 2 or not both.startswith(b'HTTP/1.1 200 ') or b'HTTP/1.1 404 ' not in both:
             return check(name, False, f'two requests in one packet: {both!r}')
+        # a HEAD is answered by its GET's head alone, so the next answer of
+        # the connection is the next request's; and a client that waits to
+        # be told before it sends a body is told, once
+        s = socket.create_connection(('127.0.0.1', port), timeout=30)
+        s.sendall(b'HEAD /orders/latest HTTP/1.1\r\n\r\nGET /orders/head HTTP/1.1\r\n\r\n')
+        both = b''
+        while not both.endswith(b'\r\n\r\n1'):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            both += chunk
+        bare = both.split(b'\r\n\r\n')
+        if len(bare) != 3 or not bare[1].startswith(b'HTTP/1.1 200 ') or b'Content-Length: 2\r' in bare[0] or bare[2] != b'1':
+            return check(name, False, f'a HEAD, then a GET: {both!r}')
+        for rows in (b'[]', b'[ ]'):
+            s.sendall(b'POST /orders/batch HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n' % len(rows))
+            told = s.recv(65536)
+            s.sendall(rows)
+            after = s.recv(65536)
+            if told != b'HTTP/1.1 100 Continue\r\n\r\n' or not after.startswith(b'HTTP/1.1 400 '):
+                return check(name, False, f'a client that waits to be told: {told!r}, then {after!r}')
+        s.close()
         # a second program, through the verbs given the URL, in the other mode
         write(d, 'client.co', CLIENT.replace('{port}', str(port)))
         code, out, err = run(d, not interpreted, 'client.co')

@@ -258,7 +258,12 @@ time, and disjoint key ranges make `since` read every segment).
 
 The old files are deleted after the manifest names the new; a crash
 between leaves both, and the next merge removes what the manifest does
-not name. Memory is `(inputs + 1) × GROUP_BYTES`.
+not name. Memory is a group per input and the segment being written,
+which is stored at once: the tail's batches are folded a portion at a
+time, 64 MB of rows in their groups, so that neither grows with the log.
+(Until 2026-12-27 every batch of the tail went into one merge, and the
+segment so far was copied for every group it was given: 2.7 GB for six
+million rows loaded at once, 7 GB for a segment of 584 MB.)
 
 Gets: a merge in constant memory, so the log's size stops being bounded
 by RAM; compaction cost proportional to what arrived; a billion rows as
@@ -470,7 +475,8 @@ window, pivot) are the in-memory operators beside them.
 
 **The as-of join over the log**, `prior[dir, f, columns = [], upto = -1]` (named `asof` in the plan; the frame join's `'asof'` kind is a literal of the lowering, which the freeze ratchet then counted against the export — and `before` was a variable's name in parity 295, which a module's export shadows): for each
 row of `f` — the log's keys and a moment in the log's time column — the
-newest row of the log with the same keys at or before that moment,
+newest row of the log with the same keys at or before that moment
+(a time that is one of the keys is matched as the time alone),
 read from the key's run in the key-sorted segments and from the tail,
 answered beside `f`'s row (a missing row where none precedes). It is
 the frame module's `join[…, 'asof']` with the log as the right side,

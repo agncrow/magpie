@@ -34,11 +34,14 @@ with a space or an accent is written as a URL writes one
 options go by URL as they go by name (`merge?every=true`,
 `batch?by=id&stem=true`), a list as values with commas between them, or,
 where a value holds a comma, as a JSON list under the name and `_json`
-(`lookup?on=name&equal_json=["red, green"]`). A refusal is
-`{"error": …}` with status 400 — a count that is no whole number
-(`from=abc`) among them — and what is no request at all is refused
-with a status of its own and its connection closed, the door going on
-for the others.
+(`lookup?on=name&equal_json=["red, green"]`). The door merges a log only
+when it is asked to (`curl -X POST 'http://host:9000/orders/merge'`).
+
+A refusal is `{"error": …}` with status 400 — a count that is no whole
+number (`from=abc`) and a parameter the verb does not take (`sen=5` for
+`seen=5`) among them — and what is no request at all is refused with a
+status of its own and its connection closed, the door going on for the
+others.
 
 JSON has no word for a moment, and none for what kind a column without a
 value is of; it writes 10.0 as 10. So the rows of a request are read as

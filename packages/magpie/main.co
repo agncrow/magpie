@@ -832,6 +832,10 @@ fn nearest[dir, column, vector, k = 10]
 --- `put` and a flush, durable before the call answers, its rows sorted
 --- by the log's keys as `batch` sorts them
 fn commit[dir, f, seen = -1, columns = [], equal = []]
+    --- (it had gone through like a `batch`, and the caller had taken its
+    --- rows for guarded)
+    if seen gte 0 and len[columns] eq 0
+        return error['commit was given the position it read at, `seen`, and no key it read there, so nothing would be checked: name the key in columns and equal, or leave seen out', 'magpie']
     if _remote[dir]
         q_cols = _joined['columns', columns]
         q_eq = _joined['equal', equal]
@@ -1053,8 +1057,9 @@ fn _time[dir]
 --- row of `f`, which holds the log's keys and a moment in the log's time
 --- column (declared at the first batch), each read as the log's kind
 --- where it is of another, the newest row of the log with
---- the same keys at or before that moment, by time then by position,
---- its `columns` (every column of the log the labels lack, when none is
+--- the same keys at or before that moment, by time then by position
+--- (a time that is one of the keys is no key here: bars keyed by symbol
+--- and time are joined by symbol), its `columns` (every column of the log the labels lack, when none is
 --- named) beside the label's, missing cells where none precedes: the
 --- frame module's `join[…, 'asof']` with the log as the right side, read
 --- from each key's run in the key-sorted segments and the tail, the log
@@ -1134,12 +1139,15 @@ fn _moves_of[dir]
 --- key kept — or every row, with `every`, for an append-only table whose
 --- keys are its sort order and no identity; a segment cut at a gigabyte
 --- and named by its counter), the manifest switched to name it in one
---- atomic replacement, the batches removed; then, while a level holds
+--- atomic replacement, the batches removed (a tail whose groups are more
+--- than 64 MB between them is folded a portion at a time, a segment each:
+--- magpie.merger, `portions`); then, while a level holds
 --- more than eight segments, its oldest eight fold into one of the next
 --- level the same way. A stale batch a crash left behind and a segment
 --- the manifest does not name are removed with the inputs, and so is a
 --- file part a crashed process left ten minutes ago or more. Answers the
---- tail's segment's path, or '' where the tail held no batch to fold — a
+--- tail's segment's path (the first one's, of several), or '' where the
+--- tail held no batch to fold — a
 --- lone batch is folded too, so a merge answers the same however a
 --- flush cut the rows into files. A merge asked for while another thread
 --- of the process merges the log waits for it
@@ -1193,8 +1201,9 @@ fn _left_parts[dir]
                     left = push[left, '`dir`/`n`']
     return left
 
---- the merge itself: the tail folded, then each level that overflows
-fn _folded[dir, every]
+--- the merge itself: the tail folded, a portion of at most `most` bytes
+--- of rows at a time, then each level that overflows
+fn _folded[dir, every, most = 67108864]
     wrote = sequencer.flush_rows[dir]
     if not wrote.ok
         return error[wrote.reason, 'magpie']
@@ -1219,10 +1228,7 @@ fn _folded[dir, every]
     --- timing; parity 303)
     if waiting.ok and len[waiting] gt 0
         inputs = _paths_of[waiting]
-        --- the paths copied for the row (it takes its lists as values, and
-        --- `inputs` is read again below: compiled, the row had moved it)
-        named = inputs
-        folded = merger.merge_files[dir, named, every]
+        folded = merger.merge_portions[dir, merger.portions[inputs, most], every]
         if not folded.ok
             return error[folded.reason, 'magpie']
         made = folded
@@ -1880,9 +1886,10 @@ fn _passed[dir, c]
 --- verbs given a URL (`since['http://host:9000', 3]`) on the client's side
 
 --- a request as the door reads it: `state` 0 where none has arrived whole
---- yet, 1 for a whole one — its method, its path, its query as it was
---- written, its body — and the HTTP status a request that is none is
---- refused with, `why` saying so; `last` whether the connection is let go
+--- yet, 100 where its head has and the client holds the body back until it
+--- is told to go on (`Expect: 100-continue`), 1 for a whole one — its
+--- method, its path, its query as it was written, its body — and the HTTP
+--- status a request that is none is refused with, `why` saying so; `last` whether the connection is let go
 --- after the answer (a client that asked for it, HTTP/1.0's way, and
 --- every request refused here, since what follows it cannot be read);
 --- `until` the bytes it took
@@ -1924,9 +1931,19 @@ fn _http_request[c]
     if not got.ok
         return error[got.reason, 'magpie']
     r = _request_in[got.data]
-    if r.state eq 0 and got.closed
+    if (r.state eq 0 or r.state eq 100) and got.closed
         return error['closed', 'magpie']
     unread[c, slice[got.data, r.until, len[got.data]]]
+    s = stream_of[c]
+    if r.state eq 100
+        --- (told once a request: curl sends a body of a megabyte so, and
+        --- had waited a second for this word)
+        if len[sys.noted[s, 'told']] eq 0
+            sys.note[s, 'told', 'to go on']
+            sent = sys.send[s, sys.bytes['HTTP/1.1 100 Continue\r\n\r\n']]
+        return _none_yet[]
+    if r.state gt 0 and len[sys.noted[s, 'told']] gt 0
+        sys.note[s, 'told', '']
     return r
 
 --- the first request of the bytes a connection holds (`_none_yet` where
@@ -1943,17 +1960,26 @@ fn _request_in[have]
     if len[req_line] lt 2
         return _unread_request[400, 'a request begins with a method, a path and HTTP/1.1']
     length = 0
-    last = len[req_line] gt 2 and req_line[2] eq 'HTTP/1.0'
+    lengths = 0
+    waits = false
+    old = len[req_line] gt 2 and req_line[2] eq 'HTTP/1.0'
+    last = old
     for i in range[1, len[hl]]
         hdr = lower[hl[i]]
         if starts[hdr, 'content-length:']
+            before = length
             length = _length_said[slice[hdr, 15, len[hdr]]]
             if length lt 0
                 return _unread_request[400, 'a body\'s length is a count of bytes']
+            lengths = lengths + 1
+            if lengths gt 1 and length ne before
+                return _unread_request[400, 'a body has one length']
             if length gt _longest_body[]
                 return _unread_request[413, 'a body is a gigabyte or less']
         if starts[hdr, 'transfer-encoding:']
             return _unread_request[501, 'a body is sent with its Content-Length, not in chunks']
+        if starts[hdr, 'expect:'] and '100-continue' in hdr
+            waits = not old
         if starts[hdr, 'connection:']
             if 'close' in hdr
                 last = true
@@ -1962,6 +1988,8 @@ fn _request_in[have]
     begin = gap + 4
     until = begin + length
     if until gt len[have]
+        if waits and begin eq len[have]
+            return Asking[100, '', '', '', '', false, '', 0]
         return _none_yet[]
     payload = sys.text[slice[have, begin, until]]
     if not payload.ok
@@ -2027,6 +2055,8 @@ fn _phrase[http_code]
         return 'Bad Request'
     if http_code eq 404
         return 'Not Found'
+    if http_code eq 405
+        return 'Method Not Allowed'
     if http_code eq 413
         return 'Content Too Large'
     if http_code eq 431
@@ -2036,12 +2066,18 @@ fn _phrase[http_code]
     return 'Internal Server Error'
 
 --- an HTTP response: the status, JSON as the body
-fn _http_reply[http_code, payload]
+fn _http_reply[http_code, payload, more = '']
     nl = '\r\n'
     why = _phrase[http_code]
     n = len[sys.bytes[payload]]
-    top = 'HTTP/1.1 `http_code` `why``nl`Content-Type: application/json`nl`Content-Length: `n``nl`Connection: keep-alive`nl``nl`'
+    top = 'HTTP/1.1 `http_code` `why``nl`Content-Type: application/json`nl`Content-Length: `n``nl``more`Connection: keep-alive`nl``nl`'
     return concat[sys.bytes[top], sys.bytes[payload]]
+
+--- a response as a HEAD is answered: its head, the length the body would
+--- have in it, and no body (with one, the client had read the rows as its
+--- next answer)
+fn _head_alone[wire]
+    return slice[wire, 0, find[wire, sys.bytes['\r\n\r\n']] + 4]
 
 --- a response that says its connection is let go after it
 fn _closing[wire]
@@ -2094,6 +2130,77 @@ fn _refusal[root, why]
     said = replace[why, '\'`root`/', '\'']
     whole = canonical[root]
     return _http_reply[400, encode[map[error = replace[said, '\'`whole`/', '\'']]]]
+
+--- the parameters a verb of the door takes: `lists`, whose values may be
+--- given as JSON under the name and `_json`, `numbers`, `truths`, `texts`
+struct Takes [lists, numbers, truths, texts]
+
+fn _takes[verb]
+    none = slice[['x'], 0, 0]
+    if verb eq 'since' or verb eq 'scan'
+        return Takes[['columns'], ['from', 'upto'], none, none]
+    if verb eq 'latest'
+        return Takes[['columns', 'equal'], ['upto'], none, ['lo', 'hi']]
+    if verb eq 'lookup'
+        return Takes[['on', 'equal', 'columns'], none, none, none]
+    if verb eq 'search'
+        return Takes[['words'], ['k', 'snippet'], none, ['column']]
+    if verb eq 'nearest'
+        return Takes[['vector'], ['k'], none, ['column']]
+    if verb eq 'summary'
+        return Takes[['by', 'of', 'how', 'on', 'ops', 'equal'], ['upto'], none, ['lo', 'hi']]
+    if verb eq 'put'
+        return Takes[['by', 'narrow', 'kinds'], none, ['stem'], ['time']]
+    if verb eq 'batch'
+        return Takes[['by', 'narrow', 'kinds'], none, ['stem', 'flush'], ['time']]
+    if verb eq 'commit'
+        return Takes[['columns', 'equal', 'kinds'], ['seen'], none, none]
+    if verb eq 'prior'
+        return Takes[['columns', 'kinds'], ['upto'], none, none]
+    if verb eq 'merge'
+        return Takes[none, none, ['every'], none]
+    return Takes[none, none, none, none]
+
+--- why a request's parameters are none of its verb's, empty where they
+--- are: one the verb does not take, one given twice, a number left empty,
+--- a truth that is none. Each had been passed over: `sen=5` for `seen=5`
+--- had let a commit through with nothing checked, a commit's `by=id` had
+--- made a log without keys, of `equal=1&equal=2`, as some clients write a
+--- list, the first alone had been read, and `every=yes` had been a no.
+--- (`empty=columns`, which Magpie's own clients send, goes with any verb,
+--- and so do `x` and `_`, which say nothing: a client's way to start a
+--- query, or to have no cache answer it)
+fn _misasked[verb, qs]
+    takes = _takes[verb]
+    named = concat[concat[takes.lists, takes.numbers], concat[takes.truths, takes.texts]]
+    given = slice[['x'], 0, 0]
+    for piece in split[qs, '&']
+        pair = split[piece, '=']
+        value = join[slice[pair, 1, len[pair]], '=']
+        said = slice[value, 0, min[len[value], 40]]
+        name = pair[0]
+        for one in takes.lists
+            if name eq '`one`_json'
+                name = one
+        if name in named
+            if name in given
+                if name in takes.lists
+                    return '\'`name`\' is given twice: a list is one parameter, its values with commas between them, or as JSON under `name`_json'
+                return '\'`name`\' is given twice'
+            given = push[given, name]
+            if name in takes.numbers and len[value] eq 0
+                return '\'`name`\' is a whole number, not \'\''
+            if name in takes.truths and lower[value] not in ['true', 'false', '1', '0']
+                return '\'`name`\' is true or false, not \'`said`\''
+        else
+            if name eq 'empty' and value ne 'columns'
+                return '\'empty\' is columns, not \'`said`\''
+            if len[piece] gt 0 and name not in ['empty', 'x', '_']
+                odd = slice[name, 0, min[len[name], 40]]
+                if len[named] eq 0
+                    return '`verb` takes no parameter, and was given \'`odd`\''
+                return '`verb` takes no \'`odd`\': it takes `_words[named]`'
+    return ''
 
 --- the kinds a request names for its columns, `kinds=at:moment,px:float`
 fn _kinds_told[qs]
@@ -2201,6 +2308,8 @@ fn _http_answer[root, r]
     if r.state ne 1
         return _http_reply[r.state, encode[map[error = r.why]]]
     meth = r.meth
+    if meth not in ['GET', 'HEAD', 'POST']
+        return _http_reply[405, encode[map[error = 'a verb is asked by GET or by POST']], more = 'Allow: GET, HEAD, POST\r\n']
     loc = r.loc
     q = r.qs
     payload = r.payload
@@ -2224,9 +2333,18 @@ fn _http_answer[root, r]
     log_path = join[names, '/']
     dir = '`root`/`log_path`'
     --- (a verb that takes no rows has its query in the body as well, where
-    --- it is too long for a head)
-    if meth eq 'POST' and len[payload] gt 0 and verb not in ['put', 'batch', 'commit', 'prior']
-        q = '`q`&`payload`'
+    --- it is too long for a head; `{}` is the body of a client that sends
+    --- JSON and has nothing to say)
+    if meth eq 'POST' and trim[payload] not in ['', '{}'] and verb not in ['put', 'batch', 'commit', 'prior']
+        q = '`q`&`trim[payload]`'
+    writes = verb in ['put', 'batch', 'commit', 'prior', 'merge', 'sync']
+    if not writes and verb not in ['head', 'since', 'scan', 'latest', 'lookup', 'search', 'nearest', 'summary', 'batches', 'metrics']
+        return _http_reply[404, encode[map[error = 'no such verb: `verb`']]]
+    if writes and meth ne 'POST'
+        return _http_reply[405, encode[map[error = '`verb` is asked by POST']], more = 'Allow: POST\r\n']
+    misasked = _misasked[verb, q]
+    if len[misasked] gt 0
+        return _refusal[root, misasked]
     --- (what a client goes on from is a row's position for good, whatever
     --- becomes of this process: `head`, `since`, `scan` and `metrics` answer
     --- of the rows that are on the disk, those put flushed first)
@@ -2284,14 +2402,12 @@ fn _http_answer[root, r]
         if not answered_metrics.ok
             return _refusal[root, answered_metrics.reason]
         return _framed[answered_metrics, q]
-    if meth ne 'POST'
-        return _http_reply[404, encode[map[error = 'no such verb: `verb`']]]
     if verb eq 'put' or verb eq 'batch'
         rows = _rows_in[dir, payload, q]
         if not rows.ok
             return _refusal[root, rows.reason]
         --- (`flush=false` is a put: its rows wait for the sequencer's flush)
-        if verb eq 'put' or lower[_param[q, 'flush']] eq 'false'
+        if verb eq 'put' or lower[_param[q, 'flush']] in ['false', '0']
             answered_put = put[dir, rows, by = _params[q, 'by'], time = _param[q, 'time'], narrow = _params[q, 'narrow'], stem = _param_so[q, 'stem']]
             if not answered_put.ok
                 return _refusal[root, answered_put.reason]
@@ -2388,6 +2504,8 @@ fn door[root, port, host = '127.0.0.1', rounds = 0]
                         wire = _refusal[root, wire.reason]
                     if req.last
                         wire = _closing[wire]
+                    if req.meth eq 'HEAD'
+                        wire = _head_alone[wire]
                     sent = sys.send[stream_of[c], wire]
                     answered = answered + 1
                     if req.last or not sent.ok
@@ -3434,6 +3552,35 @@ test a_merge_folds_the_tail_into_a_segment[]
     assert[d eq 7 and batches[dir].number eq [0, 2, 3, 4]]
     gone = rm[dir]
 
+--- a tail of more rows than a merge holds at once is folded a portion at
+--- a time, two files at the least, listed at once, and reads the same:
+--- every one of its files had been held together, the whole of a large
+--- load
+test a_large_tail_is_folded_in_portions[]
+    dir = _scratch['magpie-test-portions']
+    for i in range[7]
+        w = batch[dir, frame.new[id = [i, i + 1], qty = [i * 10, i * 10 + 1], note = ['row `i`', 'over it']], by = ['id']]
+    before = latest[dir]
+    paths = _paths_of[batches[dir]]
+    cuts = []
+    for p in merger.portions[paths, 1]
+        cuts = push[cuts, len[p]]
+    assert[cuts eq [2, 2, 2, 1]]
+    whole = merger.portions[paths, 67108864]
+    assert[len[whole] eq 1 and whole[0] eq paths]
+    assert[len[merger.portions[['`dir`/000000000099.batch', '`dir`/nosuch'], 1]] eq 1]
+    assert[_folded[dir, false, 1] eq '`dir`/S000000000001.segment']
+    files = batches[dir]
+    assert[files.form eq ['segment', 'segment', 'segment', 'segment'] and files.level eq [1, 1, 1, 1]]
+    assert[files.number eq [0, 2, 4, 6] and files.high eq [1, 3, 5, 6] and files.first eq [0, 4, 8, 12] and files.last eq [3, 7, 11, 13]]
+    assert[files.rows eq [3, 3, 3, 2] and head[dir] eq 13]
+    after = latest[dir]
+    assert[after.id eq before.id and after.qty eq before.qty and after.note eq before.note and after._pos eq before._pos]
+    assert[lookup[dir, ['id'], ['3']].qty eq [30] and lookup[dir, ['id'], ['4']].qty eq [31, 40]]
+    more = batch[dir, frame.new[id = [2], qty = [99], note = ['the last']]]
+    assert[more eq 14 and merge[dir] eq '`dir`/S000000000005.segment' and latest[dir, equal = ['2']].qty eq [99]]
+    gone = rm[dir]
+
 --- a level that holds more than eight segments folds its oldest eight
 --- into one of the next level, and the table reads the same throughout
 test levels_fold_when_they_overflow[]
@@ -3673,6 +3820,36 @@ test the_door_takes_the_verbs_options[]
     --- a query in the body of a POST is one, beside the one of the line
     found = _ask[root, 'POST', '/log/lookup', 'on=id', 'equal=1&columns=px']
     assert[starts[found, 'HTTP/1.1 200 OK'] and '"px":' in found and '"text"' not in found]
+    --- a parameter the verb does not take is refused, one given twice, and
+    --- a number left empty: none of them is passed over
+    nl = '\n'
+    row = '[{"id": 7, "px": 0.3, "text": "x"}]'
+    before = head['`root`/log']
+    for odd in ['sen=5', 'seen=5', 'seen=', 'by=id', 'time=at', 'columns=id&equal=7&equal=8', 'columns=id&equal=7&equal_json=[]']
+        assert[starts[_ask[root, 'POST', '/log/commit', odd, row], 'HTTP/1.1 400']]
+    for odd in ['equals=1', 'from=1', 'upto=5&upto=6', 'lo_json=[1]', 'upto', 'columns=id&columns=px', 'empty=rows', '=1']
+        assert[starts[_ask[root, 'GET', '/log/latest', odd, ''], 'HTTP/1.1 400']]
+    for odd in ['stem=yes', 'flush=no', 'flush', 'every=true']
+        assert[starts[_ask[root, 'POST', '/log/batch', odd, row], 'HTTP/1.1 400']]
+    assert[starts[_ask[root, 'POST', '/log/put', 'flush=true', row], 'HTTP/1.1 400']]
+    assert[head['`root`/log'] eq before]
+    assert['latest takes no \'equals\': it takes columns, equal, upto, lo and hi' in str[json[_http_body[root, 'GET', '/log/latest', 'equals=1', '']].error]]
+    assert['head takes no parameter, and was given \'upto\'' in str[json[_http_body[root, 'GET', '/log/head', 'upto=1', '']].error]]
+    assert['its values with commas between them' in str[json[_http_body[root, 'GET', '/log/lookup', 'on=id&on=px&equal=1&equal=2', '']].error]]
+    assert['merge takes no \'{"every": true}\': it takes every' in str[json[_http_body[root, 'POST', '/log/merge', '', '{"every": true}']].error]]
+    assert['\'every\' is true or false, not \'yes\'' in str[json[_http_body[root, 'POST', '/log/merge', 'every=yes', '']].error]]
+    for fine in ['', 'x=1', 'x=1&empty=columns', '&upto=1&', '_=1767259800000&columns=&lo=&hi=']
+        assert[starts[_ask[root, 'GET', '/log/latest', fine, ''], 'HTTP/1.1 200 OK']]
+    for nothing in ['{}', ' ', '`nl`']
+        assert[starts[_ask[root, 'POST', '/log/merge', 'every=0', nothing], 'HTTP/1.1 200 OK']]
+    --- a verb is asked by GET, HEAD or POST, and one that writes by POST
+    refused = _ask[root, 'DELETE', '/log/latest', '', '']
+    assert[starts[refused, 'HTTP/1.1 405 Method Not Allowed'] and '\r\nAllow: GET, HEAD, POST\r\n' in refused]
+    for writer in ['put', 'batch', 'commit', 'prior', 'merge', 'sync']
+        refused = _ask[root, 'GET', '/log/`writer`', '', '']
+        assert[starts[refused, 'HTTP/1.1 405'] and '\r\nAllow: POST\r\n' in refused and '`writer` is asked by POST' in refused]
+    alone = sys.text[_head_alone[_numbered[12345]], '?']
+    assert['Content-Length: 5\r\n' in alone and ends[alone, '\r\n\r\n']]
     --- a refusal names the log as the client does
     none = _http_body[root, 'GET', '/nolog/head', '', '']
     assert['no log at \'nolog\'' in none and root not in none]
@@ -3756,6 +3933,14 @@ test a_request_is_read_whole_or_refused[]
     r = _request_in[sent]
     assert[r.state eq 1 and r.meth eq 'POST' and r.payload eq '[é]' and len[sent] - r.until eq 5]
     assert[_request_in[slice[sent, 0, r.until - 1]].state eq 0]
+    --- (a client that waits to be told before it sends the body)
+    held = sys.bytes['POST /log/put HTTP/1.1`nl`Expect: 100-continue`nl`Content-Length: 2`nl``nl`']
+    assert[_request_in[held].state eq 100 and _request_in[held].until eq 0 and _request_in[slice[held, 0, len[held] - 1]].state eq 0]
+    assert[_request_in[concat[held, sys.bytes['[']]].state eq 0 and _request_in[concat[held, sys.bytes['[]']]].state eq 1]
+    assert[_request_in[sys.bytes['POST /log/put HTTP/1.0`nl`Expect: 100-continue`nl`Content-Length: 2`nl``nl`']].state eq 0]
+    assert[_request_in[sys.bytes['POST /log/put HTTP/1.1`nl`Connection: close`nl`Expect: 100-continue`nl`Content-Length: 2`nl``nl`']].state eq 100]
+    assert[_request_in[sys.bytes['POST /x HTTP/1.1`nl`Content-Length: 1`nl`Content-Length: 1`nl``nl`5']].state eq 1]
+    assert[_request_in[sys.bytes['POST /x HTTP/1.1`nl`Content-Length: 1`nl`Content-Length: 2`nl``nl`55']].state eq 400]
     codes = []
     for top in ['GET /x HTTP/1.1`nl`Content-Length: -100', 'GET /x HTTP/1.1`nl`Content-Length: 1e3', 'GET /x HTTP/1.1`nl`Content-Length:', 'GET /x HTTP/1.1`nl`Content-Length: 99999999999', 'GET /x HTTP/1.1`nl`Transfer-Encoding: chunked', 'GET', '']
         bad = _request_in[sys.bytes['`top``nl``nl`']]
@@ -3860,6 +4045,18 @@ test an_asof_join_reads_each_keys_run[]
     again = prior[dir, labels, ['px']]
     assert[again.px[0] eq 2.0 and again.px[2] eq 6.0]
     assert[prior[dir, labels, ['px'], 2].px[2] eq 5.0]
+    --- a log whose time is one of its keys, as bars are kept: each label's
+    --- last bar at or before it, in batches, pending, and merged
+    bars = _scratch['magpie-test-asof-bars']
+    u = batch[bars, frame.new[sym = ['A', 'A', 'B', 'A'], t = [10, 20, 15, 30], px = [1.0, 2.0, 5.0, 3.0]], by = ['sym', 't'], time = 't']
+    u = put[bars, frame.new[sym = ['B', 'A'], t = [35, 20], px = [6.0, 2.5]]]
+    for pass in range[2]
+        j = prior[bars, labels]
+        assert[j.columns eq ['sym', 't', 'tag', 'px']]
+        assert[j.px[0] eq 2.5 and j.px[2] eq 6.0 and j.px[4] eq 2.5 and not j.px[1].ok and not j.px[3].ok]
+        m = merge[bars]
+    assert[prior[bars, frame.new[sym = ['B'], t = [34]], upto = 3].px[0] eq 5.0]
+    gone = rm[bars]
     unkeyed = _scratch['magpie-test-asof-unkeyed']
     u = batch[unkeyed, frame.new[sym = ['A'], t = [1]]]
     assert[prior[unkeyed, labels].kind eq 'magpie']

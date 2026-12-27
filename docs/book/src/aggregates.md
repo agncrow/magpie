@@ -42,7 +42,13 @@ false
 pruned by its statistics, decoded for the columns named alone, filtered
 by the predicates, grouped and reduced one group at a time, and the
 partials are combined, so the rows are never held as one frame. It answers what
-`group` answers over `scan` of the same rows. `prior` is the as-of join
-over the log: for each label's keys and moment, the newest row at or
-before it, from the key's run; with `upto`, as of that position, so a
-training set a position names comes out the same at every run.
+`group` answers over `scan` of the same rows: over the log, then, and
+not its table. A key that was written twice is counted twice, until a
+merge happens to fold both versions into one segment. For numbers of
+each key's newest row alone, reduce the frame `latest` answers.
+
+`prior` is the as-of join over the log: for each label's keys and
+moment, the newest row at or before it; with `upto`, as of that
+position, so a training set a position names comes out the same at every
+run. The log's time is matched as a time also where it is one of the
+keys: bars keyed by symbol and time are joined by symbol.

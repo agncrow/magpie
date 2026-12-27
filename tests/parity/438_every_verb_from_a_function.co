@@ -7,6 +7,25 @@
 use magpie, frame, sys
 use kg, features
 
+--- variables named as some of the package's functions name theirs: a
+--- program is free to, and is answered the same (interpreted, a `t` had
+--- stopped it at its first `commit`)
+t = 1
+n = 1
+f = 1
+k = 1
+at = 1
+by = 1
+of = 1
+on = 1
+dir = 1
+key = 1
+rows = 1
+last = 1
+held = 1
+said = 1
+path = 1
+
 fn wrote[n]
     b = magpie.batch['parity-438/a', frame.new[id = [n], qty = [n * 10]], by = ['id']]
     return b.ok
@@ -42,6 +61,12 @@ fn added[dir, id, qty, seen]
 
 fn added_at[dir, id, qty]
     c = magpie.commit[dir, frame.new[id = [id], qty = [qty]], magpie.head[dir]]
+    if not c.ok
+        return c.reason
+    return 'position `c`'
+
+fn added_blind[dir, id, qty]
+    c = magpie.commit[dir, frame.new[id = [id], qty = [qty]]]
     return c.ok
 
 fn newest[dir, columns, lo, hi]
@@ -157,6 +182,7 @@ log[held_until[a, frame.new[id = [5], qty = [50]]]]
 log[added[a, 3, 31, -1]]
 log[added[a, 3, 31, 9]]
 log[added_at[a, 6, 60]]
+log[added_blind[a, 6, 60]]
 log[newest[a, ['qty'], '', '']]
 log[newest[a, slice[['x'], 0, 0], '2', '4']]
 log[newest[a, ['none'], '', '']]

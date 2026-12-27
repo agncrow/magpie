@@ -43,6 +43,29 @@ listing says `unfinished` while files of the old one are replaced;
 batches or segments the backup does not, since the log there would be
 neither the one nor the other.
 
+## When a log is merged, and what that takes
+
+A log is merged when a program asks for it, and never by itself: no write
+merges it, and none of the servers does (the Kafka server folds only the
+two logs it keeps for its groups). A program calls `merge` when it suits
+it, after a load or once an hour, or a client of the HTTP server asks for
+one (`curl -X POST 'http://host:9000/orders/merge'`). A log that is never
+merged loses nothing by it but time: each flush leaves a file, and a read
+looks through them all.
+
+`merge` folds the batch files into a segment sorted by the log's keys,
+and eight segments of a level into one of the next. Of a log with keys it
+keeps the newest row of each and drops the ones before it;
+`merge[dir, every = true]` (`/orders/merge?every=true`) keeps them all,
+for a log whose history is read, by `prior` or by `since`.
+
+It holds a row group of each file it folds and the segment it writes, not
+the log: a large load is folded in portions of 64 MB of rows, a segment
+each, and a segment ends at a gigabyte. Readers see the files as they
+were until the last of them is written, then the segments. Reckon with 0.7 GB of memory
+after a load of millions of rows, and two to four times a segment's size
+where a level folds into a large one.
+
 ## A manifest that is missing
 
 A log's `manifest` file names its keys, its merged segments and its time

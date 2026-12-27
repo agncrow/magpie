@@ -43,7 +43,9 @@ once, as the catalog's `pending` row; the flush the put asks for writes
 them as a batch file (`later`: at once under `crow run -i`, on a thread
 compiled), or `sync` does now, and `batch` is a put
 and a flush, durable before it answers, its rows read by nobody until
-they are written.
+they are written. A program that comes to its last line waits for the
+flush; a compiled one that ends itself with `exit[0]` does not, and calls
+`sync` first.
 
 Every read of the process shows a put at once and waits for no disk. The
 position of a row that is still pending is not yet its own for good: the
