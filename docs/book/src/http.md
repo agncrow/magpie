@@ -33,7 +33,8 @@ options go by URL as they go by name (`merge?every=true`,
 `batch?by=id&stem=true`), a list as values with commas between them, or,
 where a value holds a comma, as a JSON list under the name and `_json`
 (`lookup?on=name&equal_json=["red, green"]`). A refusal is
-`{"error": …}` with status 400, and what is no request at all is refused
+`{"error": …}` with status 400 — a count that is no whole number
+(`from=abc`) among them — and what is no request at all is refused
 with a status of its own and its connection closed, the door going on
 for the others. The block above runs the door's loop three rounds with
 nobody connecting; a client's session in both modes is tests/doors.py.

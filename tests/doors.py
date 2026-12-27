@@ -171,6 +171,13 @@ NO_REQUESTS = [
     (b'\r\n\r\n', 400),
     (b'GET /orders/latest?equal=%zz HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
     (b'GET /orders/nearest?column=e&vector=x HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
+    # a list that is none, a count past 64 bits, a number no int equals,
+    # and groups that have no order
+    (b'GET /orders/lookup?on=id&equal_json=5 HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
+    (b'POST /orders/batch?by_json=%7B%22a%22%3A1%7D HTTP/1.1\r\nConnection: close\r\nContent-Length: 10\r\n\r\n[{"id":7}]', 400),
+    (b'GET /orders/since?from=99999999999999999999 HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
+    (b'GET /orders/lookup?on=qty&equal=1e400 HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
+    (b'GET /shapes/summary?by=e&of=id&how=sum HTTP/1.1\r\nConnection: close\r\n\r\n', 400),
     (b'POST /orders/batch HTTP/1.1\r\nConnection: close\r\nContent-Length: 3\r\n\r\n{]x', 400),
     (b'GET /' + b'a' * 70000, 431),
 ]
@@ -211,6 +218,12 @@ def http_door(interpreted):
         wanted = ('nosuch', 'no log at', 'conflict: id = 2 was written')
         if not all(status == 400 and want in body for (status, body), want in zip(refused, wanted)):
             return check(name, False, f'a refused verb: {refused}')
+        # an as-of join of rows that hold every column of the log is those
+        # rows (it had ended the door)
+        made = http(port, 'POST', '/shapes/batch?by=id&time=at', '[{"id": 1, "at": 5, "e": [1.0, 0.0]}, {"id": 2, "at": 6, "e": [0.0, 1.0]}]')
+        whole_row = http(port, 'POST', '/shapes/prior', '[{"id": 1, "at": 9, "e": [2.0, 2.0]}]')
+        if made != (200, '0') or whole_row != (200, '[{"at":9,"e":[2.0,2.0],"id":1}]'):
+            return check(name, False, f'a join of whole rows: {made}, {whole_row}')
         # what is no request is refused, and the door answers the next
         for sent, want in NO_REQUESTS:
             got = raw(port, sent)
@@ -269,34 +282,39 @@ def shared(leader_interpreted):
 def astray(interpreted):
     """A server that lists a file out of the log's directory is refused,
     and nothing is written there: the names it sent had been taken for
-    paths as they were."""
-    name = f'a server that lists a path out of the log is refused ({mode(interpreted)})'
+    paths as they were. One that counts past 64 bits — its files, or a
+    file's bytes — is refused too: it had ended the follower's program."""
+    name = f'a server that answers as no log does is refused ({mode(interpreted)})'
     d = fresh('astray')
     l = socket.socket()
     l.bind(('127.0.0.1', 0))
     l.listen(4)
     port = l.getsockname()[1]
 
+    many = b'9' * 20
+    listings = [b'2\n000000000000.batch 4\n../astray 4\n', many + b'\n', b'1\n000000000000.batch 4\n']
+
     def serve():
-        while True:
+        for listing in listings:
             try:
                 c, _ = l.accept()
             except OSError:
                 return
             try:
                 c.recv(4096)
-                c.sendall(b'2\n000000000000.batch 4\n../astray 4\n')
+                c.sendall(listing)
                 while c.recv(4096):
-                    c.sendall(b'4\nhey!')
+                    c.sendall(many + b'\nhey!')
             except OSError:
                 pass
             c.close()
 
     threading.Thread(target=serve, daemon=True).start()
     try:
-        write(d, 'follow.co', "use magpie\n\ngot = magpie.follow['copy', '127.0.0.1', {port}]\nlog[got.reason]\nlog[exists['astray']]\n".replace('{port}', str(port)))
+        write(d, 'follow.co', "use magpie\n\nfor i in range[3]\n    got = magpie.follow['copy', '127.0.0.1', {port}]\n    log[got.reason]\nlog[exists['astray']]\n".replace('{port}', str(port)))
         code, out, err = run(d, interpreted, 'follow.co')
-        want = f"following '127.0.0.1:{port}': the server listed '../astray', which is no file of a log\nfalse\n"
+        said = f"following '127.0.0.1:{port}': "
+        want = f"{said}the server listed '../astray', which is no file of a log\n{said}the server answered no listing of a log\n{said}the log's server answered no file for '000000000000.batch'\nfalse\n"
         check(name, code == 0 and out == want and not os.path.exists(os.path.join(d, 'astray')), f'{code} {out!r}, wanted {want!r}: {err[-400:]}')
     finally:
         l.close()

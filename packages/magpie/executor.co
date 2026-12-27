@@ -447,6 +447,12 @@ fn summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto]
     for n in concat[concat[by, of], on]
         if n not in shape.names
             return error['batch: column \'`n`\' is in none of the files read', 'magpie']
+    kinds = _kinds_of[shape]
+    for b in by
+        if kinds[b] eq 'vector'
+            --- (its rows are in the keys' order, and vectors have none: the
+            --- sort had ended the program)
+            return error['batch: column \'`b`\' holds vectors, which a summary has no order for: group by another column', 'magpie']
     --- every path opened first, as the kernel opens them: a file's reader,
     --- or the tail's pending rows read whole, one group of their own
     readers = []
@@ -473,8 +479,6 @@ fn summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto]
     for c in on
         if c not in pcols
             pcols = push[pcols, c]
-    --- the columns' kinds: the answer's
-    first_kinds = _kinds_of[shape]
     keys_seen = map[]
     key_cells = []
     totals = []
@@ -525,7 +529,7 @@ fn summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto]
                     key_cells = push[key_cells, part.cells]
                     for a in range[len[of]]
                         totals[a] = push[totals[a], part.partials[a]]
-    return _answer[first_kinds, paths[0], by, of, how, key_cells, totals]
+    return _answer[kinds, paths[0], by, of, how, key_cells, totals]
 
 --- whether a path names the tail's pending rows (`<dir>/.pending@first-last`)
 fn _pending_path[p]
@@ -1245,8 +1249,11 @@ fn asof_rows[paths, labels, keyed, time, asked, upto]
         if name not in kinds
             return error['batch: column \'`name`\' is in none of the files read', 'magpie']
     --- (the log's columns beside the labels', whichever labels there are:
-    --- of no label with a key and a moment, the answer had lacked them)
-    if len[latest] eq 0
+    --- of no label with a key and a moment, the answer had lacked them. And
+    --- labels that hold every column of the log themselves are answered as
+    --- they are: rows of no columns are none to pick from, and picking from
+    --- them had ended the program)
+    if len[latest] eq 0 or len[bring] eq 0
         return _joined_none[labels, bring]
     needed = slice[['x'], 0, 0]
     for k in keyed
@@ -1536,6 +1543,10 @@ test asof_is_the_kernels[]
     assert[got.px eq [1, 1, 4, 2, 4]]
     before = asof_rows[['`late`/000000000000.batch'], frame.new[sym = ['a'], ts = [-1.6]], ['sym'], 'ts', ['px'], -1]
     assert[len[before[before.px gt 0]] eq 0]
+    --- labels that hold every column of the log themselves are themselves
+    full = frame.new[sym = ['s1', 's9'], ts = [5, 100], px = [7.5, 8.5]]
+    same = asof_rows[paths, full, ['sym'], 'ts', nothing, -1]
+    assert[same.columns eq full.columns and same.px eq [7.5, 8.5] and same.sym eq ['s1', 's9']]
     unkeyed = asof_rows[paths, labels, nothing, 'ts', nothing, -1]
     assert[unkeyed.reason eq 'batch: an as-of join needs the log\'s keys']
     other = asof_rows[paths, labels, ['day'], 'ts', nothing, -1]

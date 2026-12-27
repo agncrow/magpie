@@ -1563,10 +1563,10 @@ fn _file_from[c, name]
     size_line = _line_waited[c]
     if not size_line.ok
         return error[size_line.reason, 'magpie']
-    m = int[size_line]
-    if not m.ok or m lt 0
+    m = _length_said[size_line]
+    if m lt 0
         return error['the log\'s server answered no file for \'`name`\'', 'magpie']
-    return _exact[c, m + 0]
+    return _exact[c, m]
 
 --- `follow[dir, host, port, seconds = 5.0]`: the files a shared log holds
 --- that `dir` lacks, fetched into it (made where it is not yet), each
@@ -1602,17 +1602,18 @@ fn _followed[was, dir, c]
     count_line = _line_waited[c]
     if not count_line.ok
         return error[count_line.reason, 'magpie']
-    n = int[count_line]
-    if not n.ok or n lt 0
+    count_n = _length_said[count_line]
+    if count_n lt 0
         return error['the server answered no listing of a log', 'magpie']
-    count_n = n + 0
     --- every entry of the listing is read before a file is asked for:
     --- the entries still queued had been read as a file's size. Each is
     --- held to be a file of a log's: a name is a path in this directory,
     --- and the server's word for it had been taken (`../profile`)
     names = slice[['x'], 0, 0]
     sizes = []
-    for i in range[count_n]
+    --- (counted, and no list of the count made: a server that answers a
+    --- count past any log's had ended the follower's program)
+    while len[names] lt count_n
         entry = _line_waited[c]
         if not entry.ok
             return error[entry.reason, 'magpie']
@@ -1622,9 +1623,7 @@ fn _followed[was, dir, c]
             return error['the server listed \'`name`\', which is no file of a log', 'magpie']
         size = -1
         if len[pieces] gt 1
-            told = int[pieces[1]]
-            if told.ok
-                size = told + 0
+            size = _length_said[pieces[1]]
         names = push[names, name]
         sizes = push[sizes, size]
     fetched = 0
@@ -1715,7 +1714,8 @@ fn _none_yet[]
 fn _unread_request[http_code, why]
     return Asking[http_code, '', '', '', '', true, why, 0]
 
---- a body's length by its header's text: digits alone, -1 for another
+--- a length or a count by its text (a body's header's, a line of a
+--- follower's server): digits alone, eighteen at most, -1 for another
 --- (`-100` had been taken, and the bytes before the body's start asked
 --- for, which stopped the door)
 fn _length_said[said]
@@ -1796,20 +1796,17 @@ fn _param[qs, label]
 
 --- a query's value as a list of text, split at commas; empty for none.
 --- Under `<label>_json` it is a JSON list instead, whose texts may hold
---- a comma or be empty; an error value where that is no list
+--- a comma or be empty; an error value where that is no such list
 fn _params[qs, label]
-    out = slice[['x'], 0, 0]
-    listed = _param[qs, '`label`_json']
-    if len[listed] gt 0
-        spelled = json[listed]
-        if not spelled.ok
-            return error['\'`label`_json\' is no JSON list', 'magpie']
-        for x in spelled
-            out = push[out, str[x]]
-        return out
+    spelled = _param[qs, '`label`_json']
+    if len[spelled] gt 0
+        told = doors.listed[spelled]
+        if not told.ok
+            return error['\'`label`_json\' is `told.reason`', 'magpie']
+        return told
     value = _param[qs, label]
     if len[value] eq 0
-        return out
+        return slice[['x'], 0, 0]
     return split[value, ',']
 
 --- whether a query says a thing is so: `every=true`, `every=1`
@@ -1817,15 +1814,21 @@ fn _param_so[qs, label]
     value = lower[_param[qs, label]]
     return value eq 'true' or value eq '1'
 
---- a query's value as an int, or the fallback
+--- a query's value as an int, the fallback where the query names none; an
+--- error value for what is no int of 64 bits. (`from=abc` had been read as
+--- no `from` at all, and answered the whole log, and `seen=abc` had
+--- checked a commit against another snapshot than the one asked; a number
+--- past 64 bits had ended the door)
 fn _param_int[qs, label, fallback]
     value = _param[qs, label]
     if len[value] eq 0
         return fallback
     n = int[value]
     if not n.ok
-        return fallback
-    return n + 0
+        return error['\'`label`\' is a whole number, not \'`value`\'', 'magpie']
+    if n gt 9223372036854775807 or n lt -9223372036854775808
+        return error['\'`label`\' is a whole number of 64 bits, not \'`value`\'', 'magpie']
+    return wrap[n]
 
 --- a status's words
 fn _phrase[http_code]
@@ -2317,7 +2320,11 @@ test the_http_door_answers_the_verbs[]
     assert[_http_status[root, 'POST', '/orders/sync', '', ''] eq 200]
     --- a log is made by its first batch, as a path under the root
     assert[_http_body[root, 'POST', '/fresh/batch', 'x=1&by=id', posted] eq '0' and _http_body[root, 'GET', '/fresh/head', '', ''] eq '0']
-    assert[_param['a=1&b=x%20y', 'b'] eq 'x y' and _param['a=1', 'c'] eq '' and _params['cols=a,b', 'cols'] eq ['a', 'b'] and _param_int['k=7', 'k', 10] eq 7 and _param_int['k=z', 'k', 10] eq 10]
+    assert[_param['a=1&b=x%20y', 'b'] eq 'x y' and _param['a=1', 'c'] eq '' and _params['cols=a,b', 'cols'] eq ['a', 'b'] and _param_int['k=7', 'k', 10] eq 7 and _param_int['z=7', 'k', 10] eq 10]
+    for odd in ['k=z', 'k=2.5', 'k=1e3', 'k=99999999999999999999', 'k=-9223372036854775809']
+        said = _param_int[odd, 'k', 10]
+        assert['\'k\' is a whole number' in said.reason]
+    assert[_param_int['k=-9223372036854775808', 'k', 10] eq -9223372036854775807 - 1 and _param_int['k=9223372036854775807', 'k', 10] eq 9223372036854775807]
     assert[_joined['on', ['a', 'b']] eq '&on=a%2Cb' and _joined['on', []] eq '' and _one['lo', 'x y'] eq '&lo=x%20y']
     --- a refused verb is answered, 400 and why: a lookup of a column no
     --- file holds, a log that is not there, and a commit's conflict (each
@@ -2668,11 +2675,13 @@ fn _no_int_number[value]
 
 --- a number that is no int as text, asked of a column of ints read as
 --- floats: the int it equals (`10.0`), or `form` 0 where it equals none
---- (`2.5`)
+--- (`2.5`; `1e400` and `nan`, whose floor there is none of: asked for, it
+--- had ended the program)
 fn _int_of_number[value]
     x = float[trim[value]]
-    if x eq floor[x] and x lt 9200000000000000000.0 and x gt -9200000000000000000.0
-        return Want[1, wrap[int[x]], 0.0, '']
+    if x lt 9200000000000000000.0 and x gt -9200000000000000000.0
+        if x eq floor[x]
+            return Want[1, wrap[int[x]], 0.0, '']
     return Want[0, 0, 0.0, '']
 
 --- `_find_in[paths, columns, vals, names, musts]`: `_find_rows` over
@@ -3194,7 +3203,15 @@ test the_door_takes_the_verbs_options[]
     for list in [['a'], ['a', 'b'], ['a,b', 'c'], [''], ['', 'x'], ['50% & more = ?']]
         assert[_params[slice[_joined['equal', list], 1, len[_joined['equal', list]]], 'equal'] eq list]
     assert[_joined['equal', slice[['x'], 0, 0]] eq '']
-    assert['no JSON list' in _params['equal_json=nothing', 'equal'].reason]
+    for odd in ['nothing', '5', 'true', '"a"', '{"a":1}', '[null]', '[["a"]]']
+        packed = encode[odd, 'url']
+        assert['\'equal_json\' is ' in _params['equal_json=`packed`', 'equal'].reason]
+        assert[starts[_ask[root, 'GET', '/log/lookup', 'on=id&equal_json=`packed`', ''], 'HTTP/1.1 400']]
+    --- a count that is none is refused, and not read as one not given
+    for odd in ['abc', '2.5', '99999999999999999999']
+        for asked in ['since', 'latest', 'summary']
+            assert[starts[_ask[root, 'GET', '/log/`asked`', 'of=px&how=sum&from=`odd`&upto=`odd`', ''], 'HTTP/1.1 400']]
+        assert[starts[_ask[root, 'POST', '/log/commit', 'columns=id&equal=1&seen=`odd`', '[{"id": 1, "px": 0.3, "text": "x"}]'], 'HTTP/1.1 400']]
     assert[starts[_ask[root, 'POST', '/log/batch', 'flush=false', '[]'], 'HTTP/1.1 400']]
     gone = rm[root]
 
@@ -3463,6 +3480,7 @@ test a_column_of_vectors_is_held_and_searched_by_a_vector[]
     assert[nearest[dir, 'e', [1.0, 0.1], 2].id eq ['a', 'd']]
     assert[latest[dir].e[3] eq [2.0, 0.0]]
     assert[summary[dir, [], ['n'], ['count']].n_count eq [4]]
+    assert[summary[dir, ['e'], ['n'], ['count']].reason eq 'batch: column \'e\' holds vectors, which a summary has no order for: group by another column']
     assert[not lookup[dir, ['e'], ['[1, 0]']].ok]
     assert[not nearest[dir, 'e', [1.0, 0.0, 0.0], 2].ok]
     assert[not nearest[dir, 'n', [1.0, 0.0], 2].ok]
@@ -3614,6 +3632,11 @@ test a_log_of_two_kinds_is_refused_by_name[]
     ints = _scratch['magpie-test-widened-ints']
     held = batch[ints, frame.new[id = [1], qty = [10]], by = ['id']]
     assert[lookup[ints, ['qty'], ['2.5']].reason eq 'batch: column \'qty\': \'2.5\' is no int']
+    --- a number past every int, and one that is none: no int either
+    for odd in ['1e400', '-1e400', 'nan', '99999999999999999999']
+        assert[lookup[ints, ['qty'], [odd]].reason eq 'batch: column \'qty\': \'`odd`\' is no int']
+        assert[latest[ints, equal = [odd]].reason eq 'batch: column \'id\': \'`odd`\' is no int']
+        assert[commit[ints, frame.new[id = [2], qty = [20]], seen = 0, columns = ['id'], equal = [odd]].reason eq 'batch: column \'id\': \'`odd`\' is no int']
     gone = rm[ints]
     assert[batch[wide, frame.new[id = [3], qty = [3]]].reason eq 'batch: column \'qty\' holds float in the log at \'magpie-test-widened\', and int in the rows put — a column keeps the kind it was first written in']
     assert[merge[wide].ok]

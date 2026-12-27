@@ -62,6 +62,35 @@ fn plain[name]
         return false
     return '/' not in name and '\\' not in name and '\n' not in name
 
+--- `listed[given]`: a JSON list of texts, numbers and bools as a list of
+--- text, a number as Crow writes it (`1.0` as `1`); an error value for
+--- what is no JSON, no list, or a list that holds a null, a list or an
+--- object, which are the text of nothing. (A loop over a value that is no
+--- list ends the program: `5` for a list had ended the door)
+fn listed[given]
+    if not starts[trim[given], '[']
+        return error['no JSON list', 'magpie']
+    spelled = json[given]
+    if not spelled.ok
+        return error['no JSON list', 'magpie']
+    out = slice[['x'], 0, 0]
+    for x in spelled
+        written = encode[x]
+        if written eq 'null' or starts[written, '['] or starts[written, '{']
+            return error['a JSON list that holds `written`, which is no text and no number', 'magpie']
+        out = push[out, str[x]]
+    return out
+
+--- a list written as JSON is its texts, and anything else is refused
+test a_json_list_is_its_texts[]
+    assert[listed['["a,b", "", 1, 2.5, true]'] eq ['a,b', '', '1', '2.5', 'true'] and len[listed[' [ ] ']] eq 0]
+    for other in ['5', '{"a":1}', '"abc"', 'true', 'null', '', 'a', '[1', '[1]]']
+        said = listed[other]
+        assert[said.reason eq 'no JSON list']
+    for held in ['[null]', '["a", [1]]', '[{"a":1}]']
+        said = listed[held]
+        assert['which is no text' in said.reason]
+
 --- a name is one directory's, or none
 test a_logs_name_is_one_directory[]
     assert[plain['orders'] and plain['orders.v1'] and plain['clicks:web'] and plain['..a']]

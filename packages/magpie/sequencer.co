@@ -502,12 +502,12 @@ fn _parsed[kind, value]
     v = trim[value]
     if kind eq 'int' or kind eq 'moment'
         n = int[v]
-        if not n.ok
+        if not n.ok or n gt 9223372036854775807 or n lt -9223372036854775808
             return error['\'`value`\' is no int', 'magpie']
         form = 1
         if kind eq 'moment'
             form = 6
-        return Cell[form, n, 0.0, '']
+        return Cell[form, wrap[n], 0.0, '']
     if kind eq 'float'
         x = float[v]
         if not x.ok
@@ -1419,7 +1419,9 @@ fn _imaged[t, said]
         --- until a put was taken)
         return _refused[held, '']
     if len[held.keys] eq 0
-        return _refused[held, 'batch: the log at \'`held.dir`\' has no keys, so no row is the newest of one']
+        --- (the log as the caller named it: a door had told a client where
+        --- on its disk the log lies)
+        return _refused[held, 'batch: the log at \'`said`\' has no keys, so no row is the newest of one']
     table = _table_of[held, said]
     if not table.ok
         return _refused[held, table.reason]

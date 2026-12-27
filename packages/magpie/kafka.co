@@ -500,7 +500,15 @@ fn _first_from[dir, stamp]
     rows = magpie.since[dir, first, first, ['at']]
     if not rows.ok
         return error[rows.reason, 'kafka']
-    return Stamped[first + 0, int[rows.at[0]]]
+    --- (milliseconds, whether the log holds ints or moments, as a fetch
+    --- sends them: a moment had been answered in seconds, and a log whose
+    --- `at` is text had closed the client's connection)
+    held = cell_kind[rows.at]
+    if held eq 'moment'
+        return Stamped[first + 0, millis_of[rows.at, 0, 1][0]]
+    if held ne 'int'
+        return error['the log at \'`dir`\' is no topic: its \'at\' holds no moments or milliseconds', 'kafka']
+    return Stamped[first + 0, ints_of[rows.at, 0, 1][0]]
 
 fn _answer_list_offsets[root, version, body]
     count = unpack[body, 4, 4]
@@ -1293,6 +1301,17 @@ test a_fetch_keeps_to_its_bytes[]
     assert[unpack[o, 15, 2] eq 0 and unpack[o, 17, 8] eq 1010 and unpack[o, 25, 8] eq 2]
     assert[unpack[o, 39, 8] eq 1020 and unpack[o, 47, 8] eq 4]
     assert[unpack[o, 61, 8] eq -1 and unpack[o, 69, 8] eq -1]
+    --- a log another program made, its stamps moments, is answered in
+    --- milliseconds, and one whose stamps are text with an error
+    early = moment[1700000000.25]
+    late = moment[1700000009.5]
+    m = magpie.batch['`root`/m', frame.new[at = [early, late], key = ['k', 'k'], value = ['v', 'w']]]
+    o = _asked[root, 2, 1, concat[pack[-1, 4], _warray[[concat[_wstr['m'], _warray[[concat[pack[0, 4], pack[1700000001000, 8]], concat[pack[0, 4], pack[5, 8]]]]]]]]]
+    assert[unpack[o, 15, 2] eq 0 and unpack[o, 17, 8] eq 1700000009500 and unpack[o, 25, 8] eq 1]
+    assert[unpack[o, 39, 8] eq 1700000000250 and unpack[o, 47, 8] eq 0]
+    x = magpie.batch['`root`/x', frame.new[at = ['a', 'b'], key = ['k', 'k'], value = ['v', 'w']]]
+    o = _asked[root, 2, 1, concat[pack[-1, 4], _warray[[concat[_wstr['x'], _warray[[concat[pack[0, 4], pack[5, 8]]]]]]]]]
+    assert[len[o] gt 0 and unpack[o, 15, 2] eq -1 and unpack[o, 17, 8] eq -1 and unpack[o, 25, 8] eq -1]
     plain = magpie.batch['`root`/plain', frame.new[qty = [1]]]
     p = _asked[root, 1, 2, concat[[pack[-1, 4], pack[0, 4], pack[1, 4], _warray[[concat[_wstr['plain'], _warray[[concat[[pack[0, 4], pack[0, 8], pack[1000, 4]]]]]]]]]]]
     assert[unpack[p, _after_str[p, 8] + 8, 2] eq -1]

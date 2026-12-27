@@ -440,12 +440,15 @@ fn _entries[dir, lo_pos, stop_pos, most]
                 return error['the log at \'`dir`\' is no stream: it holds no column \'entry\'', 'redis']
             for i in range[len[rows]]
                 if most lt 0 or len[parts] lt most
-                    attrs = json[str[rows.entry[i]]]
+                    --- (a log another program made may hold any text there,
+                    --- a number or an object: read as a list, it had ended
+                    --- the door)
+                    attrs = doors.listed[str[rows.entry[i]]]
                     if not attrs.ok
                         return error['the log at \'`dir`\' is no stream: its entry at `rows._pos[i]` is no list of fields', 'redis']
                     flat = []
                     for a in attrs
-                        flat = push[flat, _bulk[str[a]]]
+                        flat = push[flat, _bulk[a]]
                     id = '`rows._pos[i]`-1'
                     parts = push[parts, _array[[_bulk[id], _array[flat]]]]
         from = upto + 1
@@ -836,6 +839,12 @@ test a_stream_is_read_from_its_start[]
     --- a log that is no stream's is no stream, and no reason to stop
     kept = magpie.batch['`root`/plain', frame.new[qty = [1]]]
     assert[starts[sys.text[_answer[root, ['XRANGE', 'plain', '-', '+']], '?'], '-ERR the log at']]
+    odd = ['5', '{"a":1}', '"abc"', 'true', 'null', 'x', '["a",null]', '["a",["b"]]']
+    kept = magpie.batch['`root`/odd', frame.new[entry = odd]]
+    for i in range[len[odd]]
+        assert[starts[sys.text[_answer[root, ['XRANGE', 'odd', '`i`', '`i`']], '?'], '-ERR the log at']]
+    kept = magpie.batch['`root`/ints', frame.new[entry = [1, 2]]]
+    assert[starts[sys.text[_answer[root, ['XREAD', 'STREAMS', 'ints', '0']], '?'], '-ERR the log at']]
     --- an error's reply is one line
     assert[sys.text[_answer[root, ['A\r\n+OK']], '?'] eq '-ERR unknown command A  +OK, or wrong number of arguments\r\n']
     gone = rm[root]
