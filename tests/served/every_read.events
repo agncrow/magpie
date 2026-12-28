@@ -55,7 +55,7 @@
   {"expect": "history: ['ann', 'bo', 'cy', 'ann']"},
   {"expect": "training: [true, true]"},
   {"expect": "freshness: [3], [4], [3500]"},
-  {"expect": "alike rows: ['ann', 'cy']"},
+  {"expect": "alike rows: ['cy', 'bo']"},
   {"expect": "defined: ['big', 'small']"},
   {"event": "fold"},
   {"expect": "latest: ['fig', 'plum', 'pear'], [1, 2, 3]"},

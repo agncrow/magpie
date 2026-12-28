@@ -37,7 +37,10 @@ so (Magpie's keys and time column, declared once).
 column and the features — through Magpie's `put`: visible to `online`
 at once, durable at the log's next flush (`sync` of the log, for at
 once). A `_pos` column a read left on the rows is dropped. It answers
-the first position the rows took.
+the first position the rows took. Append an entity's rows in the order
+of their moments: `online` answers the row written last, so one that
+comes late, of an earlier moment, is what it answers until the next is
+written, where a training set goes by the moments.
 
 ## Two reads, one log
 
@@ -48,6 +51,12 @@ the first position the rows took.
 - `history[g, from = 0, upto = -1, columns = []]`: a window of the
   group's history by position — the offline store, read a window at a
   time, with the columns named.
+
+Each flush leaves a file, so the log of a group written for long is
+merged now and then: by `magpie.merge[g.dir, every = true]`, which keeps
+every row. A plain `merge` keeps each entity's newest row alone. `online`
+answers the same after it, but the rows `history` and `training` read are
+gone: a label older than its entity's newest row finds none.
 
 ## One function for the backfill and the stream
 
@@ -95,9 +104,10 @@ comes out the same at every run.
 A column of vectors is a feature like any other: `append` writes it
 (from a matrix or a list of vectors), `online` serves the entity's
 newest embedding, `training` joins it as of each label's moment, and
-`similar[g, column, v, k = 10]` answers the entities whose embedding
-lies nearest a vector by the cosine (Magpie's `nearest`, exact), the
-group's rows with a `score`, the best first.
+`similar[g, column, v, k = 10]` answers the `k` entities whose embedding
+lies nearest a vector by the cosine (Magpie's `nearest`, exact): each
+one's newest row with a `score`, the best first, its older embeddings
+passed over.
 
 ## Freshness and the registry
 

@@ -1,2 +1,2 @@
 name = 'measure'
-deps = map[vectors = 'github.com/agncrow/crow/packages/vectors@main', kg = '../../packages/kg', magpie = '../../packages/magpie']
+deps = map[vectors = 'github.com/agncrow/pie/packages/vectors@v0.1.0', kg = '../../packages/kg', magpie = '../../packages/magpie']

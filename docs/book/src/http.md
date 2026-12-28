@@ -46,7 +46,9 @@ others.
 JSON has no word for a moment, and none for what kind a column without a
 value is of; it writes 10.0 as 10. So the rows of a request are read as
 the log holds them: a text in a column of moments is the moment it
-writes in ISO 8601, a 10 in a column of floats is a float. A first
+writes in ISO 8601, a 10 in a column of floats is a float. A moment
+asked for (`on=at&equal=2026-01-01T09:30:00Z`) is written so too, or as
+its milliseconds. A first
 batch, whose log holds nothing yet, may name its kinds:
 
 ```
@@ -59,6 +61,11 @@ of a `/ticks/prior` are read the same way, their keys and their times as
 the log's. A value that is none of its column's kind is refused, naming
 both. The verbs given a URL say the kinds themselves, so a frame sent
 over HTTP is the frame a directory would hold.
+
+Lists of numbers, all of one length, make a column of vectors. Any other
+list, and an object, is kept as text, the JSON it is (`{"a": 1}` as
+`{"a":1}`), and so is each value of a column whose values are of several
+kinds.
 
 The block above runs the door's loop three rounds with
 nobody connecting; a client's session in both modes is tests/doors.py.

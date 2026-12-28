@@ -60,14 +60,6 @@ fn _before[a, b]
         return a.group lt b.group
     return a.row lt b.row
 
---- the place of the hit kept that ranks last
-fn _last_at[kept]
-    at = 0
-    for i in range[1, len[kept]]
-        if _before[kept[at], kept[i]]
-            at = i
-    return at
-
 --- the hits in the answer's order: the greater score first, then the
 --- earlier position, file, group and row
 fn _ranked[hits]
@@ -144,7 +136,6 @@ fn nearest_rows[paths, column, query, k, waiting = []]
         asked = push[asked, float[x]]
     uq = _unit[asked]
     best = []
-    readers = map[]
     pending = map[]
     holding = false
     for fi in range[len[paths]]
@@ -171,7 +162,6 @@ fn nearest_rows[paths, column, query, k, waiting = []]
             r = fileformat.opened[p]
             if not r.ok
                 return error[r.reason, 'magpie']
-            readers = set[readers, fi, r]
             --- (a file written before the column was: nothing to score)
             if _column_at[r, column] gte 0
                 holding = true
@@ -187,32 +177,56 @@ fn nearest_rows[paths, column, query, k, waiting = []]
     --- columns grew is missing the newer ones' cells)
     --- (each group a hit lies in read once, however many hits it holds:
     --- read again for every hit, the ten nearest of one group had read
-    --- it ten times — six of a search's seven seconds, interpreted)
+    --- it ten times — six of a search's seven seconds, interpreted. And
+    --- only its hits' rows kept of it: every group had been held until
+    --- the last was read, half the log for a thousand of its rows)
     fetched = map[]
-    sources = []
-    labels = slice[['x'], 0, 0]
+    firsts = []
+    asked_of = []
     which = []
     rows = []
     scores = []
     for h in _ranked[best]
         at = '`h.file`:`h.group`'
         if at not in fetched
-            fetched = set[fetched, at, len[sources]]
-            if h.file in pending
-                sources = push[sources, pending[h.file]]
-            else
-                r = readers[h.file]
-                every = fileformat.wanted[r, slice[['x'], 0, 0]]
-                if not every.ok
-                    return error[every.reason, 'magpie']
-                read_g = fileformat.group_of[r, h.group, every]
-                if not read_g.ok
-                    return error[read_g.reason, 'magpie']
-                sources = push[sources, read_g]
-            labels = push[labels, paths[h.file]]
-        which = push[which, fetched[at]]
-        rows = push[rows, h.row]
+            fetched = set[fetched, at, len[firsts]]
+            firsts = push[firsts, h]
+            asked_of = push[asked_of, slice[[0], 0, 0]]
+        i = fetched[at]
+        which = push[which, i]
+        rows = push[rows, len[asked_of[i]]]
+        asked_of[i] = push[asked_of[i], h.row]
         scores = push[scores, h.score]
+    sources = []
+    labels = slice[['x'], 0, 0]
+    for i in range[len[firsts]]
+        h = firsts[i]
+        whole_g = frame.new[]
+        if h.file in pending
+            whole_g = pending[h.file]
+        else
+            r = fileformat.opened[paths[h.file]]
+            if not r.ok
+                return error[r.reason, 'magpie']
+            every = fileformat.wanted[r, slice[['x'], 0, 0]]
+            if not every.ok
+                return error[every.reason, 'magpie']
+            read_g = fileformat.group_of[r, h.group, every]
+            if not read_g.ok
+                return error[read_g.reason, 'magpie']
+            whole_g = read_g
+        held = []
+        held = push[held, whole_g]
+        named = slice[['x'], 0, 0]
+        named = push[named, paths[h.file]]
+        none = []
+        for row in asked_of[i]
+            none = push[none, 0]
+        taken = fileformat.rows_at[held, named, none, asked_of[i], shape]
+        if not taken.ok
+            return error[taken.reason, 'magpie']
+        sources = push[sources, taken]
+        labels = push[labels, paths[h.file]]
     whole = fileformat.rows_at[sources, labels, which, rows, shape]
     if not whole.ok
         return error[whole.reason, 'magpie']
@@ -222,7 +236,11 @@ fn nearest_rows[paths, column, query, k, waiting = []]
 --- the best k with one more column's rows offered: each present row
 --- scored, its position read beside it. A row whose cosine is no number
 --- (its vector holds a value that is none) is no answer: kept, no other
---- had come before it, and it was the nearest to every query
+--- had come before it, and it was the nearest to every query. The best
+--- are kept as a heap, the one that ranks last in front, so a row that
+--- takes its place finds the next such in a few steps (looked for among
+--- them all, the nearest sixty thousand of a million rows had taken a
+--- minute)
 fn _scored[best, col, positions, uq, fi, g, k, column]
     w = vector_width[col]
     if w ne len[uq]
@@ -236,9 +254,6 @@ fn _scored[best, col, positions, uq, fi, g, k, column]
     --- to the width pass, and each number of every row was read through a
     --- growing int — 50 ms where the kernel took 9)
     total = len[flat]
-    last = -1
-    if len[out] gte k
-        last = _last_at[out]
     at = 0
     row = 0
     while at lt total
@@ -247,14 +262,32 @@ fn _scored[best, col, positions, uq, fi, g, k, column]
             s = _score[flat, at, w, uq]
             if s eq s
                 h = Hit[s, positions[row], fi, g, row]
-                if last lt 0
+                if len[out] lt k
+                    i = len[out]
                     out = push[out, h]
-                    if len[out] gte k
-                        last = _last_at[out]
+                    rises = i gt 0
+                    while rises
+                        over = shift[i - 1, -1]
+                        rises = _before[out[over], h]
+                        if rises
+                            out[i] = out[over]
+                            out[over] = h
+                            i = over
+                            rises = i gt 0
                 else
-                    if _before[h, out[last]]
-                        out[last] = h
-                        last = _last_at[out]
+                    if _before[h, out[0]]
+                        out[0] = h
+                        i = 0
+                        sinks = true
+                        while sinks
+                            low = 2 * i + 1
+                            if low + 1 lt k and _before[out[low], out[low + 1]]
+                                low = low + 1
+                            sinks = low lt k and _before[h, out[low]]
+                            if sinks
+                                out[i] = out[low]
+                                out[low] = h
+                                i = low
         at = at + w
         row = row + 1
     return out
@@ -347,3 +380,36 @@ test nearest_is_the_kernels[]
     assert[by_id.reason eq 'batch: column \'id\' holds int, not vectors']
     below = nearest_rows[paths, 'e', [1.0, 0.0], -1]
     assert[below.reason eq 'batch: nearest answers at most k rows, and k is -1']
+
+--- the nearest k are the first k of them all, whatever k is: over three
+--- files, many rows of one score among them
+test the_nearest_k_are_the_first_k_of_all[]
+    nothing = slice[['x'], 0, 0]
+    dir = 'target/crow_nearest_heap'
+    if exists[dir]
+        gone = rm[dir]
+    made = mkdir[dir]
+    paths = nothing
+    at = 0
+    for n in [200, 1, 90]
+        ids = []
+        rows = []
+        for i in range[n]
+            x = float[(at + i) * 37 % 23] - 11.0
+            y = float[(at + i) * 11 % 7] - 3.0
+            ids = push[ids, at + i]
+            rows = push[rows, tensor[[x, y]]]
+        f = frame.new[id = ids, e = rows]
+        made_at = merger.write_batch[dir, at, at, f, nothing, nothing]
+        assert[made_at.ok]
+        paths = push[paths, '`made_at`']
+        at = at + n
+    whole = nearest_rows[paths, 'e', [1.0, 0.5], 1000]
+    assert[len[whole] eq 291]
+    for i in range[1, 291]
+        assert[whole.score[i - 1] gt whole.score[i] or (whole.score[i - 1] eq whole.score[i] and whole._pos[i - 1] lt whole._pos[i])]
+    for k in [1, 2, 3, 4, 7, 8, 64, 199, 200, 201, 290, 291, 292]
+        some = nearest_rows[paths, 'e', [1.0, 0.5], k]
+        first = frame.head[whole, k]
+        assert[some.id eq first.id and some.score eq first.score and some._pos eq first._pos and some.columns eq whole.columns]
+        assert[some.e[len[some] - 1] eq first.e[len[first] - 1]]

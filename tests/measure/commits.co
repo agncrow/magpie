@@ -1,0 +1,133 @@
+--- commits a second into one log, each on the disk when it answers: eight
+--- threads of one process each counting up a key of its own, then the same
+--- eight on a single key, then one thread writing a batch of one row after
+--- another. Commits that arrive while a flush runs share the next one. Over
+--- one key each waits for the one before it, whose row it builds on, and
+--- one that finds a newer row than it had read is refused and tried again.
+--- N commits a thread. Interpreted, the threads run one after another, so
+--- the numbers of the compiled program are the measure
+use magpie, frame, memory
+
+n = int[env['N', '100']]
+d = 'measure-commits'
+gone = rm[d]
+
+--- what a thread did: its commits taken and refused, -1 while it runs
+struct Counted [won, refused]
+
+--- a key's count read and written back one higher, `n` times
+fn counted_up[d, key, n]
+    won = 0
+    refused = 0
+    count = 0
+    at = -1
+    while won lt n
+        held = magpie.latest[d, equal = [key]]
+        if not held.ok
+            log['latest: `held.reason`']
+            return Counted[won, refused]
+        count = int[held.n[0]]
+        at = int[held._pos[0]]
+        c = magpie.commit[d, frame.new[id = [key], n = [count + 1]], seen = at, columns = ['id'], equal = [key]]
+        if c.ok
+            won = won + 1
+        else
+            if not starts[c.reason, 'conflict:']
+                log['commit: `c.reason`']
+                return Counted[won, refused]
+            refused = refused + 1
+    return Counted[won, refused]
+
+--- (a function runs once at a time in the background, so each thread is
+--- one of its own)
+fn first[d, key, n]
+    remember['first', counted_up[d, key, n]]
+    return 0
+
+fn second[d, key, n]
+    remember['second', counted_up[d, key, n]]
+    return 0
+
+fn third[d, key, n]
+    remember['third', counted_up[d, key, n]]
+    return 0
+
+fn fourth[d, key, n]
+    remember['fourth', counted_up[d, key, n]]
+    return 0
+
+fn fifth[d, key, n]
+    remember['fifth', counted_up[d, key, n]]
+    return 0
+
+fn sixth[d, key, n]
+    remember['sixth', counted_up[d, key, n]]
+    return 0
+
+fn seventh[d, key, n]
+    remember['seventh', counted_up[d, key, n]]
+    return 0
+
+fn eighth[d, key, n]
+    remember['eighth', counted_up[d, key, n]]
+    return 0
+
+--- the eight started, each on its key, and the seconds until all are done
+fn timed[d, names, ids, n]
+    for name in names
+        remember[name, Counted[-1, 0]]
+    a = now[]
+    later[first, d, ids[0], n]
+    later[second, d, ids[1], n]
+    later[third, d, ids[2], n]
+    later[fourth, d, ids[3], n]
+    later[fifth, d, ids[4], n]
+    later[sixth, d, ids[5], n]
+    later[seventh, d, ids[6], n]
+    later[eighth, d, ids[7], n]
+    running_still = true
+    while running_still
+        sleep[1]
+        running_still = false
+        for name in names
+            if recall[name, Counted[-1, 0]].won lt 0
+                running_still = true
+    return float[now[]] - float[a]
+
+fn told_of[names]
+    won = 0
+    refused = 0
+    for name in names
+        one = recall[name, Counted[0, 0]]
+        won = won + one.won
+        refused = refused + one.refused
+    return Counted[won, refused]
+
+names = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth']
+zeros = []
+for name in names
+    zeros = push[zeros, 0]
+made = magpie.batch[d, frame.new[id = names, n = zeros], by = ['id']]
+
+secs = timed[d, names, names, n]
+told = told_of[names]
+log['eight threads, a key each: `told.won` commits, `fmt[float[told.won] / secs, decimals = 0]` a second (`told.refused` refused)']
+
+one_key = slice[['first'], 0, 0]
+for name in names
+    one_key = push[one_key, 'first']
+secs = timed[d, names, one_key, n]
+told = told_of[names]
+log['eight threads, one key: `told.won` commits, `fmt[float[told.won] / secs, decimals = 0]` a second (`told.refused` refused)']
+
+a = now[]
+for i in range[n]
+    p = magpie.batch[d, frame.new[id = ['alone'], n = [i]]]
+secs = float[now[]] - float[a]
+log['one thread, a batch of a row after another: `n` batches, `fmt[float[n] / secs, decimals = 0]` a second']
+
+--- (every commit taken is in the count, and none twice)
+table = magpie.latest[d]
+right = sum[table.n[table.id ne 'alone']] eq 16 * n
+log['the counts add up: `right`']
+gone = rm[d]

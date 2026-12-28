@@ -991,7 +991,7 @@ log[len[magpie.tail['orders', 3, 0.1]]]</code></pre>
 <figcaption><span class="tag">Illustrative</span>How a search reads a merged segment's index. The word filter and the score bounds let it skip whole row groups and whole blocks of postings without changing the answer.</figcaption>
 </figure>
 <div class="prose">
-<p>Each block records its largest term count and its shortest document, which bound the best score it can add, so a top-k query skips blocks that cannot beat the current k-th score. Two kinds of column get no index: identifier-like columns, with more distinct words than half their documents, and category-like columns, such as a symbol or a day, with fewer than one distinct word per 64 documents. Their value filters already prune, and a search scans them. Scanned or indexed, the counts are the same, so the ranking is the same. Over 100,000 short texts, a common word's top 10 took 54 ms scanned and 17 ms through the index.</p>
+<p>Each block records its largest term count and its shortest document, which bound the best score it can add, so a top-k query skips blocks that cannot beat the current k-th score. Two kinds of column get no index: identifier-like columns, with more distinct words than half their documents and than a sixteenth of all their words, and category-like columns, such as a symbol or a day, with fewer than one distinct word per 64 documents. Their value filters already prune, and a search scans them. Scanned or indexed, the counts are the same, so the ranking is the same. Over 100,000 short texts, a common word's top 10 took 54 ms scanned and 17 ms through the index.</p>
 <p>Magpie keeps each document's length exactly, where Lucene stores one byte per length, so Elasticsearch's scores differ from Magpie's after the second digit. The scores are checked against the formula computed independently in Python, and every query form against a full scan.</p>
 </div>
 </section>
@@ -999,7 +999,7 @@ log[len[magpie.tail['orders', 3, 0.1]]]</code></pre>
 <section id="vectors">
 <h3>Vector search</h3>
 <div class="prose">
-<p>A frame column can hold vectors of one width, such as embeddings, stored as 64-bit floats, or as 32-bit for a column the log declares <code>narrow</code>. <code>nearest</code> returns the k rows whose vectors have the highest cosine similarity to a query vector, computed exactly over every row, pending rows included. It agrees row for row and score for score with the flat index of Crow's vectors package. Among 100,000 vectors of width 64, the nearest 10 took 22 ms from the files, against 12 ms for that flat index over the same vectors held in memory. An approximate index such as HNSW is planned for collections where an exact scan is too slow.</p>
+<p>A frame column can hold vectors of one width, such as embeddings, stored as 64-bit floats, or as 32-bit for a column the log declares <code>narrow</code>. <code>nearest</code> returns the k rows whose vectors have the highest cosine similarity to a query vector, computed exactly over every row, pending rows included. It agrees row for row and score for score with the flat index of Pie's vectors package. Among 100,000 vectors of width 64, the nearest 10 took 22 ms from the files, against 12 ms for that flat index over the same vectors held in memory. An approximate index such as HNSW is planned for collections where an exact scan is too slow.</p>
 </div>
 <figure>
 <div class="scroll">

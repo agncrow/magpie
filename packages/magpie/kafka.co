@@ -16,6 +16,7 @@
 --- packages/magpie/kafka.co`.
 use sys
 use magpie
+use manifest
 use recordsets
 use doors
 use frame
@@ -440,6 +441,29 @@ fn _answer_fetch[root, version, body]
         return concat[pack[0, 4], out]
     return out
 
+--- a topic's end as it was last found, at which moment, and when the
+--- topic's folder had changed last then (`manifest.changed_at`)
+struct Ended [stamp, top, looked]
+
+--- a topic's high watermark for a fetch that waits, which asks at each
+--- turn of the door's loop: found anew where the topic's folder has
+--- changed since the last look, as every batch written changes it, and
+--- once a second all the same. (The files of the topic were listed at
+--- every turn, for every consumer that waits: a few of them idle beside a
+--- topic of two thousand files took all of the door's time)
+fn _end_awaited[dir, quiet = 2.5]
+    name = 'magpie.kafka/end/`dir`'
+    moment_now = float[now[]]
+    stamp = manifest.changed_at[dir, quiet]
+    kept = recall[name, Ended[-2.0, 0, 0.0]]
+    if stamp gte 0.0 and kept.stamp eq stamp and moment_now gte kept.looked and moment_now - kept.looked lt 1.0
+        return kept.top
+    top = _watermark[dir]
+    if not top.ok
+        return error[top.reason, 'kafka']
+    remember[name, Ended[stamp, top, moment_now]]
+    return top
+
 --- whether a fetch has nothing to answer yet: every partition asked is at
 --- its high watermark (a client asks to wait up to `max_wait_ms` then)
 fn _fetch_waits[root, req]
@@ -462,7 +486,7 @@ fn _fetch_waits[root, req]
             dir = _topic_dir[root, topic]
             if index ne 0 or not _named[topic] or not exists[dir]
                 return false
-            top = _watermark[dir]
+            top = _end_awaited[dir]
             if not top.ok
                 return false
             if offset ne top + 0
@@ -1575,6 +1599,41 @@ test a_fetch_keeps_to_its_bytes[]
     plain = magpie.batch['`root`/plain', frame.new[qty = [1]]]
     p = _asked[root, 1, 2, concat[[pack[-1, 4], pack[0, 4], pack[1, 4], _warray[[concat[_wstr['plain'], _warray[[concat[[pack[0, 4], pack[0, 8], pack[1000, 4]]]]]]]]]]]
     assert[unpack[p, _after_str[p, 8] + 8, 2] eq -1]
+    gone = rm[root]
+
+--- a fetch of one topic from an offset, as the door holds one that waits
+fn _fetching[topic, offset]
+    return _unframed[_request[1, 2, 1, concat[[pack[-1, 4], pack[100, 4], pack[1, 4], _warray[[concat[_wstr[topic], _warray[[concat[[pack[0, 4], pack[offset, 8], pack[1000, 4]]]]]]]]]]]]
+
+--- a fetch at its topic's end waits for rows and no longer than until
+--- they are written, asked right after a write and a while after it, and
+--- of a topic that is gone or was made anew in its place; the end of a
+--- topic whose folder is quiet is remembered, and found anew after a change
+test a_fetch_waits_for_the_rows_after_it[]
+    root = _scratch['kafka-test-waits']
+    two = frame.new[offset = [0, 1], at = [1000, 1001], key = ['k', 'k'], value = ['a', 'b']]
+    a = magpie.batch['`root`/t', two]
+    for turn in range[3]
+        assert[_fetch_waits[root, _fetching['t', 2]]]
+        assert[not _fetch_waits[root, _fetching['t', 1]] and not _fetch_waits[root, _fetching['t', 3]]]
+        sleep[30]
+    b = magpie.batch['`root`/t', two]
+    assert[b eq 2]
+    for turn in range[3]
+        assert[not _fetch_waits[root, _fetching['t', 2]] and _fetch_waits[root, _fetching['t', 4]]]
+        sleep[30]
+    m = magpie.merge['`root`/t']
+    assert[m.ok and _fetch_waits[root, _fetching['t', 4]]]
+    gone = rm['`root`/t']
+    assert[not _fetch_waits[root, _fetching['t', 4]]]
+    c = magpie.batch['`root`/t', two]
+    assert[c eq 0 and _fetch_waits[root, _fetching['t', 2]] and not _fetch_waits[root, _fetching['t', 4]]]
+    for turn in range[4]
+        sleep[40]
+        assert[_end_awaited['`root`/t', 0.02] eq 2 + turn * 2]
+        assert[_end_awaited['`root`/t', 0.02] eq 2 + turn * 2]
+        d = magpie.batch['`root`/t', two]
+        assert[_end_awaited['`root`/t', 0.02] eq 4 + turn * 2]
     gone = rm[root]
 
 --- two members of one group, each assigned its part by the leader: the

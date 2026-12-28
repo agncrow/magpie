@@ -26,7 +26,52 @@ struct Group [dir, entity, time]
 --- columns, each row's moment in `time`; nothing is written until the
 --- first `append`, which declares the log so
 fn declare[dir, entity, time]
+    return _group[_text[dir], _texts[entity], _text[time]]
+
+fn _group[dir, entity, time]
     return Group[dir, entity, time]
+
+--- What a verb is handed, read as the kind it takes: a cell of another
+--- read's rows and a value of a parsed text have one only once they are
+--- read. A value whose kind the program does know, and which is another
+--- one, is refused before the program runs, by the look at it that
+--- `_never[]` keeps from ever happening
+fn _never[]
+    return false
+
+--- a position or a count
+fn _whole[n]
+    if _never[] and n lt 0
+        return 0
+    return int[n]
+
+--- a wait
+fn _seconds[n]
+    if _never[] and n lt 0
+        return 0.0
+    return float[n]
+
+--- a name. A missing cell is none: its text is `error: null` in a compiled
+--- program, which would be asked for
+fn _text[x]
+    if _never[] and x eq ''
+        return ''
+    if type[x] eq 'error'
+        return error['a column\'s name is a missing cell', 'features']
+    return str[x]
+
+--- columns' names: a list of them, a column of a frame (the registry's
+--- `feature`), cells of one or a parsed list
+fn _texts[names]
+    if type[names] ne 'array'
+        return error['columns are named by a list, not by `names`', 'features']
+    out = slice[['x'], 0, 0]
+    for c in names
+        name = _text[c]
+        if not name.ok
+            return error['a column\'s name is a missing cell', 'features']
+        out = push[out, name]
+    return out
 
 --- feature rows appended: the entity's columns, the time column and
 --- the features, visible to `online` at once and durable within ten
@@ -73,6 +118,9 @@ fn history[g, from = 0, upto = -1, columns = []]
 --- error value of kind `'features'` where none holds one named, or
 --- where two hold one of a name, since a set has one column of a name
 fn training[labels, groups, columns = [], upto = -1]
+    return _training[labels, groups, _texts[columns], _whole[upto]]
+
+fn _training[labels, groups, columns, upto]
     if len[groups] eq 1
         only = magpie.prior[groups[0].dir, labels, columns, upto]
         if not only.ok
@@ -143,6 +191,9 @@ fn _held[g, labels, upto]
 --- feature rows it wrote. A window of less than one position is refused:
 --- it had read the whole source, appended it, and begun again for ever
 fn backfill[g, source, f, from = 0, upto = -1, per = 100000]
+    return _backfill[g, source, f, _whole[from], _whole[upto], _whole[per]]
+
+fn _backfill[g, source, f, from, upto, per]
     if per lt 1
         return error['a backfill reads windows of 1 position or more, not `per`', 'features']
     end_pos = upto
@@ -173,6 +224,9 @@ fn backfill[g, source, f, from = 0, upto = -1, per = 100000]
 --- appended; answers the last source position taken — `after` where
 --- none came in time — the loop's next `after`
 fn stream[g, source, f, after, seconds]
+    return _stream[g, source, f, _whole[after], _seconds[seconds]]
+
+fn _stream[g, source, f, after, seconds]
     fresh = magpie.tail[source, after, seconds]
     if not fresh.ok
         return error[fresh.reason, 'features']
@@ -215,9 +269,21 @@ fn freshness[g]
     out.rows = [rows + 0]
     return out
 
---- a write's moment in milliseconds: the one handed, or now where it is
---- -1
+--- a write's moment in milliseconds: the one handed, a moment (in ISO 8601
+--- where it is text, as a cell of a row is in a compiled program) or its
+--- milliseconds, or now where it is -1
 fn _when[at]
+    if type[at] eq 'moment'
+        return int[round[float[at] * 1000.0]]
+    n = int[at]
+    if n.ok
+        return _moment_of[n]
+    when = moment[str[at]]
+    if not when.ok
+        return error['`at` is no moment, in milliseconds or in ISO 8601', 'features']
+    return int[round[float[when] * 1000.0]]
+
+fn _moment_of[at]
     if at ne -1
         return at
     return int[float[now[]] * 1000.0]
@@ -227,17 +293,45 @@ fn _when[at]
 --- by the feature's name, so the newest row is its definition and the
 --- log the definitions' history); answers the position the row took
 fn define[dir, feature, g, meaning, computed = '', at = -1]
-    t = _when[at]
+    return _define[dir, feature, g, meaning, computed, _when[at]]
+
+fn _define[dir, feature, g, meaning, computed, t]
     f = frame.new[feature = [feature], log = [g.dir], entity = [join[g.entity, ',']], moment = [g.time], meaning = [meaning], computed = [computed], at = [t]]
     return magpie.put[dir, f, by = ['feature'], time = 'at']
 
---- the entities whose embedding feature `column` lies nearest the
---- vector by the cosine (Magpie's `nearest` over the group's log): the
---- group's rows with a `score`, the best first — an embedding is a
+--- the `k` entities whose embedding feature `column` lies nearest the
+--- vector by the cosine (Magpie's `nearest` over the group's log): each
+--- one's newest row with a `score`, the best first — an embedding is a
 --- feature like any other, written by `append` as a column of vectors,
---- served by `online` and joined into a training set by `training`
+--- served by `online` and joined into a training set by `training`. An
+--- entity's older embeddings, which the history holds, are passed over
+--- (they had been answered beside its newest, or in its place)
 fn similar[g, column, v, k = 10]
-    return magpie.nearest[g.dir, column, v, k]
+    return _similar[g, _text[column], v, _whole[k]]
+
+fn _similar[g, column, v, k]
+    newest = magpie.latest[g.dir, -1, push[g.entity, '_pos']]
+    if not newest.ok
+        return newest
+    m = magpie.metrics[g.dir]
+    if not m.ok
+        return m
+    rows = m.rows[0]
+    if not rows.ok
+        return error['no figures for the group at \'`g.dir`\'', 'features']
+    --- as many rows asked for as hold k newest ones on the average, and
+    --- four times as many while they do not
+    wide = k
+    if k gt 0 and len[newest] gt 0 and rows gt len[newest]
+        wide = int[float[min[k, rows]] * float[rows] / float[len[newest]] * 1.25] + 8
+    while true
+        hits = magpie.nearest[g.dir, column, v, wide]
+        if not hits.ok or len[newest] eq 0
+            return hits
+        live = join[hits, newest, ['_pos'], 'semi']
+        if len[live] gte k or len[hits] lt wide
+            return frame.head[live, k]
+        wide = wide * 4
 
 --- the registry: every feature's newest definition, in the order the
 --- newest definitions were written
@@ -391,6 +485,23 @@ test an_embedding_is_a_feature[]
     assert[whole.emb[0] eq [1.0, 0.0] and whole.emb[1] eq [0.0, 1.0]]
     near = similar[g, 'emb', [0.9, 0.1], 1]
     assert[near.user eq ['u1'] and near.score[0] gt 0.99]
+    --- an entity embedded again is found by its newest vector alone, and
+    --- comes once, however many older ones lie nearer
+    for i in range[30]
+        p = append[g, frame.new[user = ['u1'], at = [100 + i], emb = push[[], tensor[[1.0, 0.01 * float[i]]]]]]
+        assert[p eq 2 + i]
+    p = append[g, frame.new[user = ['u1', 'u3'], at = [200, 200], emb = push[push[[], tensor[[0.0, 1.0]]], tensor[[1.0, 1.0]]]]]
+    near = similar[g, 'emb', [1.0, 0.0], 3]
+    assert[near.user eq ['u3', 'u2', 'u1'] and near.at eq [200, 20, 200] and near.score[2] eq 0.0]
+    assert[similar[g, 'emb', [1.0, 0.0], 1].user eq ['u3']]
+    assert[near.columns eq similar[g, 'emb', [1.0, 0.0], 0].columns and len[similar[g, 'emb', [1.0, 0.0], 0]] eq 0]
+    assert[len[similar[g, 'emb', [1.0, 0.0], 50]] eq 3 and similar[g, 'emb', [1.0, 0.0], -1].kind eq 'magpie']
+    kept = magpie.sync[g.dir]
+    folded = magpie.merge[g.dir, every = true]
+    assert[folded.ok]
+    again = similar[g, 'emb', [1.0, 0.0], 3]
+    assert[again.user eq near.user and again.score eq near.score and len[history[g]] eq 34]
+    assert[not similar[declare['features-test-nowhere', ['user'], 'at'], 'emb', [1.0, 0.0]].ok]
     gone = rm[g.dir]
 
 test the_registry_is_a_log[]

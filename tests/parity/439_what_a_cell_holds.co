@@ -1,0 +1,173 @@
+--- A verb handed what another read answered: a position out of `_pos`, a
+--- key, a name or a vector out of a row's cell, a column of ids, the
+--- settings of a parsed text. The kinds of such values are not known until
+--- they are read, and the verbs read them: a `commit` on the position of
+--- the row it had looked up was refused, before the program ran, with
+--- "cannot reassign 'checked_to' from json to int", and so were a window up
+--- to a row's position, a summary by columns named in a table, the nearest
+--- rows to a row's own vector and the edges among the ids of a column.
+use magpie, frame, sys, math
+use kg, features
+
+fn written[dir, f, seen, column, value]
+    c = magpie.commit[dir, f, seen = seen, columns = [column], equal = [value]]
+    if not c.ok
+        return c.reason
+    return 'position `c`'
+
+fn begun[dir, f, by, time, narrow]
+    b = magpie.batch[dir, f, by = by, time = time, narrow = narrow]
+    if not b.ok
+        return b.reason
+    return 'position `b`'
+
+fn timed[dir, one, other]
+    return magpie.batch[dir, frame.new[at = [one, other], n = [1, 2]], by = ['at']]
+
+fn held_from[root, a, b, at]
+    return kg.link[root, a, 'to', b, at = at]
+
+fn asked[dir, from, columns]
+    f = magpie.scan[dir, from, columns = columns]
+    if not f.ok
+        return f.reason
+    return '`f.columns` `len[f]`'
+
+root = 'parity-439'
+gone = rm[root]
+made = mkdir[root]
+a = '`root`/a'
+first = magpie.batch[a, frame.new[id = [1, 2, 3], at = [10, 20, 30], qty = [5, 6, 7], text = ['a red fox', 'a red hen', 'blue'], e = [[1.0, 0.0], [0.0, 1.0], [0.9, 0.1]]], by = ['id'], time = 'at']
+later_one = magpie.batch[a, frame.new[id = [2, 4], at = [40, 50], qty = [8, 9], text = ['a green hen', 'red'], e = [[0.1, 0.9], [0.5, 0.5]]]]
+
+--- a row read, and another written on what it held
+row = magpie.lookup[a, ['id'], ['2']]
+last = len[row] - 1
+held = 0
+held = int[row.qty[last]]
+next = frame.new[id = [2], at = [60], qty = [held + 1], text = ['x'], e = [[0.0, 1.0]]]
+log[written[a, next, row._pos[last], 'id', row.id[last]]]
+log[written[a, next, row._pos[last], 'id', row.id[last]]]
+log[written[a, next, row._pos[last], 'text', row.text[0]]]
+log[written[a, next, row._pos[last], 'text', 'x']]
+
+--- windows and tables up to a row's position, and from one
+log[magpie.since[a, row._pos[0], row._pos[last]].id]
+log[magpie.scan[a, row._pos[0], row._pos[last], ['qty']].qty]
+log[magpie.latest[a, row._pos[last]].id]
+log[magpie.latest[a, lo = row.id[0], hi = row.id[0]].qty]
+log[magpie.latest[a, equal = [row.id[0]]].qty]
+log[len[magpie.tail[a, row._pos[last], 0.05]], len[magpie.tail[a, max[row._pos], 0.05]]]
+log[magpie.prior[a, frame.new[id = [2], at = [100]], ['qty'], row._pos[last]].qty]
+
+--- the rows like a row, and those with a word of it
+log[magpie.nearest[a, 'e', row.e[last], row._pos[0]].id]
+log[magpie.search[a, 'text', [row.text[last]], row._pos[last]].id]
+
+--- names and values kept in a table: one of them, some, or the column
+kept = magpie.batch['`root`/names', frame.new[name = ['id', 'qty'], how = ['sum', 'max'], value = ['2', '9'], store = [a, a]]]
+t = magpie.scan['`root`/names']
+log[magpie.scan[a, 0, 2, t.name].columns]
+log[magpie.scan[a, 0, 2, [t.name[1]]].columns]
+s = magpie.summary[a, [t.name[0]], [t.name[1]], [t.how[0]], on = [t.name[0]], ops = ['eq'], equal = [t.value[0]], upto = row._pos[last]]
+log[s.columns, s.qty_sum]
+log[len[magpie.lookup[t.store[0], [t.name[0]], [t.value[0]], [t.name[1]]]]]
+log[magpie.sync[t.store[0]] gt 0, magpie.head[t.store[0]]]
+
+--- a missing cell is no position, no name, no word and no value (the
+--- reason is the cell's own, `null`, where the program is interpreted)
+wider = magpie.batch['`root`/names', frame.new[name = ['more'], how = ['sum'], value = ['1'], store = [a], from = [2]]]
+gap = magpie.scan['`root`/names'].from
+log[gap[2], magpie.scan[a, gap[2], columns = ['id']].id]
+none = magpie.scan[a, gap[0]]
+log[none.ok]
+nowhere = magpie.commit[a, next, seen = gap[0], columns = ['id'], equal = ['2']]
+log[nowhere.ok]
+none = magpie.lookup[a, ['id'], [gap[0]]]
+log[none.ok]
+none = magpie.scan[a, columns = [gap[0]]]
+log[none.ok]
+none = magpie.search[a, 'text', [gap[1]]]
+log[none.ok]
+none = magpie.nearest[a, 'e', t.name[0]]
+log[none.reason]
+
+--- the settings of a parsed text
+conf = json['{"log": "`root`/b", "keys": ["id"], "time": "at", "columns": ["qty"], "words": ["red"], "k": 1, "from": 1, "upto": 2, "last": 3, "wait": 0.05, "vector": [1.0, 0.0], "equal": ["2"], "narrow": ["e"], "ids": ["a", "b", "c"], "wrong": "qty", "holes": ["red", null]}']
+log[begun[conf.log, frame.new[id = [1, 2], at = [1, 2], qty = [10, 20], text = ['a red fox', 'a hen'], e = [[1.0, 0.0], [0.0, 1.0]]], conf.keys, conf.time, conf.narrow]]
+log[begun[conf.log, frame.new[id = [1], at = [1], qty = [1], text = ['x'], e = [[1.0, 0.0]]], conf.columns, conf.time, conf.narrow]]
+log[magpie.put[conf.log, frame.new[id = [3, 2], at = [3, 4], qty = [30, 21], text = ['red', 'x'], e = [[0.0, 1.0], [1.0, 0.0]]], by = conf.keys]]
+log[magpie.scan[conf.log, conf.from, conf.upto, conf.columns].qty]
+log[magpie.latest[conf.log, conf.upto, conf.columns].qty]
+log[magpie.lookup[conf.log, conf.keys, conf.equal, conf.columns].qty]
+log[magpie.search[conf.log, 'text', conf.words, conf.k].id]
+log[magpie.nearest[conf.log, 'e', conf.vector, conf.k].id]
+log[magpie.summary[conf.log, conf.keys, conf.columns, ['sum'], upto = conf.upto].qty_sum]
+log[len[magpie.tail[conf.log, conf.upto, conf.wait]]]
+log[magpie.commit[conf.log, frame.new[id = [2], at = [5], qty = [22], text = ['y'], e = [[0.0, 1.0]]], seen = conf.last, columns = conf.keys, equal = conf.equal]]
+log[asked[conf.log, conf.from, conf.columns]]
+log[asked[conf.log, conf.from, conf.wrong]]
+log[asked[conf.log, conf.wrong, conf.columns]]
+--- (one that is not there, and a list with a hole)
+none = magpie.lookup[conf.log, conf.keys, [conf.unset]]
+log[none.reason]
+none = magpie.latest[conf.log, lo = conf.unset]
+log[none.reason]
+none = magpie.search[conf.log, 'text', conf.holes]
+log[none.reason]
+none = magpie.scan[conf.log, conf.unset]
+log[none.reason]
+
+--- a graph walked on from what a read of it answered
+g = '`root`/g'
+for pair in [['a', 'b'], ['b', 'c'], ['a', 'c'], ['c', 'd']]
+    made_edge = kg.link[g, pair[0], 'to', pair[1], 1.0, 'here', 5]
+es = magpie.scan['`g`/edges']
+log[kg.neighbors[g, es.dst[0]].dst, kg.inbound[g, es.dst[1]].src]
+log[kg.walk[g, es.src[0], es._pos[2]].id]
+log[kg.path[g, es.src[0], es.dst[3]]]
+log[len[kg.subgraph[g, es.src]], len[kg.subgraph[g, conf.ids]], len[kg.subgraph[g, [es.src[0], es.dst[0]]]]]
+log[len[kg.history[g, es.src[0], es._pos[1]]], len[kg.edges[g, es._pos[1]]]]
+log[kg.link[g, es.dst[3], 'to', es.src[0], es.weight[0], es.source[0], es.at[0]], kg.node[g, es.src[0], es.rel[0], '{}', es.at[0]]]
+put_one = kg.embed[g, es.src[0], conf.vector, es.at[0]]
+log[kg.match[g, ['?x'], [es.rel[0]], [es.dst[1]]].x, kg.match[g, [es.src[0]], ['?r'], [es.dst[2]]].r]
+near = kg.similar[g, magpie.scan['`g`/vectors'].e[0], es._pos[1]]
+log[near.id, near.score]
+none = kg.neighbors[g, conf.unset]
+log[none.reason]
+none = kg.match[g, conf.holes, [es.rel[0], es.rel[0]], ['?x', '?y']]
+log[none.reason]
+
+--- a moment, as the row holds it and as the program does
+log[timed['`root`/m', moment['2026-01-02T03:04:05.678Z'], moment['1969-12-31T23:59:58.5Z']]]
+at = magpie.scan['`root`/m'].at
+log[magpie.lookup['`root`/m', ['at'], [at[0]]].n, magpie.latest['`root`/m', lo = at[1], hi = at[1]].n, magpie.latest['`root`/m', equal = [at[0]]].n]
+log[magpie.lookup['`root`/m', ['at'], ['1767323045678']].n, magpie.latest['`root`/m', equal = ['2026-01-02T04:04:05.678+01:00']].n, magpie.latest['`root`/m', lo = '1970-01-01'].n, magpie.latest['`root`/m', hi = '-1'].n]
+log[magpie.summary['`root`/m', slice[['x'], 0, 0], ['n'], ['sum'], ['at'], ['lt'], [at[0]]].n_sum]
+never = magpie.lookup['`root`/m', ['at'], ['soon']]
+log[never.reason]
+never = magpie.latest['`root`/m', equal = ['soon']]
+log[never.reason]
+log[held_from[g, 'x', 'y', at[0]], held_from[g, 'y', 'z', at[1]], held_from[g, 'z', 'x', moment['2026-01-02T03:04:05.678Z']]]
+log[kg.neighbors[g, 'x'].at, kg.neighbors[g, 'y'].at, kg.neighbors[g, 'z'].at]
+unheard = kg.link[g, 'x', 'to', 'z', at = conf.wrong]
+log[unheard.reason]
+
+--- a training set of the features a registry names
+f = features.declare[conf.log, conf.keys, conf.time]
+one = features.define['`root`/registry', 'qty', f, 'how many', at = es.at[0]]
+two = features.define['`root`/registry', 'text', f, 'its words', at = es.at[0]]
+reg = features.defined['`root`/registry']
+log[reg.at]
+again = features.define['`root`/registry', reg.feature[1], f, reg.meaning[1], at = reg.at[0]]
+timely = features.define['`root`/registry', 'e', f, 'a vector', at = at[0]]
+log[timely, features.defined['`root`/registry'].at]
+log[again, features.declare[conf.log, conf.keys, reg.moment[0]].time]
+rows = features.history[f]
+log[features.similar[f, 'e', rows.e[0], rows._pos[0]].id, features.similar[f, 'e', rows.e[2], 1].id]
+log[features.training[frame.new[id = [2], at = [4]], [f], [reg.feature[0]], rows._pos[2]].qty]
+log[features.training[frame.new[id = [2], at = [4]], [f], reg.feature].columns]
+log[features.online[f, [row.id[0]]].qty, features.similar[f, 'e', conf.vector, conf.k].id]
+none = features.training[frame.new[id = [2], at = [4]], [f], conf.holes]
+log[none.reason]
+gone = rm[root]

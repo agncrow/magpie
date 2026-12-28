@@ -151,9 +151,13 @@ key ranges are recorded; the pruning by key goes through each file's own
 index, read on demand and kept per process, which is as cheap. A reader
 that meets a gone file reads the listing once more (`_gone` in the
 module) — up to nine times since 2026-12-26: beside a log merged as fast
-as it is read, the second miss had been an error. The Kafka door's group
-and offset logs declare their keys at their first write, since `latest`
-takes no `by`.
+as it is read, the second miss had been an error. Since 2026-12-27 a read
+opens a batch of the tail only where it needs its rows, and `head`, `tail`
+and a window find theirs in a few steps, since a batch begins where the
+one before it ends: nothing merges a log but its program, and one of two
+thousand batches had each of them opened, by every read, to be listed. The
+Kafka door's group and offset logs declare their keys at their first
+write, since `latest` takes no `by`.
 
 ## Phase 2 — Magpie's own file format, statistics read on demand
 
@@ -294,8 +298,10 @@ in the kernel (`CROW_MAGPIE_CRASH`).
 column of every segment it writes and keeps, per group, the token filter
 and the two counts in the index section; a column whose distinct tokens
 exceed half its documents (an identifier column) gets none and is
-scanned, and so does one with fewer than one distinct token per 64
-documents (a category column — a symbol, a day — whose filter over its
+scanned (since 2026-12-27 only where they exceed a sixteenth of all its
+tokens too: a collection of longer texts has more words than texts, and
+had been scanned however often it was merged), and so does one with
+fewer than one distinct token per 64 documents (a category column — a symbol, a day — whose filter over its
 values admits the group and whose rows `lookup` reads: measured
 2026-10-27, the bars' `symbol` and `day` had cost 187 MB of postings on
 a 266 MB month, pruning nothing a filter did not; the position column

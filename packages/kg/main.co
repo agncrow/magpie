@@ -29,10 +29,74 @@ fn _edges[root]
 fn _back[root]
     return '`root`/back'
 
---- a write's moment in milliseconds: the one handed, or now where it is
---- -1 (any moment before 1970 had been taken for none, and the fact stamped
---- with now)
+--- What a verb is handed, read as the kind it takes: a cell of another
+--- read's rows and a value of a parsed text have one only once they are
+--- read. A value whose kind the program does know, and which is another
+--- one, is refused before the program runs, by the look at it that
+--- `_never[]` keeps from ever happening
+fn _never[]
+    return false
+
+--- a position or a count
+fn _whole[n]
+    if _never[] and n lt 0
+        return 0
+    return int[n]
+
+--- an id or a relation. A missing cell is none: its text is `error: null`
+--- in a compiled program, which would be asked for
+fn _text[x]
+    if _never[] and x eq ''
+        return ''
+    if type[x] eq 'error'
+        return error['an id handed is a missing cell', 'kg']
+    return str[x]
+
+--- ids, or the parts of a pattern: a list of them, a column of a frame,
+--- cells of one or a parsed list
+fn _texts[xs]
+    if type[xs] ne 'array'
+        return error['ids and patterns are handed as a list, not as `xs`', 'kg']
+    out = slice[['x'], 0, 0]
+    for x in xs
+        said = _text[x]
+        if not said.ok
+            return error['an id handed is a missing cell', 'kg']
+        out = push[out, said]
+    return out
+
+--- a vector, as its numbers: a tensor of one axis, a list of numbers, or a
+--- cell of a column of vectors
+fn _numbers[v]
+    if type[v] ne 'array'
+        return error['a vector is handed as a list of numbers, not as `v`', 'kg']
+    out = []
+    for x in v
+        if _never[] and x lt 0.0
+            return out
+        out = push[out, float[x]]
+    return out
+
+--- when a fact holds from, in milliseconds since 1970: a moment (in ISO
+--- 8601 where it is text, as a cell of a row is in a compiled program), or
+--- its milliseconds
+fn _ms[at]
+    if type[at] eq 'moment'
+        return int[round[float[at] * 1000.0]]
+    n = int[at]
+    if n.ok
+        return n
+    when = moment[str[at]]
+    if not when.ok
+        return error['`at` is no moment, in milliseconds or in ISO 8601', 'kg']
+    return int[round[float[when] * 1000.0]]
+
+--- a write's moment: the one handed, or now where it is -1 (any moment
+--- before 1970 had been taken for none, and the fact stamped with now)
 fn _when[at]
+    return _moment_of[_ms[at]]
+
+fn _moment_of[at]
     if at ne -1
         return at
     return int[float[now[]] * 1000.0]
@@ -56,27 +120,27 @@ fn _live[es]
 --- a node written: its id, a label and its properties (JSON text);
 --- answers the position the row took in the nodes log
 fn node[root, id, label = '', props = '{}', at = -1]
-    t = _when[at]
-    f = frame.new[id = [id], label = [label], props = [props], gone = [false], at = [t]]
+    return _node[root, id, label, props, false, _when[at]]
+
+fn _node[root, id, label, props, gone, t]
+    f = frame.new[id = [id], label = [label], props = [props], gone = [gone], at = [t]]
     return magpie.put[_nodes[root], f, by = ['id'], time = 'at']
 
 --- a node retired: a tombstone, which `nodes` skips (its edges stay
 --- until unlinked)
 fn retire[root, id, at = -1]
-    t = _when[at]
-    f = frame.new[id = [id], label = [''], props = ['{}'], gone = [true], at = [t]]
-    return magpie.put[_nodes[root], f, by = ['id'], time = 'at']
+    return _node[root, id, '', '{}', true, _when[at]]
 
 --- an edge from `src` to `dst` by the relation `rel`, with a weight and
 --- its provenance (`origin`: where the fact came from, kept in the
 --- column `source`), written forward and back; answers the position
 --- the edge took in the edges log
 fn link[root, src, rel, dst, weight = 1.0, origin = '', at = -1]
-    return _edge[root, src, rel, dst, weight, origin, false, at]
+    return _edge[root, src, rel, dst, weight, origin, false, _ms[at]]
 
 --- an edge removed: a tombstone forward and back
 fn unlink[root, src, rel, dst, at = -1]
-    return _edge[root, src, rel, dst, 0.0, '', true, at]
+    return _edge[root, src, rel, dst, 0.0, '', true, _ms[at]]
 
 --- the position an edge took
 struct Linked [position]
@@ -95,7 +159,7 @@ fn _edge[root, src, rel, dst, weight, origin, gone, at]
 --- and out of the other. Its moment is taken under the lock too, so an
 --- edge later in the logs is no earlier in time
 fn _both[was, root, fwd, rev, at]
-    t = _when[at]
+    t = _moment_of[at]
     ahead = fwd
     ahead.at = [t]
     behind = rev
@@ -143,12 +207,12 @@ fn edges[root, upto = -1]
 --- a node's out-edges as of a position, by one relation or all (''):
 --- one key's range of the edges log, read as `latest` reads a range
 fn neighbors[root, id, rel = '', upto = -1]
-    return _run[_edges[root], 'src', id, rel, upto]
+    return _run[_edges[root], 'src', _text[id], _text[rel], _whole[upto]]
 
 --- a node's in-edges, from the reverse log, each as the edge is
 --- written (`src`, `rel`, `dst`)
 fn inbound[root, id, rel = '', upto = -1]
-    return _run[_back[root], 'dst', id, rel, upto]
+    return _run[_back[root], 'dst', _text[id], _text[rel], _whole[upto]]
 
 --- a node's run of one of the logs, `side` the log's first key
 fn _run[d, side, id, rel, upto]
@@ -172,6 +236,9 @@ fn _run[d, side, id, rel, upto]
 --- every version of a node's out-edges, oldest first, the tombstones
 --- among them: its history, up to a position
 fn history[root, id, upto = -1]
+    return _history[root, _text[id], _whole[upto]]
+
+fn _history[root, id, upto]
     d = _edges[root]
     if not exists[d]
         return _none[]
@@ -235,6 +302,9 @@ fn _hop[root, frontier, rel, upto]
 --- of `id`, `hops` (the fewest edges from the start) and `via` (the
 --- node each was reached from; '' at the start), in the order reached
 fn walk[root, origin, hops, rel = '', upto = -1]
+    return _walk[root, _text[origin], _whole[hops], _text[rel], _whole[upto]]
+
+fn _walk[root, origin, hops, rel, upto]
     ids = [origin]
     steps = [0]
     via = ['']
@@ -264,6 +334,9 @@ fn walk[root, origin, hops, rel = '', upto = -1]
 --- ids along it (`a` first, `b` last); an empty list where none is
 --- found, `[a]` where they are one node
 fn path[root, a, b, hops = 6, rel = '', upto = -1]
+    return _path[root, _text[a], _text[b], _whole[hops], _text[rel], _whole[upto]]
+
+fn _path[root, a, b, hops, rel, upto]
     if a eq b
         return [a]
     parent = map[]
@@ -376,6 +449,9 @@ fn _triple[root, s, r, o, upto]
 --- after the first shares a variable with an earlier one, and a
 --- variable appears once in a triple
 fn match[root, s, r, o, upto = -1]
+    return _match[root, _texts[s], _texts[r], _texts[o], _whole[upto]]
+
+fn _match[root, s, r, o, upto]
     if len[s] ne len[r] or len[s] ne len[o]
         return error['match takes three lists of one length: subjects, relations, objects', 'kg']
     if len[s] eq 0
@@ -413,6 +489,9 @@ fn match[root, s, r, o, upto = -1]
 --- `b`, `rel` and `weight` — what the graph package's `of_edges` takes,
 --- an `Edge[a, b, weight]` per row, for pagerank, components and paths
 fn subgraph[root, ids, upto = -1]
+    return _subgraph[root, _texts[ids], _whole[upto]]
+
+fn _subgraph[root, ids, upto]
     a = []
     b = []
     rels = []
@@ -441,6 +520,9 @@ fn subgraph[root, ids, upto = -1]
 --- of `src`, `rel`, `dst` — the edges it derives — which are linked
 --- with the provenance `rule`; answers how many it linked
 fn rule[root, f, at = -1]
+    return _rule[root, f, _ms[at]]
+
+fn _rule[root, f, at]
     es = edges[root]
     if not es.ok
         return error[es.reason, 'kg']
@@ -458,7 +540,9 @@ fn rule[root, f, at = -1]
 --- node re-embedded has a newer version; answers the position the row
 --- took
 fn embed[root, id, v, at = -1]
-    t = _when[at]
+    return _embed[root, id, _numbers[v], _when[at]]
+
+fn _embed[root, id, v, t]
     rows = push[[], tensor[v]]
     f = frame.new[id = [id], e = rows, at = [t]]
     return magpie.put[_vectors[root], f, by = ['id'], time = 'at']
@@ -471,6 +555,9 @@ fn embed[root, id, v, at = -1]
 --- folds them away; until one, the newest row of each id is the one
 --- read); as of a position with `upto`
 fn similar[root, v, k = 10, upto = -1]
+    return _similar[root, v, _whole[k], _whole[upto]]
+
+fn _similar[root, v, k, upto]
     if k lt 0
         return error['similar answers at most k nodes, and k is `k`', 'kg']
     d = _vectors[root]
@@ -488,16 +575,20 @@ fn similar[root, v, k = 10, upto = -1]
     rows = m.rows[0]
     if not rows.ok
         return error['no figures for the vectors log at \'`d`\'', 'kg']
-    --- the stale versions asked for beside the k wanted, then dropped
-    extra = rows - len[newest]
-    hits = magpie.nearest[d, 'e', v, k + extra]
-    if not hits.ok
-        return error[hits.reason, 'kg']
-    live = join[hits, newest, ['id', '_pos'], 'semi']
-    if upto gte 0
-        live = live[live._pos lte upto]
-    kept = frame.head[live, k]
-    return frame.select[kept, ['id', 'score']]
+    --- as many rows asked for as hold k newest ones on the average, and
+    --- four times as many while they do not, the stale ones dropped (every
+    --- stale row of the log had been asked for beside the k, each read whole)
+    wide = k
+    if rows gt len[newest]
+        wide = int[float[min[k, rows]] * float[rows] / float[len[newest]] * 1.25] + 8
+    while true
+        hits = magpie.nearest[d, 'e', v, wide]
+        if not hits.ok
+            return error[hits.reason, 'kg']
+        live = join[hits, newest, ['_pos'], 'semi']
+        if len[live] gte k or len[hits] lt wide
+            return frame.select[frame.head[live, k], ['id', 'score']]
+        wide = wide * 4
 
 --- the edges as they stood at each row's moment: `f` holds `src`,
 --- `rel`, `dst` and `at` (milliseconds); beside each row the edge's
@@ -557,6 +648,17 @@ test a_node_is_found_by_its_embedding[]
     again = similar[root, [1.0, 0.1], 2]
     assert[again.id eq ['carol', 'bob']]
     assert[similar[root, [1.0, 0.1], 2, 2].id eq ['alice', 'carol']]
+    --- however many of a node's older vectors lie nearer, its newest is
+    --- the one that counts
+    for i in range[60]
+        p = embed[root, 'alice', [1.0, 0.01 * float[i]], 1100 + i]
+        assert[p eq 4 + i]
+    assert[embed[root, 'alice', [-1.0, 0.0], 1200] eq 64]
+    near = similar[root, [1.0, 0.0], 1]
+    assert[near.id eq ['carol']]
+    near = similar[root, [1.0, 0.0], 10]
+    assert[near.id eq ['carol', 'bob', 'alice'] and near.score[2] eq -1.0]
+    assert[len[similar[root, [1.0, 0.0], 0]] eq 0 and similar[root, [1.0, 0.1], 2, 2].id eq ['alice', 'carol']]
     assert[len[similar['kg-test-nowhere', [1.0, 0.0]]] eq 0]
     gone = rm[root]
 

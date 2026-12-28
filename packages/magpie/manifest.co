@@ -259,6 +259,22 @@ fn look_at[dir, found]
             up_to = push[up_to, n]
     return Look[up_to, held_now]
 
+--- `changed_at[dir, quiet = 2.5]`: when the log's folder last changed, in
+--- seconds, as every batch written and every merge changes it: what one
+--- that waits for rows asks before it looks through the files again. -1.0
+--- where nothing tells it, or where the change is less than `quiet` seconds
+--- old: another may bear the same moment, some file systems telling it in
+--- steps of one or two seconds
+fn changed_at[dir, quiet = 2.5]
+    before = float[now[]]
+    when = modified[dir]
+    if not when.ok
+        return -1.0
+    at = float[when]
+    if at + quiet gte before
+        return -1.0
+    return at
+
 --- a list of ints, none yet
 fn _no_numbers[]
     none = []
@@ -980,6 +996,23 @@ test a_look_finds_every_batch[]
     apart = frame.new[name = [segment_named[2], segment_named[1]], level = [1, 1], number = [7, 1], high = [8, 3], first = [20, 0], last = [39, 19], rows = [20, 20], bytes = [9, 9], ranges = ['{}', '{}']]
     assert[missing[_no_numbers[], apart] eq ['\'000000000000.batch\' is missing', '\'000000000004.batch\' to \'000000000006.batch\' are missing']]
     assert[missing[_no_numbers[], _no_segments[]] eq nothing]
+    gone_dir = rm[dir]
+
+--- when a log's folder last changed is told once it has been quiet for a
+--- while, and each file written moves it
+test a_folder_says_when_it_changed[]
+    dir = 'target/crow_manifest_changed'
+    if exists[dir]
+        gone_dir = rm[dir]
+    made = mkdir[dir]
+    assert[changed_at[dir, 1000.0] eq -1.0 and changed_at['`dir`/none', 0.02] eq -1.0]
+    last = 0.0
+    for n in range[3]
+        kept = store['`dir`/`batch_named[n]`', sys.bytes['x']]
+        sleep[40]
+        at = changed_at[dir, 0.02]
+        assert[at gt last and changed_at[dir, 0.02] eq at]
+        last = at
     gone_dir = rm[dir]
 
 --- a log whose manifest is gone says so, where its files tell that it had

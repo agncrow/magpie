@@ -188,11 +188,177 @@ fn settled[dir]
 --- the last position the log holds, -1 for none; the rows put and not yet
 --- flushed counted where `pending`
 fn _last_of[dir, pending]
-    b = _listed[dir, pending]
-    if not b.ok
-        return error[b.reason, 'magpie']
-    --- a reduction over an int column answers a float: the position is an int
-    return int[max[b.files.last]]
+    top = _last_in[dir, sequencer.taken[dir, pending]]
+    tries = 0
+    while not top.ok and tries lt 9 and _gone[top.reason]
+        tries = tries + 1
+        top = _last_in[dir, sequencer.taken[dir, pending]]
+    return top
+
+--- the last position as one reading of the directory finds it: the
+--- pending rows', the newest batch's or the segments'. (Every file had
+--- been opened to say it: 50 ms for a log of 2,000, at each round of a
+--- `tail` that waits and at each fetch of the Kafka door)
+fn _last_in[dir, waiting]
+    held = _found_in[dir, waiting]
+    if not held.ok
+        return error[held.reason, 'magpie']
+    if waiting.count gt 0
+        return waiting.last + 0
+    top = -1
+    segs = held.segs
+    for i in range[len[segs]]
+        top = max[top, segs.last[i] + 0]
+    live = held.live
+    i = len[live] - 1
+    while i gte 0
+        r = fileformat.opened['`dir`/`manifest.batch_named[live[i]]`']
+        if not r.ok
+            return error[r.reason, 'magpie']
+        if r.footer.rows gt 0
+            return max[top, r.footer.last]
+        i = i - 1
+    return top
+
+--- a log as one reading of its directory finds it: the segments its
+--- manifest names, in the order of their numbers, and the numbers of the
+--- batch files that none of them holds
+struct Found [segs, live]
+
+fn _found_in[dir, waiting]
+    names = ls[dir]
+    if not names.ok
+        return error['no log at \'`dir`\': `names.reason`', 'magpie']
+    look = manifest.look_at[dir, names]
+    if not look.ok
+        return error[look.reason, 'magpie']
+    segs = look.held.segments
+    if len[segs] gt 1
+        segs = sort[segs, 'number']
+    ranges = []
+    for i in range[len[segs]]
+        if waiting.count gt 0 and segs.high[i] + 0 gte waiting.before
+            return error['batch: files of \'`dir`\' are gone: a merge folded them', 'magpie']
+        ranges = push[ranges, [segs.number[i] + 0, segs.high[i] + 0]]
+    live = slice[[0], 0, 0]
+    for n in look.numbers
+        if waiting.count eq 0 or n lt waiting.before
+            if not _inside[[n, n], ranges]
+                live = push[live, n]
+    return Found[segs, live]
+
+--- the files a read of the positions past `after` and at or before `upto`
+--- goes through, by their paths in the order of their numbers, the pending
+--- rows first, and the parts of those rows, taken with them
+struct Through [paths, waiting]
+
+--- `_through[dir, pending, after, upto]`: those files as they stand (every
+--- one with -1 and -1), looked for again where a merge took one meanwhile
+fn _through[dir, pending, after, upto]
+    t = _through_now[dir, sequencer.taken[dir, pending], after, upto]
+    tries = 0
+    while not t.ok and tries lt 9 and _gone[t.reason]
+        tries = tries + 1
+        t = _through_now[dir, sequencer.taken[dir, pending], after, upto]
+    return t
+
+--- (what a segment holds the manifest says, and a batch begins where the
+--- one before it ends, so the first and the last that a window needs are
+--- found in a few steps. Every file had been opened to be listed and
+--- once more to be read: the newest rows of a log of 2,000 files took
+--- 50 ms, and any other read of it twice as long as it need)
+fn _through_now[dir, waiting, after, upto]
+    held = _found_in[dir, waiting]
+    if not held.ok
+        return error[held.reason, 'magpie']
+    live = held.live
+    j = 0
+    stop = len[live]
+    if after gte 0
+        at = _first_beyond[dir, live, after, false]
+        if not at.ok
+            return error[at.reason, 'magpie']
+        j = at + 0
+    if upto gte 0
+        at = _first_beyond[dir, live, upto, true]
+        if not at.ok
+            return error[at.reason, 'magpie']
+        stop = at + 0
+    paths = slice[['x'], 0, 0]
+    if waiting.count gt 0 and waiting.last gt after and (upto lt 0 or waiting.first lte upto)
+        paths = push[paths, '`dir`/.pending@`waiting.first`-`waiting.last`']
+    segs = held.segs
+    i = 0
+    while i lt len[segs] or j lt stop
+        if i lt len[segs] and (j gte stop or segs.number[i] lte live[j])
+            if segs.last[i] gt after and (upto lt 0 or segs.first[i] lte upto)
+                paths = push[paths, '`dir`/`segs.name[i]`']
+            i = i + 1
+        else
+            paths = push[paths, '`dir`/`manifest.batch_named[live[j]]`']
+            j = j + 1
+    return Through[paths, waiting.parts]
+
+--- the place in a list of batch numbers of the first whose last position
+--- (its first, where `begins`) is past `at`; the list's length where none
+--- is. Looked for back from the newest, twice as far at each step: a
+--- reader asks for a log's end most of all
+fn _first_beyond[dir, live, at, begins]
+    high = len[live]
+    low = high - 1
+    step = 1
+    while low gte 0
+        said = _beyond[dir, live[low], at, begins]
+        if not said.ok
+            return error[said.reason, 'magpie']
+        if said lt 0
+            return _first_by_one[dir, live, at, begins]
+        if said eq 0
+            break
+        high = low
+        if low gt 0
+            low = max[0, low - step]
+        else
+            low = -1
+        step = step * 2
+    while high - low gt 1
+        mid = (low + high) / 2
+        said = _beyond[dir, live[mid], at, begins]
+        if not said.ok
+            return error[said.reason, 'magpie']
+        if said lt 0
+            return _first_by_one[dir, live, at, begins]
+        if said eq 1
+            high = mid
+        else
+            low = mid
+    return high
+
+--- the same, each file asked in its turn: a log with a file of no rows,
+--- which tells no position (Magpie writes none)
+fn _first_by_one[dir, live, at, begins]
+    for i in range[len[live]]
+        said = _beyond[dir, live[i], at, begins]
+        if not said.ok
+            return error[said.reason, 'magpie']
+        if said eq 1
+            return i
+    return len[live]
+
+--- whether a batch's last position, or its first, is past `at`: 1 where it
+--- is, 0 where it is not, -1 for a file without rows
+fn _beyond[dir, number, at, begins]
+    r = fileformat.opened['`dir`/`manifest.batch_named[number]`']
+    if not r.ok
+        return error[r.reason, 'magpie']
+    if r.footer.rows eq 0
+        return -1
+    edge = r.footer.last
+    if begins
+        edge = r.footer.first
+    if edge gt at
+        return 1
+    return 0
 
 --- the keys named for a refusal: `id`, `day and symbol`, `nothing`
 fn _words[named]
@@ -212,6 +378,13 @@ fn _keys[dir]
     if not m.ok
         return error[m.reason, 'magpie']
     return m.keys
+
+--- why a verb that goes by the keys has none to go by: a log without
+--- keys, or no log at all (which was said to have none)
+fn _keyless[dir, what]
+    if not exists[dir]
+        return 'no log at \'`dir`\''
+    return '`what` needs a keyed log, and the log at \'`dir`\' has no keys'
 
 --- the log's keys fixed once: the first batch declares them (and the
 --- time column, where given), a later batch with other keys is refused,
@@ -279,6 +452,62 @@ fn _as_declared[f, narrow]
     if len[narrow] eq 0
         return f
     return fileformat.as_kept[f, narrow]
+
+--- What a verb is handed, read as the kind it takes. A cell of another
+--- read's rows and a value of a parsed text have a kind only once they are
+--- read: `commit` handed a row's own `_pos` had been refused in words of
+--- its inside, "cannot reassign 'checked_to' from json to int". A value
+--- whose kind the program does know, and which is another one, is refused
+--- before the program runs, by the look at it that `_never[]` keeps from
+--- ever happening
+fn _never[]
+    return false
+
+--- a position or a count
+fn _whole[n]
+    if _never[] and n lt 0
+        return 0
+    return int[n]
+
+--- a wait
+fn _seconds[n]
+    if _never[] and n lt 0
+        return 0.0
+    return float[n]
+
+--- a name, a word, a bound or a key's value. A missing cell is none: its
+--- text is `error: null` in a compiled program, which would be asked for
+fn _text[x]
+    if _never[] and x eq ''
+        return ''
+    if type[x] eq 'error'
+        return error['a name, a word or a value handed is a missing cell', 'magpie']
+    return str[x]
+
+--- names, words or values: a list of them, a column of a frame, cells of
+--- one or a parsed list
+fn _texts[xs]
+    if type[xs] ne 'array'
+        return error['names, words and values are handed as a list, not as `xs`', 'magpie']
+    out = slice[['x'], 0, 0]
+    for x in xs
+        said = _text[x]
+        if not said.ok
+            return error['a name, a word or a value handed is a missing cell', 'magpie']
+        out = push[out, said]
+    return out
+
+--- a vector, as its numbers: a tensor of one axis, a list of numbers, or a
+--- cell of a column of vectors
+fn _numbers[v]
+    if type[v] ne 'array'
+        return error['a vector is handed as a list of numbers, not as `v`', 'magpie']
+    out = []
+    for x in v
+        if _never[] and x lt 0.0
+            return out
+        out = push[out, float[x]]
+    return out
 
 --- a frame about to be written, its key and text columns checked to
 --- exist: refused here, before the kernel is reached, and in both modes
@@ -378,14 +607,15 @@ fn _opened[dir]
 --- all. Two writers that claim one number: the second's write is refused
 --- by the kernel and claims the next
 fn batch[dir, f, by = [], flush = true, time = '', narrow = [], stem = false]
+    return _batch[dir, f, _texts[by], flush, _text[time], _texts[narrow], stem]
+
+fn _batch[dir, f, by, flush, time, narrow, stem]
     if _remote[dir]
         q_declared = _declared_by[by, time, narrow, stem]
         if not flush
             return _sent_int[dir, 'batch', 'flush=false`q_declared`', f]
         return _sent_int[dir, 'batch', 'x=1`q_declared`', f]
     checked = _checked[f, by]
-    --- `narrow` pinned as a list of text
-    narrowed = push[narrow, '']
     if not checked.ok
         return checked
     amiss = _undeclared[dir, f, by, time, narrow]
@@ -418,14 +648,13 @@ fn batch[dir, f, by = [], flush = true, time = '', narrow = [], stem = false]
 --- put since it: a write that must be durable before it answers is
 --- `batch`
 fn put[dir, f, by = [], time = '', narrow = [], stem = false]
+    return _put[dir, f, _texts[by], _text[time], _texts[narrow], stem]
+
+fn _put[dir, f, by, time, narrow, stem]
     if _remote[dir]
         q_declared = _declared_by[by, time, narrow, stem]
         return _sent_int[dir, 'put', 'x=1`q_declared`', f]
     checked = _checked[f, by]
-    --- `narrow` pinned as a list of text, as `batch` pins it (a column
-    --- handed here had reached the declaration, which walks it and reads
-    --- it again — a shape the compiled program does not build)
-    narrowed = push[narrow, '']
     if not checked.ok
         return checked
     amiss = _undeclared[dir, f, by, time, narrow]
@@ -450,7 +679,7 @@ fn put[dir, f, by = [], time = '', narrow = [], stem = false]
 fn sync[dir]
     if _remote[dir]
         return _posted_int[dir, 'sync']
-    if len[sys.bytes[dir]] eq 0
+    if len[str[dir]] eq 0
         return error['sync needs a log directory', 'magpie']
     drained = sequencer.flush_rows[dir]
     if not drained.ok
@@ -486,15 +715,6 @@ fn _gone[reason]
 fn _since[paths, after, upto, columns, waiting]
     return _since_rows[paths, after, upto, columns, waiting]
 
---- the live files whose positions reach past `after` and, with `upto`
---- 0 or more, begin at or before it
-fn _reaching[b, after, upto]
-    paths = []
-    for i in range[len[b]]
-        if b.last[i] gt after and (upto lt 0 or b.first[i] lte upto) and (b.form[i] eq 'batch' or b.form[i] eq 'segment' or b.form[i] eq 'pending')
-            paths = push[paths, b.path[i]]
-    return paths
-
 --- `since[dir, from, upto = -1, columns = []]`: every row at position
 --- `from` or later and at or before `upto` (every later row with -1),
 --- in position order; a window, where the whole log is more than one read
@@ -504,15 +724,13 @@ fn _reaching[b, after, upto]
 --- now: a consumer that goes on later from the last position it saw reads
 --- up to `settled`, or with `tail`
 fn since[dir, from, upto = -1, columns = []]
+    return _since_from[dir, _whole[from], _whole[upto], _texts[columns]]
+
+fn _since_from[dir, from, upto, columns]
     if _remote[dir]
         q_cols = _joined['columns', columns]
         q_from = from + 0
         return _asked[dir, 'since', 'from=`q_from`&upto=`upto``q_cols`']
-    named = push[columns, '']
-    --- the window's ends are ints (said of them, so lists handed as them
-    --- are refused before the program runs)
-    opening = pack[from, 8]
-    cut = pack[upto, 8]
     return _rows_from[dir, from, upto, columns, true]
 
 --- the rows of a window, the files listed again where a merge or a flush
@@ -530,15 +748,12 @@ fn _rows_from[dir, from, upto, columns, pending]
 
 --- the window read from the files one listing names
 fn _window[dir, from, upto, columns, pending]
-    b = _listed[dir, pending]
-    if not b.ok
-        return error[b.reason, 'magpie']
-    if max[b.files.last] lt 0
+    t = _through[dir, pending, from - 1, upto]
+    if not t.ok
+        return error[t.reason, 'magpie']
+    if len[t.paths] eq 0
         return frame.new[]
-    paths = _reaching[b.files, from - 1, upto]
-    if len[paths] eq 0
-        return frame.new[]
-    return _since[paths, from - 1, upto, columns, b.waiting]
+    return _since[t.paths, from - 1, upto, columns, t.waiting]
 
 --- `tail[dir, after, seconds]`: the rows past position `after`, waiting up
 --- to the seconds for some to arrive (a view that follows the log: each
@@ -548,16 +763,33 @@ fn _window[dir, from, upto, columns, pending]
 --- good and the last one is the next call's `after`, whatever becomes of
 --- the process
 fn tail[dir, after, seconds]
+    return _tail[dir, _whole[after], _seconds[seconds]]
+
+fn _tail[dir, after, seconds]
     --- the wait is counted in rounds of 20 ms, not read off the clock: a
     --- replay's clock stands still, and a loop on it never ended
     rounds = int[seconds * 50.0]
+    stamp = _changed[dir]
     rows = _settled_rows[dir, after + 1, -1, []]
     waited = 0
     while rows.ok and len[rows] eq 0 and waited lt rounds
         sleep[20]
         waited = waited + 1
-        rows = _settled_rows[dir, after + 1, -1, []]
+        --- (the files are looked through where the folder has changed, and
+        --- once a second all the same: a log of two thousand of them took
+        --- a sixth of a processor's time while nothing was written)
+        at = _changed[dir]
+        if at lt 0.0 or at ne stamp or waited % 50 eq 0
+            stamp = at
+            rows = _settled_rows[dir, after + 1, -1, []]
     return rows
+
+--- when a log's folder last changed (`manifest.changed_at`), below 0 where
+--- that is not told: a log behind a door is asked each time
+fn _changed[dir]
+    if _remote[dir]
+        return -1.0
+    return manifest.changed_at[dir]
 
 --- the rows of a window that are at their positions for good: what this
 --- process has put there flushed first (a server flushes its own)
@@ -573,24 +805,24 @@ fn _settled_rows[dir, from, upto, columns]
 --- (every column when empty); a window of the log where the whole is
 --- more than one read should hold
 fn scan[dir, from = 0, upto = -1, columns = []]
+    return _scan[dir, _whole[from], _whole[upto], _texts[columns]]
+
+fn _scan[dir, from, upto, columns]
     if _remote[dir]
         q_cols = _joined['columns', columns]
         q_from = from + 0
         return _asked[dir, 'scan', 'from=`q_from`&upto=`upto``q_cols`']
-    return since[dir, from, upto, columns]
+    return _since_from[dir, from, upto, columns]
 
 --- the rows whose column lies within a range, read from the files one
 --- listing names
 fn _between[dir, column, lo, hi, upto, columns]
-    b = _listed[dir, true]
-    if not b.ok
-        return error[b.reason, 'magpie']
-    if max[b.files.last] lt 0
+    t = _through[dir, true, -1, upto]
+    if not t.ok
+        return error[t.reason, 'magpie']
+    if len[t.paths] eq 0
         return frame.new[]
-    paths = _reaching[b.files, -1, upto]
-    if len[paths] eq 0
-        return frame.new[]
-    return _between_rows[paths, column, lo, hi, upto, columns, b.waiting]
+    return _between_rows[t.paths, column, lo, hi, upto, columns, t.waiting]
 
 --- the rows of `_between`, the files listed again where a merge or a flush
 --- took one meanwhile. (Asked in `latest`, of a variable that held a frame
@@ -622,23 +854,21 @@ fn _in_range[dir, column, lo, hi, upto, columns]
 --- sequencer keeps: the table built from the log when first asked, kept
 --- current by every write after, so the read is a lookup in memory
 fn latest[dir, upto = -1, columns = [], lo = '', hi = '', equal = []]
+    return _latest[dir, _whole[upto], _texts[columns], _text[lo], _text[hi], _texts[equal]]
+
+fn _latest[dir, upto, columns, lo, hi, equal]
     if _remote[dir]
         q_cols = _joined['columns', columns]
         q_lo = _one['lo', lo]
         q_hi = _one['hi', hi]
         q_eq = _joined['equal', equal]
         return _asked[dir, 'latest', 'upto=`upto``q_cols``q_lo``q_hi``q_eq`']
-    --- `columns` pinned as a list of text, the bounds as text
-    named = push[columns, '']
-    bounds = '`lo``hi`'
     --- (a bound is text, as its default is: Crow refuses an int before the
     --- program runs)
-    lo_text = str[lo]
-    hi_text = str[hi]
+    bounds = '`lo``hi`'
     --- one key's newest row is read from the image in memory (the pending
     --- rows included), which is current and whole: the other options are
     --- the files' and are left out with `equal`
-    valued = push[equal, '']
     if len[equal] gt 0
         if upto ne -1 or len[bounds] gt 0 or len[columns] gt 0
             return error['latest of one key reads the image, which is current and whole: leave upto, columns, lo and hi', 'magpie']
@@ -667,8 +897,8 @@ fn latest[dir, upto = -1, columns = [], lo = '', hi = '', equal = []]
     rows = frame.new[]
     if len[bounds] gt 0
         if len[fixed] eq 0
-            return error['a key range needs a keyed log, and the log at \'`dir`\' has no keys', 'magpie']
-        rows = _in_range[dir, fixed[0], lo_text, hi_text, upto, reading]
+            return error[_keyless[dir, 'a key range'], 'magpie']
+        rows = _in_range[dir, fixed[0], lo, hi, upto, reading]
     else
         rows = _rows_from[dir, 0, upto, reading, true]
     if not rows.ok
@@ -696,23 +926,21 @@ fn _found[paths, on, equal, columns, musts, waiting]
 --- keys the segment is sorted by read one group of a few megabytes; `columns`
 --- names the ones to read, every column when empty
 fn lookup[dir, on, equal, columns = []]
+    return _lookup[dir, _texts[on], _texts[equal], _texts[columns]]
+
+fn _lookup[dir, on, equal, columns]
     if _remote[dir]
         q_on = _joined['on', on]
         q_eq = _joined['equal', equal]
         q_cols = _joined['columns', columns]
         return _asked[dir, 'lookup', 'x=1`q_on``q_eq``q_cols`']
-    --- the lists pinned as lists of text here, outside the loop below, so
-    --- a caller handing another kind is refused before the program runs;
     --- a value may be empty text, a name may not, and the lists pair up
-    keyed = push[on, '']
-    valued = push[equal, '']
     if '' in on
         return error['lookup needs column names', 'magpie']
     if len[on] eq 0
         return error['lookup needs at least one key column', 'magpie']
     if len[on] ne len[equal]
         return error['lookup takes one value per key column: `len[on]` columns, `len[equal]` values', 'magpie']
-    named = push[columns, '']
     hit = _looked[dir, on, equal, columns]
     tries = 0
     while not hit.ok and tries lt 9 and _gone[hit.reason]
@@ -724,21 +952,20 @@ fn lookup[dir, on, equal, columns = []]
 
 --- the rows holding the values, read from the files one listing names
 fn _looked[dir, on, equal, columns]
-    b = _listed[dir, true]
-    if not b.ok
-        return error[b.reason, 'magpie']
-    paths = _reaching[b.files, -1, -1]
-    if len[paths] eq 0
+    t = _through[dir, true, -1, -1]
+    if not t.ok
+        return error[t.reason, 'magpie']
+    if len[t.paths] eq 0
         return frame.new[]
-    return _found[paths, on, equal, columns, on, b.waiting]
+    return _found[t.paths, on, equal, columns, on, t.waiting]
 
 --- the best rows for the words, over the files one listing names
 fn _searched[dir, column, words, k, snippet]
-    b = _listed[dir, true]
-    if not b.ok
-        return error[b.reason, 'magpie']
+    t = _through[dir, true, -1, -1]
+    if not t.ok
+        return error[t.reason, 'magpie']
     stemming = _stems[dir]
-    return searcher.search_rows[_reaching[b.files, -1, -1], column, words, k, stemming.on, snippet, b.waiting, unstemmed = stemming.unstemmed]
+    return searcher.search_rows[t.paths, column, words, k, stemming.on, snippet, t.waiting, unstemmed = stemming.unstemmed]
 
 --- whether the log stems its words, as its manifest declares, and the
 --- highest counter of a segment merged before it was told to
@@ -762,18 +989,17 @@ fn _stems[dir]
 --- first hit; the best first and an earlier position first between
 --- equals
 fn search[dir, column, words, k = 10, snippet = 0]
+    return _search[dir, _text[column], _texts[words], _whole[k], _whole[snippet]]
+
+--- (an empty word is no token, and the kernel reads each word as its
+--- tokens)
+fn _search[dir, column, words, k, snippet]
     if _remote[dir]
         q_col = _one['column', column]
         q_words = _joined['words', words]
         return _asked[dir, 'search', 'k=`k`&snippet=`snippet``q_col``q_words`']
-    --- the kinds pinned here, outside the helper: a list of text, ints
-    if len[sys.bytes[column]] eq 0
+    if len[column] eq 0
         return error['search needs a column name', 'magpie']
-    --- the words pinned as a list of text (an empty word is no token, and
-    --- the kernel reads each word as its tokens), k and the snippet as ints
-    pinned = push[words, '']
-    pinned_k = pack[k, 8]
-    around = pack[snippet, 8]
     if k lt 0
         return error['a search answers at most k rows, and k is `k`', 'magpie']
     if snippet lt 0
@@ -787,10 +1013,10 @@ fn search[dir, column, words, k = 10, snippet = 0]
 
 --- the nearest rows, over the files one listing names
 fn _nearest_in[dir, column, vector, k]
-    b = _listed[dir, true]
-    if not b.ok
-        return error[b.reason, 'magpie']
-    return knn.nearest_rows[_reaching[b.files, -1, -1], column, vector, k, b.waiting]
+    t = _through[dir, true, -1, -1]
+    if not t.ok
+        return error[t.reason, 'magpie']
+    return knn.nearest_rows[t.paths, column, vector, k, t.waiting]
 
 --- `nearest[dir, column, vector, k = 10]`: the k rows whose vector
 --- `column` lies nearest the query `vector` by the cosine — the inner
@@ -801,6 +1027,9 @@ fn _nearest_in[dir, column, vector, k]
 --- A column of another kind, a vector of another width than the
 --- column's and a negative k are refused
 fn nearest[dir, column, vector, k = 10]
+    return _nearest[dir, _text[column], _numbers[vector], _whole[k]]
+
+fn _nearest[dir, column, vector, k]
     if _remote[dir]
         q_col = _one['column', column]
         pieces = []
@@ -808,11 +1037,9 @@ fn nearest[dir, column, vector, k = 10]
             pieces = push[pieces, str[x]]
         q_vec = _joined['vector', pieces]
         return _asked[dir, 'nearest', 'k=`k``q_col``q_vec`']
-    if len[sys.bytes[column]] eq 0
+    if len[column] eq 0
         return error['nearest needs a column name', 'magpie']
-    --- the query pinned as a tensor of numbers, k as an int
     q = tensor[vector]
-    pinned_k = pack[k, 8]
     if k lt 0
         return error['nearest answers at most k rows, and k is `k`', 'magpie']
     hits = _nearest_in[dir, column, q, k]
@@ -832,6 +1059,9 @@ fn nearest[dir, column, vector, k = 10]
 --- `put` and a flush, durable before the call answers, its rows sorted
 --- by the log's keys as `batch` sorts them
 fn commit[dir, f, seen = -1, columns = [], equal = []]
+    return _commit[dir, f, _whole[seen], _texts[columns], _texts[equal]]
+
+fn _commit[dir, f, seen, columns, equal]
     --- (it had gone through like a `batch`, and the caller had taken its
     --- rows for guarded)
     if seen gte 0 and len[columns] eq 0
@@ -843,12 +1073,8 @@ fn commit[dir, f, seen = -1, columns = [], equal = []]
     checked = _checked[f, []]
     if not checked.ok
         return checked
-    --- `seen` pinned as an int (a list handed here had reached the
-    --- comparison with the key's last position)
-    snapshot = pack[seen, 8]
     --- the reads are pairs: a column each, a value each, as text
-    pairs = concat[columns, equal]
-    if len[pairs] ne 2 * len[columns]
+    if len[columns] ne len[equal]
         return error['commit takes its reads as two lists of one length: columns and equal', 'magpie']
     log_dir = _opened[dir]
     if not log_dir.ok
@@ -881,12 +1107,14 @@ fn _can_be_read[dir, f, columns]
     held = sequencer.columns_held[dir]
     if not held.ok
         return error[held.reason, 'magpie']
+    known = held.names
+    brought = f.columns
     unknown = slice[['x'], 0, 0]
     for c in columns
-        if c ne '_pos' and c not in f.columns and c not in held.names
+        if c ne '_pos' and c not in brought and c not in known
             unknown = push[unknown, c]
     --- (a log without a row holds no column yet)
-    if len[unknown] eq 0 or len[held.names] eq 0
+    if len[unknown] eq 0 or len[known] eq 0
         return 0
     --- another process may have brought it since this one read the files
     shape = _columns_now[dir]
@@ -903,20 +1131,19 @@ fn _can_be_read[dir, f, columns]
 
 --- the columns the log's files and pending rows hold as they stand
 fn _columns_now[dir]
-    b = _listed[dir, true]
-    if not b.ok
-        return error[b.reason, 'magpie']
-    return sequencer.shape_of[_reaching[b.files, -1, -1], b.waiting]
+    t = _through[dir, true, -1, -1]
+    if not t.ok
+        return error[t.reason, 'magpie']
+    return sequencer.shape_of[t.paths, t.waiting]
 
 --- the aggregate over the files one listing names
 fn _summarised[dir, by, of, how, on, ops, equal, lo, hi, upto]
-    b = _listed[dir, true]
-    if not b.ok
-        return error[b.reason, 'magpie']
-    paths = _reaching[b.files, -1, upto]
-    if len[paths] eq 0
+    t = _through[dir, true, -1, upto]
+    if not t.ok
+        return error[t.reason, 'magpie']
+    if len[t.paths] eq 0
         return frame.new[]
-    return executor.summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto, b.waiting]
+    return executor.summary_of[t.paths, by, of, how, on, ops, equal, lo, hi, upto, t.waiting]
 
 --- the write set of a commit whose reads are not the log's keys: the
 --- reads checked against every row past the snapshot, and the rows
@@ -968,12 +1195,12 @@ fn _written_since[dir, column, value, after, seen]
     return at
 
 fn _written_in[dir, column, value, after]
-    b = _listed[dir, true]
-    if not b.ok
-        return error[b.reason, 'magpie']
+    t = _through[dir, true, after, -1]
+    if not t.ok
+        return error[t.reason, 'magpie']
     lowest = -1
-    for p in _reaching[b.files, after, -1]
-        held = _found[[p], [column], [value], ['_pos'], slice[['x'], 0, 0], b.waiting]
+    for p in t.paths
+        held = _found[[p], [column], [value], ['_pos'], slice[['x'], 0, 0], t.waiting]
         if not held.ok
             return error[held.reason, 'magpie']
         for at in ints_of[held._pos, 0, len[held]]
@@ -996,6 +1223,9 @@ fn _written_in[dir, column, value, after]
 --- held as one frame, but for a cell that is no number, which every
 --- aggregate passes over, `count` too
 fn summary[dir, by, of, how, on = [], ops = [], equal = [], lo = '', hi = '', upto = -1]
+    return _summary[dir, _texts[by], _texts[of], _texts[how], _texts[on], _texts[ops], _texts[equal], _text[lo], _text[hi], _whole[upto]]
+
+fn _summary[dir, by, of, how, on, ops, equal, lo, hi, upto]
     if _remote[dir]
         q_by = _joined['by', by]
         q_of = _joined['of', of]
@@ -1006,45 +1236,35 @@ fn summary[dir, by, of, how, on = [], ops = [], equal = [], lo = '', hi = '', up
         q_lo = _one['lo', lo]
         q_hi = _one['hi', hi]
         return _asked[dir, 'summary', 'upto=`upto``q_by``q_of``q_how``q_on``q_ops``q_eq``q_lo``q_hi`']
-    --- the lists pinned as lists of text, the bounds as text, the position as an int
-    keyed = push[by, '']
-    columns = push[of, '']
-    hows = push[how, '']
-    cols = push[on, '']
-    operators = push[ops, '']
-    asked = push[equal, '']
-    bounds = '`lo``hi`'
-    lo_text = str[lo]
-    hi_text = str[hi]
-    cut = pack[upto, 8]
     if len[of] eq 0
         return error['a summary reduces at least one column: of and how', 'magpie']
     if len[of] ne len[how]
         return error['a summary takes one aggregate per column: `len[of]` columns, `len[how]` aggregates', 'magpie']
     if len[on] ne len[ops] or len[on] ne len[equal]
         return error['the predicates are three lists of one length: on, ops and equal', 'magpie']
-    got = _summarised[dir, by, of, how, on, ops, equal, lo_text, hi_text, upto]
+    got = _summarised[dir, by, of, how, on, ops, equal, lo, hi, upto]
     tries = 0
     while not got.ok and tries lt 9 and _gone[got.reason]
         tries = tries + 1
-        got = _summarised[dir, by, of, how, on, ops, equal, lo_text, hi_text, upto]
+        got = _summarised[dir, by, of, how, on, ops, equal, lo, hi, upto]
     if not got.ok
         return error[got.reason, 'magpie']
     return got
 
 --- the as-of join over the files one listing names
 fn _asof[dir, labels, by, time, columns, upto]
-    b = _listed[dir, true]
-    if not b.ok
-        return error[b.reason, 'magpie']
-    paths = _reaching[b.files, -1, upto]
-    if len[paths] eq 0
+    t = _through[dir, true, -1, upto]
+    if not t.ok
+        return error[t.reason, 'magpie']
+    if len[t.paths] eq 0
         --- (no row is left at or before the position, a merge having folded
         --- them: the columns are the log's all the same. Asked of no file,
         --- the join had none to bring, took any name for one, and called an
         --- int column one of floats)
-        paths = _reaching[b.files, -1, -1]
-    return executor.asof_rows[paths, labels, by, time, columns, upto, b.waiting]
+        t = _through[dir, true, -1, -1]
+        if not t.ok
+            return error[t.reason, 'magpie']
+    return executor.asof_rows[t.paths, labels, by, time, columns, upto, t.waiting]
 
 --- the log's time column, as its manifest declares it; empty where none
 fn _time[dir]
@@ -1068,16 +1288,18 @@ fn _time[dir]
 --- is no candidate, so a training set a position names is the same at
 --- every run
 fn prior[dir, f, columns = [], upto = -1]
+    return _prior[dir, f, _texts[columns], _whole[upto]]
+
+fn _prior[dir, f, columns, upto]
     if _remote[dir]
         q_cols = _joined['columns', columns]
         return _sent_frame[dir, 'prior', 'x=1`q_cols`&upto=`upto`', f]
     probe = frame.head[f, 1]
-    named = push[columns, '']
     fixed = _keys[dir]
     if not fixed.ok
         return fixed
     if len[fixed] eq 0
-        return error['an as-of join needs a keyed log, and the log at \'`dir`\' has no keys', 'magpie']
+        return error[_keyless[dir, 'an as-of join'], 'magpie']
     time = _time[dir]
     if len[time] eq 0
         return error['an as-of join needs the log\'s time column: declare it at the first batch, time = \'ts\'', 'magpie']
@@ -1315,10 +1537,16 @@ fn verify[dir]
         --- (a file gone since it was listed: a merge folded it, and the
         --- listing is made once more, as where one is missing)
         whole = tries gte 9 or len[parts.lost] eq 0
-        for i in range[len[parts.names]]
-            name = parts.names[i]
+        --- (the lists taken out first: read off the listing one by one, a
+        --- copy of it all was made for each file)
+        names = parts.names
+        rows = parts.rows
+        firsts = parts.firsts
+        lasts = parts.lasts
+        for i in range[len[names]]
+            name = names[i]
             if name not in seen
-                checked = _checked_file['`dir`/`name`', parts.rows[i], parts.firsts[i], parts.lasts[i]]
+                checked = _checked_file['`dir`/`name`', rows[i], firsts[i], lasts[i]]
                 if tries lt 9 and manifest.gone[checked.why]
                     whole = false
                 else
@@ -1335,8 +1563,10 @@ fn verify[dir]
     total = 0
     summed = 0
     top = -1
-    for i in range[len[parts.names]]
-        name = parts.names[i]
+    live = parts.names
+    counts = parts.rows
+    for i in range[len[live]]
+        name = live[i]
         checked = seen[name]
         total = total + checked.size
         if checked.summed
@@ -1346,7 +1576,7 @@ fn verify[dir]
         else
             --- (a batch begins past the rows of every file before it: one
             --- that does not is another's, put under its name)
-            if parts.rows[i] lt 0 and checked.first lte top and checked.last gte checked.first
+            if counts[i] lt 0 and checked.first lte top and checked.last gte checked.first
                 amiss = push[amiss, '\'`dir`/`name`\' begins at the position `checked.first`, and the files before it end at `top`']
             top = max[top, checked.last]
     for why in parts.lost
@@ -1358,7 +1588,7 @@ fn verify[dir]
             most = ', and `n - 10` more'
         said = join[slice[amiss, 0, min[n, 10]], '; ']
         return error['the log at \'`dir`\' is not as it was written: `said``most`', 'magpie']
-    return frame.new[files = [len[parts.names] + 0], bytes = [total], summed = [summed]]
+    return frame.new[files = [len[live] + 0], bytes = [total], summed = [summed]]
 
 --- the live files of a log in the order of their batches' numbers: what
 --- the manifest says of a segment (its rows, its first and last position;
@@ -1374,6 +1604,9 @@ fn _parts_of[dir]
     if not look.ok
         return error[look.reason, 'magpie']
     segs = sort[look.held.segments, 'number']
+    --- (taken out once: read off the listing at each step, a copy of all
+    --- its numbers was made for each file of a log)
+    numbers = look.numbers
     names = slice[['x'], 0, 0]
     rows = []
     firsts = []
@@ -1381,8 +1614,8 @@ fn _parts_of[dir]
     top = -1
     i = 0
     j = 0
-    while i lt len[look.numbers] or j lt len[segs]
-        if j lt len[segs] and (i gte len[look.numbers] or segs.number[j] lte look.numbers[i])
+    while i lt len[numbers] or j lt len[segs]
+        if j lt len[segs] and (i gte len[numbers] or segs.number[j] lte numbers[i])
             names = push[names, '`segs.name[j]`']
             rows = push[rows, segs.rows[j] + 0]
             firsts = push[firsts, segs.first[j] + 0]
@@ -1390,13 +1623,13 @@ fn _parts_of[dir]
             top = max[top, segs.high[j] + 0]
             j = j + 1
         else
-            if look.numbers[i] gt top
-                names = push[names, manifest.batch_named[look.numbers[i]]]
+            if numbers[i] gt top
+                names = push[names, manifest.batch_named[numbers[i]]]
                 rows = push[rows, -1]
                 firsts = push[firsts, -1]
                 lasts = push[lasts, -1]
             i = i + 1
-    return Parts[names, rows, firsts, lasts, manifest.missing[look.numbers, segs]]
+    return Parts[names, rows, firsts, lasts, manifest.missing[numbers, segs]]
 
 --- a file as `verify` found it: what is amiss (empty text for nothing),
 --- its bytes on disk, whether it keeps checksums, and its rows' first and
@@ -2068,8 +2301,9 @@ fn _passed[dir, c]
         gone = rm[part]
         if not m.ok
             return Passed[fetched, m.reason]
-        for i in range[len[m.segments]]
-            name = str[m.segments.name[i]]
+        segs = m.segments
+        for i in range[len[segs]]
+            name = str[segs.name[i]]
             if manifest.counter_of[name] lt 0
                 return Passed[fetched, 'the leader\'s manifest names \'`name`\', which is no segment']
             if not exists['`dir`/`name`']
@@ -2080,8 +2314,8 @@ fn _passed[dir, c]
                 if not kept.ok
                     return Passed[fetched, kept.reason]
                 fetched = fetched + 1
-            lows = push[lows, m.segments.number[i] + 0]
-            highs = push[highs, m.segments.high[i] + 0]
+            lows = push[lows, segs.number[i] + 0]
+            highs = push[highs, segs.high[i] + 0]
         kept = _placed[dir, 'manifest', data, 'manifest']
         if not kept.ok
             return Passed[fetched, kept.reason]
@@ -2485,13 +2719,9 @@ fn _rows_in[dir, payload, qs]
     if not held.ok
         return error[held.reason, 'magpie']
     time = _param[qs, 'time']
-    kinds = map[]
-    widths = map[]
-    for i in range[len[held.names]]
-        kinds = set[kinds, held.names[i], held.kinds[i]]
-        widths = set[widths, held.names[i], held.widths[i]]
-    for i in range[len[told.names]]
-        kinds = set[kinds, told.names[i], told.kinds[i]]
+    kinds = _kinds_by_name[held.names, held.kinds, map[]]
+    kinds = _kinds_by_name[told.names, told.kinds, kinds]
+    widths = _widths_by_name[held]
     out = frame.new[]
     for name in f.columns
         kind = ''
@@ -2512,6 +2742,20 @@ fn _rows_in[dir, payload, qs]
                 out.`name` = f.`name`
     return out
 
+--- the kinds of columns by their names, over those told before
+fn _kinds_by_name[names, kinds, before]
+    out = before
+    for i in range[len[names]]
+        out = set[out, names[i], kinds[i]]
+    return out
+
+--- the widths of a shape's columns by their names
+fn _widths_by_name[s]
+    out = map[]
+    for i in range[len[s.names]]
+        out = set[out, s.names[i], s.widths[i]]
+    return out
+
 --- the labels a request asks `prior` of, each column of the kind it names
 fn _labels_in[payload, qs]
     f = _body_frame[payload]
@@ -2521,10 +2765,13 @@ fn _labels_in[payload, qs]
     if not told.ok
         return error[told.reason, 'magpie']
     out = f
-    for i in range[len[told.names]]
-        name = told.names[i]
-        if name in f.columns
-            recast = fileformat.recast[frame.select[f, [name]], name, told.kinds[i], 0]
+    names = told.names
+    kinds = told.kinds
+    columns = f.columns
+    for i in range[len[names]]
+        name = names[i]
+        if name in columns
+            recast = fileformat.recast[frame.select[f, [name]], name, kinds[i], 0]
             if not recast.ok
                 return error['batch: `recast.reason`', 'magpie']
             out.`name` = recast.`name`
@@ -3098,10 +3345,13 @@ struct Want [form, whole, real, word]
 --- the file module's forms (1 an int or a moment's milliseconds, 2 a
 --- float, 3 a bool, 4 text)
 fn _parsed_as[cells, value]
-    if cells eq 'int' or cells eq 'moment'
+    if cells eq 'moment'
+        ms = fileformat.moment_ms[value]
+        if not ms.ok
+            return error[ms.reason, 'magpie']
+        return Want[1, wrap[ms], 0.0, '']
+    if cells eq 'int'
         why = '\'`value`\' is no int'
-        if cells eq 'moment'
-            why = '\'`value`\' is no moment\'s milliseconds'
         n = int[trim[value]]
         if not n.ok
             return error[why, 'magpie']
@@ -3258,11 +3508,12 @@ fn _within[col, low, high]
 fn _only[df, names]
     if len[names] eq 0
         return df
+    columns = df.columns
     held = slice[['x'], 0, 0]
     for w in names
-        if w in df.columns
+        if w in columns
             held = push[held, w]
-    if held eq df.columns
+    if held eq columns
         return df
     return frame.select[df, held]
 
@@ -3288,12 +3539,13 @@ fn _gathered[parts, names, labels, musts]
     whole = fileformat.stacked[parts, labels]
     if not whole.ok
         return error[whole.reason, 'magpie']
+    held = whole.columns
     for w in concat[names, musts]
-        if w not in whole.columns
+        if w not in held
             return error['batch: column \'`w`\' is in none of the files read', 'magpie']
-    if len[whole] gt 1 and '_pos' in whole.columns
+    if len[whole] gt 1 and '_pos' in held
         whole = sort[whole, '_pos']
-    if len[names] eq 0 or whole.columns eq names
+    if len[names] eq 0 or held eq names
         return whole
     return frame.select[whole, names]
 
@@ -3308,15 +3560,83 @@ fn _pending_read[p, names, waiting]
 
 --- the rows of a frame where every column holds its value
 fn _held_rows[df, columns, wants]
-    keep = slice[[true], 0, 0]
-    for i in range[len[df]]
-        keep = push[keep, true]
-    for k in range[len[columns]]
-        name = columns[k]
-        held = _holding[df.`name`, wants[k]]
-        for i in range[len[df]]
+    name = columns[0]
+    rows = _sieved[df, name, wants[0]]
+    for k in range[1, len[columns]]
+        rows = _sieved[rows, columns[k], wants[k]]
+    keep = _holding[rows.`name`, wants[0]]
+    for k in range[1, len[columns]]
+        other = columns[k]
+        held = _holding[rows.`other`, wants[k]]
+        for i in range[len[keep]]
             keep[i] = keep[i] and held[i]
-    return df[keep]
+    return rows[keep]
+
+--- the rows that may hold the value: a mask goes over the cells many
+--- times faster than a loop does, in an interpreted program above all, but
+--- it tells two ints apart only as floats do, up to 2^53, so the rows it
+--- picks are asked one by one after it
+fn _sieved[df, name, want]
+    kind = cell_kind[df.`name`]
+    if kind eq 'int' and want.form eq 1
+        return df[df.`name` eq want.whole]
+    if kind eq 'moment' and want.form eq 1
+        return df[df.`name` eq _moment_at[want.whole]]
+    if kind eq 'float' and want.form eq 2
+        return df[df.`name` eq want.real]
+    if kind eq 'text' and want.form eq 4
+        return df[df.`name` eq want.word]
+    return df
+
+--- the rows that may lie at or above the one bound and at or below the
+--- other, as `_sieved` finds them
+fn _sieved_within[df, name, low, high]
+    kind = cell_kind[df.`name`]
+    rows = df
+    if kind eq 'int'
+        if low.form eq 1
+            rows = rows[rows.`name` gte low.whole]
+        if high.form eq 1
+            rows = rows[rows.`name` lte high.whole]
+    if kind eq 'moment'
+        if low.form eq 1
+            rows = rows[rows.`name` gte _moment_at[low.whole]]
+        if high.form eq 1
+            rows = rows[rows.`name` lte _moment_at[high.whole]]
+    if kind eq 'float'
+        if low.form eq 2
+            rows = rows[rows.`name` gte low.real]
+        if high.form eq 2
+            rows = rows[rows.`name` lte high.real]
+    if kind eq 'text'
+        if low.form eq 4
+            rows = rows[rows.`name` gte low.word]
+        if high.form eq 4
+            rows = rows[rows.`name` lte high.word]
+    return rows
+
+--- the moment so many milliseconds are, as a mask compares one
+fn _moment_at[ms]
+    millis = []
+    millis = push[millis, ms]
+    zones = []
+    zones = push[zones, 0]
+    one = frame.new[]
+    one.at = moments_column[millis, zones, sys.bytes[0]]
+    return one.at[0]
+
+--- a file's groups cut into lists of eight, which a reader that keeps a
+--- few rows of each reads at once, decoded across the cores. (Every group
+--- had been read before a row of any was left out: the last thousand rows
+--- of a merged log of a million took 280 MB, and of ten million ten times
+--- that)
+fn _turns[groups]
+    out = []
+    at = 0
+    while at lt len[groups]
+        out = push[out, slice[groups, at, min[at + 8, len[groups]]]]
+        at = at + 8
+    return out
 
 --- `_find_rows[path, columns, vals, names, waiting]`: the rows of the file whose
 --- columns hold the values (each written as text, read as its column's
@@ -3404,10 +3724,20 @@ fn _find_rows[path, columns, vals, names, waiting]
     for g in range[groups]
         if admitted[g]
             chosen = push[chosen, g]
-    df = fileformat.groups_of[r, chosen, cols]
-    if not df.ok
-        return error[df.reason, 'magpie']
-    return _held_rows[df, columns, wants]
+    if len[chosen] eq 0
+        return fileformat.empty_of[r, cols]
+    read_by = fileformat.entries_of[r, cols]
+    if not read_by.ok
+        return error[read_by.reason, 'magpie']
+    kept = []
+    labels = slice[['x'], 0, 0]
+    for some in _turns[chosen]
+        df = fileformat.groups_by[r, some, cols, read_by]
+        if not df.ok
+            return error[df.reason, 'magpie']
+        kept = push[kept, _held_rows[df, columns, wants]]
+        labels = push[labels, path]
+    return fileformat.stacked[kept, labels]
 
 --- whether a value as text is a number and no int (`2.5`, `10.0`)
 fn _no_int_number[value]
@@ -3460,17 +3790,15 @@ fn _find_in[paths, columns, vals, names, musts, waiting]
 --- the rows of a frame at a position past `after` and at or before
 --- `upto` (every one past `after` with -1)
 fn _between_positions[df, after, upto]
-    pos = ints_of[df._pos, 0, len[df]]
-    keep = slice[[true], 0, 0]
-    every = true
-    for x in pos
-        inside = x gt after and (upto lt 0 or x lte upto)
-        keep = push[keep, inside]
-        if not inside
-            every = false
-    if every
+    --- (by masks, and not row by row: one row in the middle of a part of
+    --- 20,000 had cost an interpreted program 0.2 seconds)
+    if len[df] eq 0
         return df
-    return df[keep]
+    if min[df._pos] gt after and (upto lt 0 or max[df._pos] lte upto)
+        return df
+    if upto lt 0
+        return df[df._pos gt after]
+    return df[df._pos gt after and df._pos lte upto]
 
 --- one file's rows past `after` and at or before `upto`, with the columns
 --- needed that it holds: a group whose positions all lie at or before
@@ -3498,10 +3826,26 @@ fn _since_file[p, after, upto, needed, waiting]
         if not before and not past
             chosen = push[chosen, g]
     cols = fileformat.held_of[r, needed]
-    df = fileformat.groups_of[r, chosen, cols]
-    if not df.ok
-        return error[df.reason, 'magpie']
-    return _between_positions[df, after, upto]
+    if len[chosen] eq 0
+        return fileformat.empty_of[r, cols]
+    if r.footer.first gt after and (upto lt 0 or r.footer.last lte upto)
+        --- (every row of the file: its groups read at once)
+        df = fileformat.groups_of[r, chosen, cols]
+        if not df.ok
+            return error[df.reason, 'magpie']
+        return df
+    read_by = fileformat.entries_of[r, cols]
+    if not read_by.ok
+        return error[read_by.reason, 'magpie']
+    kept = []
+    labels = slice[['x'], 0, 0]
+    for some in _turns[chosen]
+        df = fileformat.groups_by[r, some, cols, read_by]
+        if not df.ok
+            return error[df.reason, 'magpie']
+        kept = push[kept, _between_positions[df, after, upto]]
+        labels = push[labels, p]
+    return fileformat.stacked[kept, labels]
 
 --- `_since_rows[paths, after, upto, names, waiting]`: the rows of the files at a
 --- position past `after` and at or before `upto`, in position order,
@@ -3526,58 +3870,71 @@ fn _between_file[p, column, lo, hi, upto, needed, waiting]
     cols_needed = needed
     if len[cols_needed] gt 0 and column not in cols_needed
         cols_needed = push[cols_needed, column]
-    df = frame.new[]
     if sequencer.names_pending[p]
-        read_all = _pending_read[p, cols_needed, waiting]
-        if not read_all.ok
-            return error[read_all.reason, 'magpie']
-        if column not in read_all.columns
+        df = _pending_read[p, cols_needed, waiting]
+        if not df.ok
+            return error[df.reason, 'magpie']
+        if column not in df.columns
             --- (rows without the column lie within no bounds)
-            return _only[frame.head[read_all, 0], needed]
-        df = read_all
-    else
-        r = fileformat.opened[p]
-        if not r.ok
-            return error[r.reason, 'magpie']
-        c = _column_at[r, column]
-        if c lt 0
-            return fileformat.empty_of[r, fileformat.held_of[r, needed]]
-        cells = r.footer.columns[c].cells
-        bounds = _bounds_of[cells, column, lo, hi]
-        if not bounds.ok
-            return error[bounds.reason, 'magpie']
-        ents = fileformat.entries[r, c]
-        if not ents.ok
-            return error[ents.reason, 'magpie']
-        pc = _column_at[r, '_pos']
-        if pc lt 0
-            return error['batch: \'`p`\' holds no column \'_pos\'', 'magpie']
-        positions = fileformat.entries[r, pc]
-        if not positions.ok
-            return error[positions.reason, 'magpie']
-        chosen = []
-        for g in range[len[ents]]
-            ent = ents[g]
-            pe = positions[g]
-            reach = (bounds.low.form eq 0 or ent.hi.form eq 0 or _at_least[ent.hi, bounds.low]) and (bounds.high.form eq 0 or ent.lo.form eq 0 or _at_most[ent.lo, bounds.high])
-            past = upto gte 0 and pe.lo.form eq 1 and pe.lo.whole gt upto
-            if reach and not past
-                chosen = push[chosen, g]
-        cols = fileformat.held_of[r, cols_needed]
-        read_some = fileformat.groups_of[r, chosen, cols]
-        if not read_some.ok
-            return error[read_some.reason, 'magpie']
-        df = read_some
+            return _only[frame.head[df, 0], needed]
+        return _within_rows[df, column, lo, hi, upto, needed]
+    r = fileformat.opened[p]
+    if not r.ok
+        return error[r.reason, 'magpie']
+    c = _column_at[r, column]
+    if c lt 0
+        return fileformat.empty_of[r, fileformat.held_of[r, needed]]
+    cells = r.footer.columns[c].cells
+    bounds = _bounds_of[cells, column, lo, hi]
+    if not bounds.ok
+        return error[bounds.reason, 'magpie']
+    ents = fileformat.entries[r, c]
+    if not ents.ok
+        return error[ents.reason, 'magpie']
+    pc = _column_at[r, '_pos']
+    if pc lt 0
+        return error['batch: \'`p`\' holds no column \'_pos\'', 'magpie']
+    positions = fileformat.entries[r, pc]
+    if not positions.ok
+        return error[positions.reason, 'magpie']
+    chosen = []
+    for g in range[len[ents]]
+        ent = ents[g]
+        pe = positions[g]
+        reach = (bounds.low.form eq 0 or ent.hi.form eq 0 or _at_least[ent.hi, bounds.low]) and (bounds.high.form eq 0 or ent.lo.form eq 0 or _at_most[ent.lo, bounds.high])
+        past = upto gte 0 and pe.lo.form eq 1 and pe.lo.whole gt upto
+        if reach and not past
+            chosen = push[chosen, g]
+    if len[chosen] eq 0
+        return fileformat.empty_of[r, fileformat.held_of[r, needed]]
+    cols = fileformat.held_of[r, cols_needed]
+    read_by = fileformat.entries_of[r, cols]
+    if not read_by.ok
+        return error[read_by.reason, 'magpie']
+    kept = []
+    labels = slice[['x'], 0, 0]
+    for some in _turns[chosen]
+        df = fileformat.groups_by[r, some, cols, read_by]
+        if not df.ok
+            return error[df.reason, 'magpie']
+        rows = _within_rows[df, column, lo, hi, upto, needed]
+        if not rows.ok
+            return error[rows.reason, 'magpie']
+        kept = push[kept, rows]
+        labels = push[labels, p]
+    return fileformat.stacked[kept, labels]
+
+--- the frame's rows whose column lies within the bounds at a position at
+--- or before `upto`, with the columns needed
+fn _within_rows[df, column, lo, hi, upto, needed]
     bounds = _bounds_of[cell_kind[df.`column`], column, lo, hi]
     if not bounds.ok
         return error[bounds.reason, 'magpie']
-    inside = _within[df.`column`, bounds.low, bounds.high]
-    pos = ints_of[df._pos, 0, len[df]]
-    keep = slice[[true], 0, 0]
-    for i in range[len[df]]
-        keep = push[keep, inside[i] and (upto lt 0 or pos[i] lte upto)]
-    picked = df[keep]
-    if len[cols_needed] ne len[needed]
+    rows = _sieved_within[df, column, bounds.low, bounds.high]
+    if upto gte 0
+        rows = rows[rows._pos lte upto]
+    picked = rows[_within[rows.`column`, bounds.low, bounds.high]]
+    if len[needed] gt 0 and column not in needed
         return _only[picked, needed]
     return picked
 
@@ -3640,13 +3997,15 @@ test a_read_is_of_one_moment[]
     b = batch[dir, frame.new[id = [7, 8, 9], n = [70, 80, 90]]]
     held = _files_at[dir, waiting]
     assert[held.files.form eq ['pending', 'batch'] and held.files.first eq [2, 0] and held.files.last eq [3, 1] and held.files.rows eq [2, 2]]
-    paths = _reaching[held.files, -1, -1]
+    paths = _through_now[dir, waiting, -1, -1].paths
+    assert[paths eq held.files.path and len[_through_now[dir, waiting, 1, -1].paths] eq 1 and len[_through_now[dir, waiting, 0, 1].paths] eq 1]
+    assert[_last_in[dir, waiting] eq 3 and _last_of[dir, false] eq 4]
     assert[_since[paths, -1, -1, none, held.waiting].n eq [10, 20, 21, 30]]
     assert[_since[paths, 1, 2, ['id'], held.waiting].id eq [2] and _found[paths, ['id'], ['2'], ['n'], ['id'], held.waiting].n eq [20, 21]]
     assert[_between_rows[paths, 'id', '2', '3', -1, ['id', 'n'], held.waiting].n eq [20, 21, 30]]
     assert[executor.summary_of[paths, none, ['n'], ['sum'], none, none, none, '', '', -1, held.waiting].n_sum eq [81]]
     m = merge[dir]
-    assert[_gone[_files_at[dir, waiting].reason]]
+    assert[_gone[_files_at[dir, waiting].reason] and _gone[_through_now[dir, waiting, -1, -1].reason] and _gone[_last_in[dir, waiting].reason]]
     assert[_listed[dir, true].files.form eq ['segment'] and len[_listed[dir, true].waiting] eq 0]
     gone = rm[dir]
 
@@ -3903,6 +4262,40 @@ test the_table_reads_by_a_key_range[]
     gone = rm[unkeyed]
     gone = rm[dir]
 
+--- two ids of 19 digits that differ in the last are two, though no float
+--- tells them apart: looked up, in a range and in the table; and a value
+--- of each other kind found beside them
+test ids_a_float_cannot_tell_apart_are_two[]
+    d = 'magpie-test-ids'
+    gone = rm[d]
+    big = 1234567890123456789
+    ms = []
+    zones = []
+    for i in range[4]
+        ms = push[ms, 1700000000000 + i]
+        zones = push[zones, 0]
+    ids = []
+    for i in range[3]
+        ids = push[ids, big + i]
+    ids = push[ids, big - 1]
+    f = frame.new[n = [1, 2, 3, 4], x = [0.5, 1.5, 2.5, 3.5], t = ['a', 'b', 'c', 'd']]
+    f.id = ints_column[ids, sys.bytes[0]]
+    f.at = moments_column[ms, zones, sys.bytes[0]]
+    a = batch[d, f, by = ['id'], time = 'at']
+    assert[a.ok]
+    for turn in range[2]
+        assert[lookup[d, ['id'], ['1234567890123456789']].n eq [1]]
+        assert[lookup[d, ['id', 'n'], ['1234567890123456790', '2']].n eq [2]]
+        assert[len[lookup[d, ['id', 'n'], ['1234567890123456790', '1']]] eq 0]
+        assert[latest[d, lo = '1234567890123456790'].n eq [2, 3]]
+        assert[latest[d, hi = '1234567890123456789'].n eq [1, 4]]
+        assert[lookup[d, ['at', 'x', 't'], ['1700000000002', '2.5', 'c']].n eq [3]]
+        assert[len[lookup[d, ['at', 'x', 't'], ['1700000000002', '2.5', 'd']]] eq 0]
+        assert[since[d, 1, upto = 2].n eq [2, 3] and since[d, 3].n eq [4] and len[since[d, 0]] eq 4]
+        m = merge[d]
+        assert[m.ok]
+    gone = rm[d]
+
 --- a float column declared narrow is kept in 32 bits on disk: what is
 --- read back is the nearest 32-bit value
 test a_narrow_column_keeps_32_bits[]
@@ -4027,13 +4420,77 @@ test a_refused_first_write_declares_nothing[]
 
 --- a read of a log whose files a merge replaces while it reads them is
 --- gone through again: the listing it holds names files that are gone
+test a_window_opens_the_files_it_needs_and_no_other[]
+    dir = 'magpie-test-window'
+    gone = rm[dir]
+    --- thirteen batches of one to three rows, then a merge and thirteen
+    --- more, the last of them put and not flushed: every window holds the
+    --- rows at its positions
+    sizes = slice[[0], 0, 0]
+    for part in range[2]
+        for i in range[13]
+            n = i * 5 % 3 + 1
+            at = _total_of[sizes]
+            rows = []
+            for j in range[n]
+                rows = push[rows, at + j]
+            b = batch[dir, frame.new[id = rows, n = rows], by = ['id']]
+            assert[b eq at]
+            sizes = push[sizes, n]
+            assert[head[dir] eq at + n - 1 and settled[dir] eq at + n - 1]
+        if part eq 0
+            m = merge[dir]
+            assert[m.ok]
+    total = _total_of[sizes]
+    p = put[dir, frame.new[id = [total, total + 1], n = [total, total + 1]]]
+    assert[p eq total and head[dir] eq total + 1]
+    for from in range[0, total + 3]
+        for upto in [-1, from - 1, from, from + 1, from + 4, total - 1, total + 9]
+            if upto gte -1
+                got = since[dir, from, upto]
+                assert[got.ok]
+                stop = total + 1
+                if upto gte 0 and upto lt stop
+                    stop = upto
+                count = 0
+                if stop gte from
+                    count = stop - from + 1
+                assert[len[got] eq count]
+                if count gt 0
+                    assert[got.id[0] eq from and got.id[count - 1] eq stop and got._pos[0] eq from and got._pos[count - 1] eq stop]
+    assert[sync[dir] gt 0 and head[dir] eq total + 1]
+    --- a file that cannot be read is no matter to a window beside it, nor
+    --- to the log's end
+    bad = '`dir`/000000000014.batch'
+    good = file[bad]
+    kept = store[bad, sys.bytes['no file at all, and longer than twenty bytes']]
+    assert[head[dir] eq total + 1 and since[dir, total - 1].id eq [total - 1, total, total + 1]]
+    assert[since[dir, 0, upto = 20].ok and not scan[dir].ok and not since[dir, 27].ok]
+    kept = store[bad, good]
+    assert[len[scan[dir]] eq total + 2]
+    --- (nor is a file of no rows, which another writer may have left)
+    last = frame.tail[scan[dir], 1]
+    for n in [27, 28]
+        kept = store['`dir`/0000000000`n`.batch', fileformat.file_of[frame.head[last, 0], 100, 0, -1, ['id'], slice[['x'], 0, 0], slice[['x'], 0, 0], false]]
+        assert[kept.ok]
+    assert[head[dir] eq total + 1 and since[dir, total].id eq [total, total + 1] and since[dir, 26, upto = 27].id eq [26, 27]]
+    assert[len[scan[dir]] eq total + 2 and len[since[dir, total + 2]] eq 0]
+    gone = rm[dir]
+
+--- the numbers of a list summed
+fn _total_of[xs]
+    total = 0
+    for x in xs
+        total = total + x
+    return total
+
 test a_read_outlives_the_files_it_listed[]
     dir = _scratch['magpie-test-outlived']
     a = batch[dir, frame.new[id = [1, 2], note = ['red', 'blue']], by = ['id']]
     b = batch[dir, frame.new[id = [2, 3], note = ['green', 'red']]]
-    held = _listed[dir, true]
+    held = _through[dir, true, -1, -1]
     m = merge[dir]
-    old = _since[_reaching[held.files, -1, -1], -1, -1, slice[['x'], 0, 0], held.waiting]
+    old = _since[held.paths, -1, -1, slice[['x'], 0, 0], held.waiting]
     assert[not old.ok and _gone[old.reason]]
     assert[len[since[dir, 0]] eq 3 and lookup[dir, ['note'], ['red']].id eq [1, 3]]
     assert[not _gone[since['magpie-test-nowhere', 0].reason]]
@@ -4484,6 +4941,8 @@ test a_damaged_file_is_told_and_goes_no_further[]
     assert[scan[dir].ok and verify[dir].reason eq 'the log at \'`dir`\' is not as it was written: `where`']
     assert[backup[dir, copy].reason eq 'the log is not backed up: `where`']
     assert[starts[verify['magpie-test-nowhere'].reason, 'no log at \'magpie-test-nowhere\'']]
+    assert[latest['magpie-test-nowhere', lo = '1'].reason eq 'no log at \'magpie-test-nowhere\'']
+    assert[prior['magpie-test-nowhere', frame.new[id = [1], at = [2.0]]].reason eq 'no log at \'magpie-test-nowhere\'']
     for used in [dir, copy, back]
         gone = rm[used]
 

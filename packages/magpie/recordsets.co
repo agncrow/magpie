@@ -147,15 +147,19 @@ fn _rows_of[data, rows, inside]
                 more = _rows_of[inner, _no_rows[], true]
                 if not more.ok
                     return error[more.reason, 'kafka']
+                --- (each list read whole: a field of what a call that can
+                --- fail answered is read off a copy of it all, and the inner
+                --- set had been copied six times for each of its messages)
                 key_base = len[key_text]
                 value_base = len[value_text]
-                for r in range[more.count]
-                    offsets = push[offsets, more.offsets[r]]
-                    ats = push[ats, more.ats[r]]
-                    key_ends = push[key_ends, key_base + more.key_ends[r]]
-                    key_held = push[key_held, more.key_held[r]]
-                    value_ends = push[value_ends, value_base + more.value_ends[r]]
-                    value_held = push[value_held, more.value_held[r]]
+                offsets = concat[offsets, more.offsets]
+                ats = concat[ats, more.ats]
+                for x in more.key_ends
+                    key_ends = push[key_ends, key_base + x]
+                key_held = concat[key_held, more.key_held]
+                for x in more.value_ends
+                    value_ends = push[value_ends, value_base + x]
+                value_held = concat[value_held, more.value_held]
                 key_text = concat[key_text, more.keys]
                 value_text = concat[value_text, more.values]
                 n = n + more.count
@@ -361,6 +365,12 @@ test records_are_the_kernels[]
     whole = len[mine]
     assert[len[message_rows[message_set[f, whole]]] eq 3 and len[message_rows[message_set[f, whole - 1]]] eq 2]
     assert[len[message_rows[message_set[f, 1]]] eq 1 and same[message_set[f, whole], mine]]
+    --- a wrapper, messages after it and a wrapper again: each message with
+    --- its own key, its own value or none
+    three = message_rows[concat[concat[gz, mine], sn]]
+    assert[three.ok and len[three] eq 9]
+    assert[_image[frame.head[three, 3]] eq seen[1] and _image[frame.tail[three, 3]] eq seen[1]]
+    assert[_image[three[[false, false, false, true, true, true, false, false, false]]] eq seen[1]]
     --- a set inside a set inside a set is refused, and so is one that
     --- would hold more than a request may
     nested = _wrapped[inflate.gzip_stored[gz], 1]

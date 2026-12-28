@@ -27,3 +27,11 @@ words, a sorted dictionary and each word's postings), and a search reads
 a merged group through them. Either way the rows are scored as Lucene
 scores them (BM25), over the whole log as one corpus, and the ranking is
 the same.
+
+Two kinds of column are read whole after a merge too: one of
+identifiers, nearly every word another, and one of a few values that
+rows share, such as a symbol or a day. For longer texts the index takes
+about as much room as the texts: 5,219 paragraphs, 3.4 MB of them, make
+a segment of 4.0 MB with it and one of 1.9 MB without. A search of them
+takes 14 ms with it and 52 without, one of 200 words 16 and 75, and the
+merge that builds it 0.25 seconds instead of 0.18.

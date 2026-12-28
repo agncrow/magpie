@@ -63,6 +63,28 @@ fn _huffman[lengths]
             offsets[l] = offsets[l] + 1
     return Huff[counts, symbols]
 
+--- the code by the next ten bits of the stream, the first the lowest:
+--- the symbol, times 16, and the length of the code of ten bits or fewer
+--- they begin with; 0 where they begin a longer one, or none
+fn _by_ten[h]
+    out = []
+    for i in range[1024]
+        out = push[out, 0]
+    bits_of = 0
+    place = 0
+    for size in range[1, 11]
+        bits_of = shift[bits_of, 1]
+        for c in range[h.counts[size]]
+            turned = 0
+            for k in range[size]
+                turned = bitor[turned, shift[bitand[shift[bits_of, 0 - k], 1], size - 1 - k]]
+            entry = h.symbols[place] * 16 + size
+            for i in range[shift[1024, 0 - size]]
+                out[bitor[turned, shift[i, size]]] = entry
+            bits_of = bitand[bits_of + 1, 1023]
+            place = place + 1
+    return out
+
 --- one symbol of the code, read from bit `bit` on
 fn _decode[data, h, bit]
     sym = 0
@@ -89,82 +111,150 @@ fn _decode[data, h, bit]
 
 --- the length and distance tables of RFC 1951
 fn _length_base[]
-    return [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    return _ints[[3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]]
 
 fn _length_extra[]
-    return [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    return _ints[[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]]
 
 fn _dist_base[]
-    return [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    return _ints[[1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]]
 
 fn _dist_extra[]
-    return [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+    return _ints[[0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]]
 
---- the output so far, and the bit position after a block
-struct Out [data, bit]
+--- the order a dynamic block's code lengths come in
+fn _code_order[]
+    return _ints[[16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]]
+
+--- numbers as a list of ints (a literal of them is a tensor)
+fn _ints[nums]
+    out = []
+    for x in nums
+        out = push[out, int[x]]
+    return out
 
 --- refused where a stream inflates to more than the most asked for (0
 --- asks for no bound)
 fn _too_long[most]
     return error['the stream inflates to more than `most` bytes', 'magpie']
 
---- a block's literal/length and distance codes decoded onto `out`
-fn _codes[data, bit, lit, dist, out, most]
-    lb = _length_base[]
-    le = _length_extra[]
-    db = _dist_base[]
-    de = _dist_extra[]
-    at = bit
-    going = true
-    while going
-        if most gt 0 and len[out] gt most
-            return _too_long[most]
-        got = _decode[data, lit, at]
+--- the two codes a block is written in, its literals' and lengths' and
+--- its distances', and the bit position after what says them
+struct Codes [lit, dist, bit]
+
+--- a fixed block's codes
+fn _fixed_codes[]
+    lengths = []
+    for i in range[288]
+        l = 8
+        if i gte 144 and i lte 255
+            l = 9
+        if i gte 256 and i lte 279
+            l = 7
+        lengths = push[lengths, l]
+    fives = []
+    for i in range[30]
+        fives = push[fives, 5]
+    lit = _huffman[lengths]
+    dist = _huffman[fives]
+    if not lit.ok or not dist.ok
+        return error['a Huffman code is over-subscribed', 'magpie']
+    return Codes[lit, dist, 0]
+
+--- a dynamic block's codes, as the block itself says them from `bit` on
+fn _dynamic_codes[data, bit]
+    counts = _bits[data, bit, 14]
+    if not counts.ok
+        return error[counts.reason, 'magpie']
+    at = counts.bit
+    nlen = bitand[counts.value, 31] + 257
+    ndist = bitand[shift[counts.value, -5], 31] + 1
+    ncode = shift[counts.value, -10] + 4
+    if nlen gt 286 or ndist gt 30
+        return error['a dynamic block declares too many codes', 'magpie']
+    code_lengths = []
+    for i in range[19]
+        code_lengths = push[code_lengths, 0]
+    order = _code_order[]
+    for j in range[ncode]
+        three = _bits[data, at, 3]
+        if not three.ok
+            return error[three.reason, 'magpie']
+        at = three.bit
+        code_lengths[order[j]] = three.value
+    huff = _huffman[code_lengths]
+    if not huff.ok
+        return error[huff.reason, 'magpie']
+    lengths = []
+    for i in range[nlen + ndist]
+        lengths = push[lengths, 0]
+    i = 0
+    while i lt nlen + ndist
+        got = _decode[data, huff, at]
         if not got.ok
             return error[got.reason, 'magpie']
         at = got.bit
         sym = got.value
-        if sym lt 256
-            out = push[out, sym]
+        if sym lte 15
+            lengths[i] = sym
+            i = i + 1
         else
-            if sym eq 256
-                going = false
+            if sym eq 16
+                if i eq 0
+                    return error['a dynamic block repeats a length before any', 'magpie']
+                prev = lengths[i - 1]
+                rep = _bits[data, at, 2]
+                if not rep.ok
+                    return error[rep.reason, 'magpie']
+                at = rep.bit
+                n = 3 + rep.value
+                if i + n gt len[lengths]
+                    return error['a dynamic block\'s lengths overrun', 'magpie']
+                for k in range[n]
+                    lengths[i + k] = prev
+                i = i + n
             else
-                i = sym - 257
-                if i gte 29
-                    return error['a deflate length code is out of range', 'magpie']
-                extra = _bits[data, at, int[le[i]]]
-                if not extra.ok
-                    return error[extra.reason, 'magpie']
-                at = extra.bit
-                size = int[lb[i]] + extra.value
-                d = _decode[data, dist, at]
-                if not d.ok
-                    return error[d.reason, 'magpie']
-                at = d.bit
-                if d.value gte 30
-                    return error['a deflate distance code is out of range', 'magpie']
-                more = _bits[data, at, int[de[d.value]]]
-                if not more.ok
-                    return error[more.reason, 'magpie']
-                at = more.bit
-                distance = int[db[d.value]] + more.value
-                if distance gt len[out]
-                    return error['a deflate back-reference reaches before the start', 'magpie']
-                begin = len[out] - distance
-                for k in range[size]
-                    out = push[out, byte[out, begin + k]]
-    return Out[out, at]
-
---- the order a dynamic block's code lengths come in
-fn _code_order[]
-    return [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+                if sym eq 17 or sym eq 18
+                    width = 3
+                    base = 3
+                    if sym eq 18
+                        width = 7
+                        base = 11
+                    rep = _bits[data, at, width]
+                    if not rep.ok
+                        return error[rep.reason, 'magpie']
+                    at = rep.bit
+                    n = base + rep.value
+                    if i + n gt len[lengths]
+                        return error['a dynamic block\'s lengths overrun', 'magpie']
+                    i = i + n
+                else
+                    return error['a dynamic block\'s code is out of range', 'magpie']
+    if lengths[256] eq 0
+        return error['a dynamic block has no end-of-block code', 'magpie']
+    lit = _huffman[slice[lengths, 0, nlen]]
+    if not lit.ok
+        return error[lit.reason, 'magpie']
+    dist = _huffman[slice[lengths, nlen, nlen + ndist]]
+    if not dist.ok
+        return error[dist.reason, 'magpie']
+    return Codes[lit, dist, at]
 
 --- `inflated[data, most = 0]`: the bytes of a raw deflate stream; refused
 --- where it is cut short or is no stream, in the kernel's words, and —
 --- with `most` — where it holds more bytes than that
 fn inflated[data, most = 0]
     out = sys.bytes[0]
+    total = len[data]
+    lb = _length_base[]
+    le = _length_extra[]
+    db = _dist_base[]
+    de = _dist_extra[]
+    short = 'the deflate stream is cut short'
+    --- (a fixed block's codes, made once, where a block is one)
+    fixed = []
+    lit = Huff[_ints[[0]], _ints[[0]]]
+    dist = lit
     at = 0
     going = true
     while going
@@ -174,6 +264,8 @@ fn inflated[data, most = 0]
         at = head.bit
         last = bitand[head.value, 1] eq 1
         kind = shift[head.value, -1]
+        if kind eq 3
+            return error['a deflate block is of type 3, which is no type', 'magpie']
         if kind eq 0
             --- (to the byte boundary: a stored block begins there)
             at = bitand[at + 7, 0 - 8]
@@ -186,141 +278,120 @@ fn inflated[data, most = 0]
             if size ne bitxor[nsize, 65535]
                 return error['a stored block\'s length and its complement disagree', 'magpie']
             from = shift[at, -3]
-            if from + size gt len[data]
-                return error['the deflate stream is cut short', 'magpie']
+            if from + size gt total
+                return error[short, 'magpie']
             out = concat[out, slice[data, from, from + size]]
             at = at + size * 8
             if most gt 0 and len[out] gt most
                 return _too_long[most]
-        if kind eq 1
-            lengths = []
-            for i in range[288]
-                l = 8
-                if i gte 144 and i lte 255
-                    l = 9
-                if i gte 256 and i lte 279
-                    l = 7
-                lengths = push[lengths, l]
-            lit = _huffman[lengths]
-            fives = []
-            for i in range[30]
-                fives = push[fives, 5]
-            dist = _huffman[fives]
-            if not lit.ok or not dist.ok
-                return error['a Huffman code is over-subscribed', 'magpie']
-            done = _codes[data, at, lit, dist, out, most]
-            if not done.ok
-                return error[done.reason, 'magpie']
-            out = done.data
-            at = done.bit
-        if kind eq 2
-            counts = _bits[data, at, 14]
-            if not counts.ok
-                return error[counts.reason, 'magpie']
-            at = counts.bit
-            nlen = bitand[counts.value, 31] + 257
-            ndist = bitand[shift[counts.value, -5], 31] + 1
-            ncode = shift[counts.value, -10] + 4
-            if nlen gt 286 or ndist gt 30
-                return error['a dynamic block declares too many codes', 'magpie']
-            code_lengths = []
-            for i in range[19]
-                code_lengths = push[code_lengths, 0]
-            order = _code_order[]
-            for j in range[ncode]
-                three = _bits[data, at, 3]
-                if not three.ok
-                    return error[three.reason, 'magpie']
-                at = three.bit
-                code_lengths[int[order[j]]] = three.value
-            huff = _huffman[code_lengths]
-            if not huff.ok
-                return error[huff.reason, 'magpie']
-            lengths = []
-            for i in range[nlen + ndist]
-                lengths = push[lengths, 0]
-            i = 0
-            while i lt nlen + ndist
-                got = _decode[data, huff, at]
-                if not got.ok
-                    return error[got.reason, 'magpie']
-                at = got.bit
-                sym = got.value
-                if sym lte 15
-                    lengths[i] = sym
-                    i = i + 1
+        else
+            if kind eq 1
+                if len[fixed] eq 0
+                    codes = _fixed_codes[]
+                    if not codes.ok
+                        return error[codes.reason, 'magpie']
+                    fixed = push[fixed, codes]
+                lit = fixed[0].lit
+                dist = fixed[0].dist
+            else
+                codes = _dynamic_codes[data, at]
+                if not codes.ok
+                    return error[codes.reason, 'magpie']
+                lit = codes.lit
+                dist = codes.dist
+                at = codes.bit
+            fast = _by_ten[lit]
+            near = _by_ten[dist]
+            --- the block's symbols, read from the next bits of the stream,
+            --- which are taken a byte at a time into `buf`, `have` of them
+            --- (in a loop of this function's own: handed to another and
+            --- back, all the bytes written so far had been copied for each
+            --- block; and a bit at a time, a megabyte had taken most of a
+            --- second)
+            pos = wrapadd[shift[at, -3], 0]
+            skip = bitand[at, 7]
+            buf = 0
+            have = 0
+            if skip gt 0
+                buf = shift[byte[data, pos], 0 - skip]
+                have = 8 - skip
+                pos = wrapadd[pos, 1]
+            reading = true
+            while reading
+                if most gt 0 and len[out] gt most
+                    return _too_long[most]
+                while have lt 32 and pos lt total
+                    buf = bitor[buf, shift[byte[data, pos], have]]
+                    pos = wrapadd[pos, 1]
+                    have = min[have + 8, 39]
+                e = fast[bitand[buf, 1023]]
+                sym = shift[e, -4]
+                n = bitand[e, 15]
+                if n eq 0
+                    --- (a code of more than ten bits, or none)
+                    got = _decode[data, lit, pos * 8 - have]
+                    if not got.ok
+                        return error[got.reason, 'magpie']
+                    sym = got.value
+                    n = bitand[wrapadd[got.bit, have - pos * 8], 15]
+                if n gt have
+                    return error[short, 'magpie']
+                buf = shift[buf, 0 - n]
+                have = bitand[have - n, 63]
+                if sym lt 256
+                    out = push[out, sym]
                 else
-                    if sym eq 16
-                        if i eq 0
-                            return error['a dynamic block repeats a length before any', 'magpie']
-                        prev = lengths[i - 1]
-                        rep = _bits[data, at, 2]
-                        if not rep.ok
-                            return error[rep.reason, 'magpie']
-                        at = rep.bit
-                        n = 3 + rep.value
-                        if i + n gt len[lengths]
-                            return error['a dynamic block\'s lengths overrun', 'magpie']
-                        for k in range[n]
-                            lengths[i + k] = prev
-                        i = i + n
+                    if sym eq 256
+                        reading = false
                     else
-                        if sym eq 17 or sym eq 18
-                            width = 3
-                            base = 3
-                            if sym eq 18
-                                width = 7
-                                base = 11
-                            rep = _bits[data, at, width]
-                            if not rep.ok
-                                return error[rep.reason, 'magpie']
-                            at = rep.bit
-                            n = base + rep.value
-                            if i + n gt len[lengths]
-                                return error['a dynamic block\'s lengths overrun', 'magpie']
-                            i = i + n
-                        else
-                            return error['a dynamic block\'s code is out of range', 'magpie']
-            if lengths[256] eq 0
-                return error['a dynamic block has no end-of-block code', 'magpie']
-            lit = _huffman[slice[lengths, 0, nlen]]
-            if not lit.ok
-                return error[lit.reason, 'magpie']
-            dist = _huffman[slice[lengths, nlen, nlen + ndist]]
-            if not dist.ok
-                return error[dist.reason, 'magpie']
-            done = _codes[data, at, lit, dist, out, most]
-            if not done.ok
-                return error[done.reason, 'magpie']
-            out = done.data
-            at = done.bit
-        if kind eq 3
-            return error['a deflate block is of type 3, which is no type', 'magpie']
+                        i = sym - 257
+                        if i gte 29
+                            return error['a deflate length code is out of range', 'magpie']
+                        n = bitand[le[i], 15]
+                        if n gt have
+                            return error[short, 'magpie']
+                        size = lb[i] + bitand[buf, shift[1, n] - 1]
+                        buf = shift[buf, 0 - n]
+                        have = bitand[have - n, 63]
+                        while have lt 32 and pos lt total
+                            buf = bitor[buf, shift[byte[data, pos], have]]
+                            pos = wrapadd[pos, 1]
+                            have = min[have + 8, 39]
+                        e = near[bitand[buf, 1023]]
+                        d = shift[e, -4]
+                        n = bitand[e, 15]
+                        if n eq 0
+                            got = _decode[data, dist, pos * 8 - have]
+                            if not got.ok
+                                return error[got.reason, 'magpie']
+                            d = got.value
+                            n = bitand[wrapadd[got.bit, have - pos * 8], 15]
+                        if n gt have
+                            return error[short, 'magpie']
+                        buf = shift[buf, 0 - n]
+                        have = bitand[have - n, 63]
+                        if d gte 30
+                            return error['a deflate distance code is out of range', 'magpie']
+                        n = bitand[de[d], 15]
+                        if n gt have
+                            return error[short, 'magpie']
+                        distance = db[d] + bitand[buf, shift[1, n] - 1]
+                        buf = shift[buf, 0 - n]
+                        have = bitand[have - n, 63]
+                        if distance gt len[out]
+                            return error['a deflate back-reference reaches before the start', 'magpie']
+                        begin = len[out] - distance
+                        for k in range[size]
+                            out = push[out, byte[out, begin + k]]
+            at = pos * 8 - have
         if last
             going = false
     return out
 
---- the CRC-32 table (IEEE, as zlib computes it)
-fn _crc_table[]
-    t = []
-    for i in range[256]
-        c = i
-        for k in range[8]
-            if bitand[c, 1] eq 1
-                c = bitxor[3988292384, shift[c, -1]]
-            else
-                c = shift[c, -1]
-        t = push[t, c]
-    return t
-
 --- `crc32[data]`: the CRC-32 of the bytes (IEEE, as zlib and gzip
---- compute it)
+--- compute it), as a non-negative int
 fn crc32[data]
-    t = _crc_table[]
-    crc = 4294967295
-    for i in range[len[data]]
-        crc = bitxor[t[bitand[bitxor[crc, byte[data, i]], 255]], shift[crc, -8]]
-    return bitxor[crc, 4294967295]
+    return unpack[digest[data, 'crc32'], 0, 4, signed = false]
 
 --- `gunzipped[data, most = 0]`: the bytes of a gzip member — the header
 --- read past its optional fields, the deflate stream inflated, the
@@ -422,3 +493,16 @@ test inflate_reads_the_kernels_streams[]
     assert[not gunzipped[sys.bytes['not gzip at all, not even close to it']].ok]
     assert[not inflated[_bytes_of[[7]]].ok]
     assert[not inflated[_bytes_of[[3]]].ok]
+
+--- a block of each type in one stream, the last in codes of up to 15 bits
+--- for its letters and 12 for its distances, which no table of the next
+--- ten bits holds; and the same cut short at each byte
+test inflate_reads_every_block_and_the_longest_codes[]
+    stream = _bytes_of[[74, 46, 202, 47, 87, 0, 0, 8, 0, 247, 255, 109, 97, 103, 112, 105, 101, 44, 32, 237, 236, 219, 146, 36, 73, 146, 44, 203, 126, 43, 123, 204, 150, 83, 216, 199, 243, 255, 95, 151, 3, 232, 19, 255, 3, 71, 79, 97, 154, 48, 233, 120, 62, 127, 255, 247, 255, 221, 255, 239, 63, 255, 251, 255, 127, 255, 253, 62, 95, 122, 199, 251, 175, 198, 254, 235, 95, 216, 188, 127, 198, 254, 254, 95]]
+    got = inflated[stream]
+    assert[got.ok and len[got] eq 1120 and crc32[got] eq 127057696]
+    assert[sys.text[slice[got, 0, 26]] eq 'crow magpie, abcdefghijklm']
+    assert[same[inflated[stream, 1120], got]]
+    assert[inflated[stream, 1119].reason eq 'the stream inflates to more than 1119 bytes']
+    for n in range[len[stream]]
+        assert[inflated[slice[stream, 0, n]].reason eq 'the deflate stream is cut short']

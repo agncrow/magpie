@@ -50,8 +50,9 @@ merges it, and none of the servers does (the Kafka server folds only the
 two logs it keeps for its groups). A program calls `merge` when it suits
 it, after a load or once an hour, or a client of the HTTP server asks for
 one (`curl -X POST 'http://host:9000/orders/merge'`). A log that is never
-merged loses nothing by it but time: each flush leaves a file, and a read
-looks through them all.
+merged loses nothing by it but time: each flush leaves a file, and a
+search, an aggregate or a read by key looks through them all (a read of
+the newest rows opens the newest files alone).
 
 `merge` folds the batch files into a segment sorted by the log's keys,
 and eight segments of a level into one of the next. Of a log with keys it

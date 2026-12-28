@@ -26,13 +26,14 @@ use manifest
 
 --- an input: its reader, its columns' places in the merge's order and
 --- their entries (read once: read again for each group, a segment of a
---- thousand groups had its thousand entries parsed a thousand times), the
---- next group to load, its group count, the position of the last row it
---- loaded, and whether every group is loaded
-struct Source [r, cols, ents, next, count, last, drained]
+--- thousand groups had its thousand entries parsed a thousand times) and
+--- its group count
+struct Source [r, cols, ents, count]
 
---- an input advanced past a group, and the group's rows
-struct Loaded [s, rows]
+--- an input advanced past a group: the next group to load, the position
+--- of the last row it loaded, whether every group is loaded, and the
+--- group's rows
+struct Loaded [next, last, drained, rows]
 
 --- a segment the merge wrote: its name, its positions, its rows, its bytes
 struct Written [name, first, last, rows, bytes]
@@ -49,8 +50,8 @@ struct Merged [written, counter, held]
 --- the next group of an input with rows, loaded in the merge's columns
 --- (`shape`: a column the file lacks as missing cells, an int column the
 --- inputs hold as floats widened); drained where none is left
-fn _load[s, shape]
-    at = s.next
+fn _load[s, next, last, shape]
+    at = next
     while at lt s.count
         g = fileformat.group_by[s.r, at, s.cols, s.ents]
         if not g.ok
@@ -63,8 +64,8 @@ fn _load[s, shape]
                 path = s.r.path
                 return error['magpie: \'`path`\': `fit.reason`', 'magpie']
             pos = ints_of[fit._pos, n - 1, n]
-            return Loaded[Source[s.r, s.cols, s.ents, at, s.count, pos[0], at gte s.count], fit]
-    return Loaded[Source[s.r, s.cols, s.ents, at, s.count, s.last, true], frame.new[]]
+            return Loaded[at, pos[0], at gte s.count, fit]
+    return Loaded[at, last, true, frame.new[]]
 
 --- the bytes each row of a frame takes in a group being built, as the
 --- kernel counts them
@@ -271,7 +272,13 @@ fn merge_into[dir, paths, keyed, texts, narrow, stems, every, taken, group_limit
         return error['batch: the files to merge disagree: `joined.reason`', 'magpie']
     names = joined.names
     kinds = joined.kinds
+    --- (what of an input changes is kept beside it, and not in it: an
+    --- input read out of its list, or put back, is a copy of its entries
+    --- for every group and column)
     sources = []
+    nexts = []
+    lasts = []
+    drained = []
     held_parts = []
     held_labels = slice[['x'], 0, 0]
     for r in readers
@@ -279,10 +286,14 @@ fn merge_into[dir, paths, keyed, texts, narrow, stems, every, taken, group_limit
         ents = fileformat.entries_of[r, cols]
         if not ents.ok
             return error[ents.reason, 'magpie']
-        loaded = _load[Source[r, cols, ents, 0, len[r.footer.groups], -1, false], joined]
+        s = Source[r, cols, ents, len[r.footer.groups]]
+        loaded = _load[s, 0, -1, joined]
         if not loaded.ok
             return error[loaded.reason, 'magpie']
-        sources = push[sources, loaded.s]
+        sources = push[sources, s]
+        nexts = push[nexts, loaded.next]
+        lasts = push[lasts, loaded.last]
+        drained = push[drained, loaded.drained]
         if len[loaded.rows] gt 0
             held_parts = push[held_parts, loaded.rows]
             held_labels = push[held_labels, r.path]
@@ -325,9 +336,9 @@ fn merge_into[dir, paths, keyed, texts, narrow, stems, every, taken, group_limit
         --- inputs with groups left have loaded
         targets = []
         owners = []
-        for i in range[len[sources]]
-            if not sources[i].drained
-                targets = push[targets, sources[i].last]
+        for i in range[len[drained]]
+            if not drained[i]
+                targets = push[targets, lasts[i]]
                 owners = push[owners, i]
         cut = n
         owner = -1
@@ -396,19 +407,25 @@ fn merge_into[dir, paths, keyed, texts, narrow, stems, every, taken, group_limit
         if owner lt 0
             going = false
         else
-            loaded = _load[sources[owner], joined]
-            if not loaded.ok
-                return _given_up[dir, _names_of[written], loaded.reason]
-            sources[owner] = loaded.s
-            if len[loaded.rows] gt 0
-                both = []
-                both = push[both, pool]
-                both = push[both, loaded.rows]
-                named = slice[['x'], 0, 0]
-                named = push[push[named, 'the rows held'], 'the rows loaded']
-                pool = fileformat.stacked[both, named]
-                if not pool.ok
-                    return _given_up[dir, _names_of[written], pool.reason]
+            i = 0
+            for s in sources
+                if i eq owner
+                    loaded = _load[s, nexts[i], lasts[i], joined]
+                    if not loaded.ok
+                        return _given_up[dir, _names_of[written], loaded.reason]
+                    nexts[i] = loaded.next
+                    lasts[i] = loaded.last
+                    drained[i] = loaded.drained
+                    if len[loaded.rows] gt 0
+                        both = []
+                        both = push[both, pool]
+                        both = push[both, loaded.rows]
+                        named = slice[['x'], 0, 0]
+                        named = push[push[named, 'the rows held'], 'the rows loaded']
+                        pool = fileformat.stacked[both, named]
+                        if not pool.ok
+                            return _given_up[dir, _names_of[written], pool.reason]
+                i = i + 1
     if len[group_parts] gt 0
         made = _grouped[group_parts, shape, narrowed, stems, seg, len[out]]
         if not made.ok
@@ -478,11 +495,12 @@ fn _grouped[parts, shape, narrowed, stems, seg, base]
         if x gt hi
             hi = x
     entries = made.entries
+    summed = made.sums
     blocks = []
     sums = []
     for c in range[len[seg.blocks]]
         blocks = push[blocks, concat[seg.blocks[c], entries[c]]]
-        sums = push[sums, concat[seg.sums[c], made.sums[c]]]
+        sums = push[sums, concat[seg.sums[c], summed[c]]]
     if seg.open
         lo = min[lo, seg.first]
         hi = max[hi, seg.last]
@@ -526,10 +544,7 @@ fn key_ranges[path, keyed]
         return error[r.reason, 'magpie']
     pieces = []
     for k in sort[keyed]
-        c = -1
-        for i in range[len[r.footer.columns]]
-            if r.footer.columns[i].name eq k
-                c = i
+        c = fileformat.place_of[r, k]
         if c gte 0
             ents = fileformat.entries[r, c]
             if not ents.ok
@@ -539,10 +554,11 @@ fn key_ranges[path, keyed]
             seen_lo = false
             seen_hi = false
             bounded = true
+            text_cells = r.footer.columns[c].cells eq 'text'
             for e in ents
                 --- (passed over, the group had left the range of the rest
                 --- to stand for every row)
-                if r.footer.columns[c].cells eq 'text' and e.absent lt e.rows and (e.lo.form eq 0 or e.hi.form eq 0)
+                if text_cells and e.absent lt e.rows and (e.lo.form eq 0 or e.hi.form eq 0)
                     bounded = false
                 if e.lo.form ne 0
                     if not seen_lo or not _bound_le[lo, e.lo]
@@ -617,6 +633,7 @@ fn merge_portions[dir, parts, every]
     if not m.ok
         return error[m.reason, 'magpie']
     keyed = m.keys
+    segs = m.segments
     inputs = slice[['x'], 0, 0]
     --- of each part: the batch numbers it covers, the level its segments
     --- are of, and the text columns they index
@@ -643,17 +660,17 @@ fn merge_portions[dir, parts, every]
                 if manifest.counter_of[name] lt 0
                     return error['batch: \'`p`\' is neither a batch nor a segment by its name', 'magpie']
                 at = -1
-                for i in range[len[m.segments]]
-                    if m.segments.name[i] eq name
+                for i in range[len[segs]]
+                    if segs.name[i] eq name
                         at = i
                 if at lt 0
                     return error['batch: \'`p`\' is a segment the manifest does not name', 'magpie']
-                if m.segments.number[at] lt low
-                    low = m.segments.number[at]
-                if m.segments.high[at] gt top
-                    top = m.segments.high[at]
-                if m.segments.level[at] gt level
-                    level = m.segments.level[at]
+                if segs.number[at] lt low
+                    low = segs.number[at]
+                if segs.high[at] gt top
+                    top = segs.high[at]
+                if segs.level[at] gt level
+                    level = segs.level[at]
             r = fileformat.opened[p]
             if not r.ok
                 return error[r.reason, 'magpie']
@@ -685,8 +702,8 @@ fn merge_portions[dir, parts, every]
             n = manifest.number_of[f]
             if n gt lowest and n lt highest and f not in among
                 covered = false
-                for i in range[len[m.segments]]
-                    if m.segments.number[i] lte n and n lte m.segments.high[i]
+                for i in range[len[segs]]
+                    if segs.number[i] lte n and n lte segs.high[i]
                         covered = true
                 if not covered
                     return error['batch: \'`f`\' lies among the files of the merge, and is none of them', 'magpie']

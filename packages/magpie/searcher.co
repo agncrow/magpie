@@ -26,10 +26,20 @@ use stemmer
 --- parts (a phrase's tokens) and its edits (a fuzzy word's)
 struct Term [form, word, parts, edits]
 
---- what a document tells of the query: its length, each term's frequency
---- in it, whether a constant-scored term (a prefix, a fuzzy word)
---- matches, which atoms it holds, and whether it is a hit at all
-struct Hit [size, tf, matched, holds, any]
+--- what a document tells of the query: its length, the places in the
+--- query of the terms it matches, in order, with each one's frequency in
+--- it (0 for a term of a constant score, a prefix or a fuzzy word), and
+--- the places of the atoms it holds
+struct Hit [size, places, tfs, holds]
+
+--- a query as a scan asks it of a text: each atom's place, each word's
+--- place among the query's terms, the phrases' places, and what is asked
+--- of every word of the text, a prefix or a fuzzy word
+struct Asked [atom_at, word_at, phrases, loose]
+
+--- a prefix or a fuzzy word: its place in the query, its form, its word,
+--- the edits it allows and the pieces a word so near holds one of
+struct Loose [place, form, word, edits, pieces]
 
 --- what one group tells before any row is read: its documents and words,
 --- each atom's document frequency in it, its parsed index where it has
@@ -41,11 +51,11 @@ struct Counts [docs, words, df, indexed, ix, rows, hits]
 --- column's place, the groups' counts
 struct Part [path, held, rows, column, groups]
 
+--- a part without its groups: what the rows of the best are read from
+struct Home [path, held, rows]
+
 --- a scored row: the score, the position, the file, the group, the row
 struct Scored [score, pos, file, group, row]
-
---- a term's postings in a group, with the bound of each block
-struct Termed [blocks, bound]
 
 --- whether two terms are one
 fn _same_term[a, b]
@@ -132,76 +142,83 @@ fn _tf_norm[tf, dl, avgdl]
 --- in order
 fn _phrase_count[positions]
     count = 0
+    --- (how far each token's positions are read: looked for from their
+    --- first for every place of the phrase's first word, two common words
+    --- of a text of some megabytes had taken seconds)
+    at = []
+    for one in positions
+        at = push[at, 0]
     for p in positions[0]
         every = true
         for i in range[1, len[positions]]
-            if every and (p + i) not in positions[i]
-                every = false
+            if every
+                while at[i] lt len[positions[i]] and positions[i][at[i]] lt p + i
+                    at[i] = at[i] + 1
+                every = at[i] lt len[positions[i]] and positions[i][at[i]] eq p + i
         if every
             count = count + 1
     return count
 
 --- a document's hits, read as its tokens with positions
-fn _hits_of_text[doc, query, atoms, stems, every, asked]
+fn _hits_of_text[doc, query, stems, asked]
     toks = terms[doc]
     n = len[toks]
     at = map[]
+    met = slice[[0], 0, 0]
     for p in range[n]
         t = toks[p]
         if stems
             t = stemmer.stem[t]
-        --- (only the words the query asks are placed, unless a prefix or a
-        --- fuzzy word asks of every word: what is read below is no other —
-        --- every word of every text had been placed, a list copied out of
-        --- the map and back for each)
-        if every or t in asked
+        --- (only the words the query asks are placed, what is read below
+        --- being no other: every word of every text had been placed, a list
+        --- copied out of the map and back for each; and a prefix or a fuzzy
+        --- word asks of the words as they come)
+        if t in asked.atom_at
             if t in at
                 at[t] = push[at[t], p]
             else
                 one = []
                 one = push[one, p]
                 at = set[at, t, one]
-    holds = slice[[true], 0, 0]
-    any_hit = false
-    for a in atoms
-        h = a in at
-        holds = push[holds, h]
-        if h
-            any_hit = true
-    tf = []
-    matched = slice[[true], 0, 0]
-    for term in query
-        f = 0
-        m = false
-        if term.form eq 1 and term.word in at
-            f = len[at[term.word]]
-        if term.form eq 2
-            every = true
-            for w in term.parts
-                if w not in at
-                    every = false
-            if every
-                lists = []
-                for w in term.parts
-                    lists = push[lists, at[w]]
-                f = _phrase_count[lists]
-        if term.form eq 3
-            for k in keys[at]
-                if starts[k, term.word]
-                    m = true
-        if term.form eq 4
-            wn = len[split[term.word, '']]
-            for k in keys[at]
-                gap = len[split[k, '']] - wn
-                if gap lt 0
-                    gap = 0 - gap
-                if not m and gap lte term.edits and postings.levenshtein[term.word, k, term.edits] lte term.edits
-                    m = true
-        tf = push[tf, f]
-        matched = push[matched, m]
-        if f gt 0 or m
-            any_hit = true
-    return Hit[n, tf, matched, holds, any_hit]
+        for l in asked.loose
+            if l.place not in met and _meets[l, t]
+                met = push[met, l.place]
+    --- (the words found are asked for their terms, and not every term
+    --- for its words: each text had cost as many steps as the query has
+    --- words, and each hit two lists as long as the query. A message of two
+    --- thousand words had taken 33 seconds and 2 GB over a million rows)
+    holds = []
+    found = map[]
+    for t in keys[at]
+        if t in asked.atom_at
+            holds = push[holds, asked.atom_at[t]]
+        if t in asked.word_at
+            found = set[found, asked.word_at[t], len[at[t]]]
+    for i in asked.phrases
+        every = true
+        for w in query[i].parts
+            if w not in at
+                every = false
+        if every
+            lists = []
+            for w in query[i].parts
+                lists = push[lists, at[w]]
+            f = _phrase_count[lists]
+            if f gt 0
+                found = set[found, i, f]
+    for i in met
+        found = set[found, i, 0]
+    places = keys[found]
+    tfs = []
+    for i in places
+        tfs = push[tfs, found[i]]
+    return Hit[n, places, tfs, holds]
+
+--- whether a word of a text is what a prefix or a fuzzy word asks for
+fn _meets[l, word]
+    if l.form eq 3
+        return starts[word, l.word]
+    return postings.edits_to[l.word, l.pieces, word, l.edits] lte l.edits
 
 --- the words a token filter is asked for: the query's words and phrases'
 fn _filter_words[query]
@@ -228,33 +245,28 @@ fn _column_at[r, name]
             return c
     return -1
 
---- a file's part: per group the counts, the index or the hits
+--- the query as a scan asks it of each text
+fn _asked_of[query, atoms]
+    atom_at = map[]
+    for i in range[len[atoms]]
+        atom_at = set[atom_at, atoms[i], i]
+    word_at = map[]
+    phrases = slice[[0], 0, 0]
+    loose = []
+    for i in range[len[query]]
+        t = query[i]
+        if t.form eq 1
+            word_at = set[word_at, t.word, i]
+        if t.form eq 2
+            phrases = push[phrases, i]
+        if t.form gt 2
+            loose = push[loose, Loose[i, t.form, t.word, t.edits, postings.pieces_of[t.word, t.edits]]]
+    return Asked[atom_at, word_at, phrases, loose]
+
 --- a group with no index, scanned: each present document tokenised, its
 --- counts, the atoms' document frequencies, and the rows it hit
---- the words a scan's texts are asked for — the atoms, the words, the
---- phrases' words — each once
-fn _asked_words[query, atoms]
-    out = map[]
-    for a in atoms
-        out = set[out, a, true]
-    for t in query
-        if t.form eq 1
-            out = set[out, t.word, true]
-        if t.form eq 2
-            for w in t.parts
-                out = set[out, w, true]
-    return out
-
---- whether a query asks of every word of a text: a prefix or a fuzzy word
-fn _asks_every[query]
-    for t in query
-        if t.form gt 2
-            return true
-    return false
-
 fn _scanned[col, query, atoms, stems, no_df, empty_ix]
-    every = _asks_every[query]
-    asked = _asked_words[query, atoms]
+    asked = _asked_of[query, atoms]
     n = len[col]
     present = present_of[col, 0, n]
     cell_bytes = text_bytes_of[col, 0, n]
@@ -269,20 +281,14 @@ fn _scanned[col, query, atoms, stems, no_df, empty_ix]
         stop = cuts[row]
         held = len[present] eq 0 or bitand[byte[present, shift[row, -3]], shift[1, bitand[row, 7]]] ne 0
         if held
-            h = _hits_of_text[sys.text[slice[cell_bytes, begin, stop], ''], query, atoms, stems, every, asked]
+            h = _hits_of_text[sys.text[slice[cell_bytes, begin, stop], ''], query, stems, asked]
             docs = docs + 1
             total = total + h.size
-            if h.any
-                for i in range[len[atoms]]
-                    if h.holds[i]
-                        df[i] = df[i] + 1
-                some = false
-                for i in range[len[query]]
-                    if h.tf[i] gt 0 or h.matched[i]
-                        some = true
-                if some
-                    rows = push[rows, row]
-                    hits = push[hits, h]
+            for i in h.holds
+                df[i] = df[i] + 1
+            if len[h.places] gt 0
+                rows = push[rows, row]
+                hits = push[hits, h]
         begin = stop
     return Counts[docs, total, df, false, empty_ix, rows, hits]
 
@@ -358,14 +364,13 @@ fn _part_of[path, column, query, atoms, stems, waiting, unstemmed]
                 ix = postings.parsed[blob]
                 if not ix.ok
                     return error['batch: \'`path`\': `ix.reason`', 'magpie']
-                df = []
-                for a in atoms
-                    t = postings.term_of[ix, a]
-                    if t lt 0
-                        df = push[df, 0]
-                    else
-                        df = push[df, ix.dfs[t]]
-                groups = push[groups, Counts[ent.docs, ent.words, df, true, ix, no_rows, no_hits]]
+                --- (the index of the words asked alone is kept for the
+                --- second pass: the whole one of every group had been, a
+                --- search of a log of long texts holding every index of it)
+                few = postings.narrowed[ix, _places_in[ix, query]]
+                if not few.ok
+                    return error['batch: \'`path`\': `few.reason`', 'magpie']
+                groups = push[groups, _index_counts[few, ent.docs, ent.words, atoms]]
         else
             only = []
             only = push[only, c]
@@ -376,6 +381,41 @@ fn _part_of[path, column, query, atoms, stems, waiting, unstemmed]
                 return error[frame_g.reason, 'magpie']
             groups = push[groups, _scanned[frame_g.`column`, query, atoms, stems, no_df, empty_ix]]
     return Part[path, false, frame.new[], c, groups]
+
+--- what an indexed group tells before any row is read, from its index
+--- (which is handed here, and not read where it was made: a field of what
+--- a call that can fail answered is read off a copy of it all, and the
+--- index had been copied for every word asked)
+fn _index_counts[ix, docs, words, atoms]
+    df = []
+    for a in atoms
+        t = postings.term_of[ix, a]
+        if t lt 0
+            df = push[df, 0]
+        else
+            df = push[df, ix.dfs[t]]
+    return Counts[docs, words, df, true, ix, slice[[0], 0, 0], []]
+
+--- the places in an index's dictionary of every word the query asks for
+fn _places_in[ix, query]
+    found = slice[[0], 0, 0]
+    for t in query
+        if t.form eq 1
+            found = push[found, postings.term_of[ix, t.word]]
+        if t.form eq 2
+            for w in t.parts
+                found = push[found, postings.term_of[ix, w]]
+        if t.form eq 3
+            for i in postings.with_prefix[ix, t.word]
+                found = push[found, i]
+        if t.form eq 4
+            for i in postings.within[ix, t.word, t.edits]
+                found = push[found, i]
+    out = slice[[0], 0, 0]
+    for i in found
+        if i gte 0
+            out = push[out, i]
+    return out
 
 --- whether a scored row is kept over another: the greater score, then
 --- the earlier position, then the later file, group and row — the
@@ -391,31 +431,40 @@ fn _kept_over[a, b]
         return a.group gt b.group
     return a.row gt b.row
 
---- the place of the least row kept
-fn _least_at[kept]
-    at = 0
-    for i in range[1, len[kept]]
-        if _kept_over[kept[at], kept[i]]
-            at = i
-    return at
-
---- the k best with a group's rows offered, each with its score: the
---- least of them found again only where a row takes its place
+--- the k best with a group's rows offered, each with its score. They
+--- are kept as a heap, the least of them in front, so a row that takes
+--- its place finds the next such in a few steps, not by a walk over them
+--- all
 fn _offered[kept, k, fi, g, rows, scores, positions]
     out = kept
-    least = -1
-    if len[out] gte k
-        least = _least_at[out]
-    for i in range[len[rows]]
-        s = Scored[scores[i], _pos_at[positions, rows[i]], fi, g, rows[i]]
-        if least lt 0
+    for n in range[len[rows]]
+        s = Scored[scores[n], _pos_at[positions, rows[n]], fi, g, rows[n]]
+        if len[out] lt k
+            i = len[out]
             out = push[out, s]
-            if len[out] gte k
-                least = _least_at[out]
+            rises = i gt 0
+            while rises
+                over = shift[i - 1, -1]
+                rises = _kept_over[out[over], s]
+                if rises
+                    out[i] = out[over]
+                    out[over] = s
+                    i = over
+                    rises = i gt 0
         else
-            if _kept_over[s, out[least]]
-                out[least] = s
-                least = _least_at[out]
+            if _kept_over[s, out[0]]
+                out[0] = s
+                i = 0
+                sinks = true
+                while sinks
+                    low = 2 * i + 1
+                    if low + 1 lt k and _kept_over[out[low], out[low + 1]]
+                        low = low + 1
+                    sinks = low lt k and _kept_over[s, out[low]]
+                    if sinks
+                        out[i] = out[low]
+                        out[low] = s
+                        i = low
     return out
 
 --- the least of the k rows kept, which a row must come before to be
@@ -425,7 +474,7 @@ struct Bar [whole, score, pos]
 fn _bar_of[kept, k]
     if len[kept] lt k
         return Bar[false, 0.0, -1]
-    s = kept[_least_at[kept]]
+    s = kept[0]
     return Bar[true, s.score, s.pos]
 
 --- whether no row of a bound can be kept: the bound under the least
@@ -510,20 +559,23 @@ fn _held_positions[part]
         return []
     return ints_of[part.rows._pos, 0, len[part.rows]]
 
---- the files of the parts, each opened once for the search (`fi` as text
---- names a file's reader; the pending rows have none)
-fn _readers_of[parts]
-    out = map[]
-    for fi in range[len[parts]]
-        if not parts[fi].held
-            r = fileformat.opened[parts[fi].path]
-            if not r.ok
-                return error[r.reason, 'magpie']
-            out = set[out, '`fi`', r]
-    return out
+--- whether a group may hold a text the query meets: one read through its
+--- index, or one scanned that has a hit
+fn _may_meet[c]
+    return c.indexed or len[c.rows] gt 0
 
---- a group of a file's part with every column, through its reader
-fn _group_rows[r, g]
+--- whether a group of the part may
+fn _meets_any[part]
+    for c in part.groups
+        if _may_meet[c]
+            return true
+    return false
+
+--- a group of a file with every column
+fn _group_rows[path, g]
+    r = fileformat.opened[path]
+    if not r.ok
+        return error[r.reason, 'magpie']
     every = fileformat.wanted[r, slice[['x'], 0, 0]]
     if not every.ok
         return error[every.reason, 'magpie']
@@ -535,62 +587,46 @@ fn _pos_at[positions, row]
         return positions[row]
     return row
 
---- a block of a term's postings in a group, with its bound: its largest
---- frequency, its shortest document, and its rows with their frequencies
-struct Run [max_tf, min_len, rows, tfs]
-
---- a word's postings in one index, block by block
-fn _word_runs[ix, word]
-    out = []
-    t = postings.term_of[ix, word]
-    if t lt 0
-        return out
-    blocks = postings.blocks_of[ix, t]
-    if not blocks.ok
-        return error[blocks.reason, 'magpie']
-    for b in blocks
-        rows = []
-        tfs = []
-        for p in b.posts
-            rows = push[rows, p.row]
-            tfs = push[tfs, p.tf]
-        out = push[out, Run[b.max_tf, b.min_len, rows, tfs]]
-    return out
+--- postings of one block, or of none where there are no rows
+fn _one_block[rows, tfs, max_tf, min_len]
+    stops = slice[[0], 0, 0]
+    max_tfs = slice[[0], 0, 0]
+    min_lens = slice[[0], 0, 0]
+    if len[rows] gt 0
+        stops = push[stops, len[rows]]
+        max_tfs = push[max_tfs, max_tf]
+        min_lens = push[min_lens, min_len]
+    return postings.Counted[rows, tfs, stops, max_tfs, min_lens]
 
 --- the rows of the postings of several terms of one index, each once, in
 --- order, each of frequency 1, as one block: a prefix's or a fuzzy word's
-fn _constant_runs[ix, places]
-    out = []
-    rows = []
+fn _constant_rows[ix, places]
+    rows = slice[[0], 0, 0]
     for t in places
-        blocks = postings.blocks_of[ix, t]
-        if not blocks.ok
-            return error[blocks.reason, 'magpie']
-        for b in blocks
-            for p in b.posts
-                rows = push[rows, p.row]
-    rows = sort[rows]
-    kept = []
-    tfs = []
+        found = postings.counts_of[ix, t]
+        if not found.ok
+            return error[found.reason, 'magpie']
+        for row in found.rows
+            rows = push[rows, row]
+    kept = slice[[0], 0, 0]
+    tfs = slice[[0], 0, 0]
     last = -1
-    for row in rows
+    for row in sort[rows]
         if row ne last
             kept = push[kept, row]
             tfs = push[tfs, 1]
             last = row
-    if len[kept] eq 0
-        return out
-    return push[out, Run[1, 1, kept, tfs]]
+    return _one_block[kept, tfs, 1, 1]
 
 --- a phrase's postings in one index: the rows holding every token, each
 --- with the phrase's count, as one block
-fn _phrase_runs[ix, parts]
-    out = []
+fn _phrase_rows[ix, parts]
+    none = slice[[0], 0, 0]
     lists = []
     for w in parts
         t = postings.term_of[ix, w]
         if t lt 0
-            return out
+            return _one_block[none, none, 0, 0]
         blocks = postings.blocks_of[ix, t]
         if not blocks.ok
             return error[blocks.reason, 'magpie']
@@ -599,8 +635,8 @@ fn _phrase_runs[ix, parts]
             for p in b.posts
                 at = set[at, p.row, p.positions]
         lists = push[lists, at]
-    rows = []
-    tfs = []
+    rows = slice[[0], 0, 0]
+    tfs = slice[[0], 0, 0]
     max_tf = 0
     min_len = -1
     for row in keys[lists[0]]
@@ -621,19 +657,125 @@ fn _phrase_runs[ix, parts]
                 size = ix.lengths[row]
                 if min_len lt 0 or size lt min_len
                     min_len = size
-    if len[rows] eq 0
-        return out
-    return push[out, Run[max_tf, min_len, rows, tfs]]
+    return _one_block[rows, tfs, max_tf, min_len]
 
---- a term's blocks in one index
-fn _runs_of[ix, t]
+--- a term's postings in one index: its rows and how often each holds it,
+--- with its blocks' bounds
+fn _rows_met[ix, t]
     if t.form eq 1
-        return _word_runs[ix, t.word]
+        at = postings.term_of[ix, t.word]
+        if at lt 0
+            none = slice[[0], 0, 0]
+            return _one_block[none, none, 0, 0]
+        return postings.counts_of[ix, at]
     if t.form eq 2
-        return _phrase_runs[ix, t.parts]
+        return _phrase_rows[ix, t.parts]
     if t.form eq 3
-        return _constant_runs[ix, postings.with_prefix[ix, t.word]]
-    return _constant_runs[ix, postings.within[ix, t.word, t.edits]]
+        return _constant_rows[ix, postings.with_prefix[ix, t.word]]
+    return _constant_rows[ix, postings.within[ix, t.word, t.edits]]
+
+--- the rows of a group that may be among the best, each with its score
+struct Offer [rows, scores]
+
+--- a scanned group's rows with their scores
+fn _scan_scores[c, weights, avgdl]
+    scores = []
+    for h in c.hits
+        s = 0.0
+        for j in range[len[h.places]]
+            if h.tfs[j] gt 0
+                s = s + weights[h.places[j]] * _tf_norm[float[h.tfs[j]], float[h.size], avgdl]
+            else
+                s = s + 1.0
+        scores = push[scores, s]
+    return Offer[c.rows, scores]
+
+--- an indexed group's rows with their scores: none where the group's
+--- bound cannot reach the k-th score, and not all of a row's score where
+--- a block that cannot was passed over. `first` is the group's least
+--- position
+fn _index_scores[ix, query, weights, avgdl, first, bar]
+    met = []
+    counted = []
+    for t in query
+        m = _rows_met[ix, t]
+        if not m.ok
+            return error[m.reason, 'magpie']
+        met = push[met, m]
+        counted = push[counted, t.form lt 3]
+    --- (each term's postings read as the loop hands them: `met[i].rows[j]`
+    --- is read off a copy of them all)
+    bounds = []
+    group_bound = 0.0
+    i = 0
+    for m in met
+        bound = 0.0
+        for b in range[len[m.stops]]
+            x = 1.0
+            if counted[i]
+                x = weights[i] * _tf_norm[float[m.max_tfs[b]], float[m.min_lens[b]], avgdl]
+            if x gt bound
+                bound = x
+        bounds = push[bounds, bound]
+        group_bound = group_bound + bound
+        i = i + 1
+    rows = slice[[0], 0, 0]
+    scores = []
+    if _beaten[group_bound, first, bar]
+        return Offer[rows, scores]
+    --- (a sum per row in a list, -1 for a row not met: in a map, with a
+    --- record for every posting, a search for two hundred words had taken
+    --- five times as long through the index as without it)
+    sums = []
+    for i in range[len[ix.lengths]]
+        sums = push[sums, -1.0]
+    --- (the blocks of a long query are all read: to ask whether one may be
+    --- passed over costs as many steps as the query has terms, more than to
+    --- read it)
+    asked = bar.whole and len[query] lte 64
+    i = 0
+    for m in met
+        begin = 0
+        for b in range[len[m.stops]]
+            stop = m.stops[b]
+            passed = false
+            if asked
+                block_bound = 1.0
+                if counted[i]
+                    block_bound = weights[i] * _tf_norm[float[m.max_tfs[b]], float[m.min_lens[b]], avgdl]
+                --- (summed as a row's score is, term by term in the query's
+                --- order: the block's bound taken from the group's by a
+                --- difference came out a rounding under a row it holds)
+                most = 0.0
+                for j in range[len[bounds]]
+                    if j eq i
+                        most = most + block_bound
+                    else
+                        most = most + bounds[j]
+                passed = _beaten[most, first, bar]
+            if not passed
+                for j in range[begin, stop]
+                    row = m.rows[j]
+                    s = 1.0
+                    if counted[i]
+                        s = weights[i] * _tf_norm[float[m.tfs[j]], float[ix.lengths[row]], avgdl]
+                    if sums[row] lt 0.0
+                        sums[row] = s
+                    else
+                        sums[row] = sums[row] + s
+            begin = stop
+        i = i + 1
+    for row in range[len[sums]]
+        if sums[row] gte 0.0
+            rows = push[rows, row]
+            scores = push[scores, sums[row]]
+    return Offer[rows, scores]
+
+--- a group's rows with their scores, indexed or scanned
+fn _scores_of[c, query, weights, avgdl, first, bar]
+    if c.indexed
+        return _index_scores[c.ix, query, weights, avgdl, first, bar]
+    return _scan_scores[c, weights, avgdl]
 
 --- the files' columns (`shape`, as `sequencer.shape_of` joins them), a
 --- `score` and (where asked) a `snippet`, with no rows
@@ -644,32 +786,145 @@ fn _empty_scored[shape, with_snippet]
         g.snippet = text_column[sys.bytes[0], [], sys.bytes[0]]
     return g
 
+--- a word of a text, or several: where their bytes begin in the text and
+--- how many they are
+struct Spoken [at, size]
+
+--- whether a byte is of a word: an ASCII letter or digit, or one of a
+--- character of several bytes, which is looked at as a character
+fn _of_word[b]
+    return b gte 128 or (b gte 48 and b lte 57) or (b gte 65 and b lte 90) or (b gte 97 and b lte 122)
+
+--- the words of a run of such bytes, which begins at `from` in its text:
+--- one where it is `plain`, of ASCII alone, and else one or several, where
+--- a dash or a quotation mark of several bytes lies between them
+fn _spoken[run, from, plain]
+    out = []
+    if plain
+        return push[out, Spoken[from, len[run]]]
+    at = from
+    begin = from
+    for c in split[sys.text[run, ''], '']
+        size = len[sys.bytes[c]]
+        if size gt 1 and len[terms[c]] eq 0
+            if at gt begin
+                out = push[out, Spoken[begin, at - begin]]
+            begin = at + size
+        at = at + size
+    if at gt begin
+        out = push[out, Spoken[begin, at - begin]]
+    return out
+
+--- the first place at or after `from` where a text can be cut and no word
+--- of it be: a character of none (the text's end where none follows)
+fn _cut_after[tb, from]
+    n = len[tb]
+    i = from
+    while i lt n and bitand[byte[tb, i], 192] eq 128
+        i = i + 1
+    while i lt n
+        b = byte[tb, i]
+        size = 1
+        if b gte 192
+            size = 2
+        if b gte 224
+            size = 3
+        if b gte 240
+            size = 4
+        if not _of_word[b] or (size gt 1 and len[terms[sys.text[slice[tb, i, i + size], '']]] eq 0)
+            return i
+        i = i + size
+    return n
+
+--- where a text's word no. `nth` lies, the first being no. 0, in the bytes
+--- before `stop`, which holds it: the bytes are halved and the words of a
+--- half counted, until few are left to be walked through. (Walked through
+--- from its start, a text of 40,000 characters took a program that is
+--- interpreted a tenth of a second)
+fn _word_at[tb, stop, nth]
+    begin = 0
+    past = stop
+    left = nth
+    halving = true
+    while halving and past - begin gt 64
+        mid = _cut_after[tb, begin + shift[past - begin, -1]]
+        if mid gte past
+            halving = false
+        else
+            count = len[terms[sys.text[slice[tb, begin, mid], '']]]
+            if left lt count
+                past = mid
+            else
+                left = left - count
+                begin = mid
+    piece = slice[tb, begin, past]
+    n = len[piece]
+    i = 0
+    while i lt n
+        j = i
+        plain = true
+        while j lt n and _of_word[byte[piece, j]]
+            if byte[piece, j] gte 128
+                plain = false
+            j = j + 1
+        if j gt i
+            for s in _spoken[slice[piece, i, j], begin + i, plain]
+                if left eq 0
+                    return s
+                left = left - 1
+        i = j + 1
+    return Spoken[-1, 0]
+
+--- the first place in a text that the query meets: a word of it, a phrase
+--- where its words follow each other, a word with its prefix, or one within
+--- its edits, a word read by its stem where the log's are (`at` -1 where
+--- the text has none)
+fn _first_met[tb, query, stems]
+    asked = _asked_of[query, slice[['x'], 0, 0]]
+    words = slice[['x'], 0, 0]
+    n = len[tb]
+    begin = 0
+    size = 512
+    --- (a piece at a time, each twice as long as the one before it: most
+    --- texts are met near their start)
+    while begin lt n
+        stop = _cut_after[tb, min[begin + size, n]]
+        for given in terms[sys.text[slice[tb, begin, stop], '']]
+            w = given
+            if stems
+                w = stemmer.stem[given]
+            words = push[words, w]
+            for q in asked.phrases
+                parts = query[q].parts
+                first = len[words] - len[parts]
+                if first gte 0 and w eq parts[len[parts] - 1]
+                    if slice[words, first, len[words]] eq parts
+                        from = _word_at[tb, stop, first]
+                        to = _word_at[tb, stop, len[words] - 1]
+                        return Spoken[from.at, to.at + to.size - from.at]
+            if w in asked.word_at
+                return _word_at[tb, stop, len[words] - 1]
+            for l in asked.loose
+                if _meets[l, w]
+                    return _word_at[tb, stop, len[words] - 1]
+        begin = stop
+        size = size * 2
+    return Spoken[-1, 0]
+
 --- `snippet_of[doc, query, chars, stems]`: the text around the first
---- word of the query found in it, `chars` characters each side, at
+--- place the query meets in it, `chars` characters each side, at
 --- character boundaries, an ellipsis where it is cut; the start of the
---- text where no word is found
+--- text where it meets none
 fn snippet_of[doc, query, chars, stems]
     tb = sys.bytes[doc]
-    low = sys.bytes[lower[doc]]
-    found_at = -1
-    found_len = 0
-    for t in query
-        needle = t.word
-        if t.form eq 2
-            needle = join[t.parts, ' ']
-        nb = sys.bytes[needle]
-        i = find[low, nb]
-        size = len[nb]
-        if i lt 0 and stems
-            sb = sys.bytes[stemmer.stem[needle]]
-            i = find[low, sb]
-            size = len[sb]
-        if i gte 0 and (found_at lt 0 or i lt found_at)
-            found_at = i
-            found_len = size
+    --- (the word as the search finds it: looked for as a piece of the text,
+    --- `art` had been shown in the middle of `partial`, and a word met by
+    --- its edits not at all)
+    met = _first_met[tb, query, stems]
+    found_len = met.size
     center = 0
-    if found_at gte 0
-        center = found_at
+    if met.at gte 0
+        center = met.at
     n = len[tb]
     --- `chars` characters before the center, the text's start where fewer
     begin = 0
@@ -755,7 +1010,7 @@ fn search_rows[paths, column, words, k, stems, snippet, waiting = [], unstemmed 
     --- (nothing to find where no text holds a word asked and none is
     --- asked by a prefix or a fuzzy word, which no count here tells of: a
     --- word nobody wrote beside `kit*` had left the texts of `kit*` out)
-    unfound = not _asks_every[query]
+    unfound = _simple[query]
     for d in df
         if d ne 0
             unfound = false
@@ -779,135 +1034,100 @@ fn search_rows[paths, column, words, k, stems, snippet, waiting = [], unstemmed 
                 w = w + idf[x]
         weights = push[weights, w]
     --- pass two: the scores, the k best kept, groups and blocks whose
-    --- bound cannot reach the k-th score skipped (each file opened once,
-    --- as the kernel's parts held their readers)
-    readers = _readers_of[parts]
-    if not readers.ok
-        return error[readers.reason, 'magpie']
+    --- bound cannot reach the k-th score skipped (a file opened at its
+    --- turn, where a text of it is met: a log of many small files had them
+    --- all open at once)
     kept = []
-    for fi in range[len[parts]]
-        part = parts[fi]
+    homes = []
+    fi = 0
+    for part in parts
+        homes = push[homes, Home[part.path, part.held, part.rows]]
+        files = []
         placed = Placed[-1, []]
-        if not part.held
-            placed = _placed[readers['`fi`']]
+        if not part.held and _meets_any[part]
+            r = fileformat.opened[part.path]
+            if not r.ok
+                return error[r.reason, 'magpie']
+            files = push[files, r]
+            placed = _placed[r]
             if not placed.ok
                 return error[placed.reason, 'magpie']
-        for g in range[len[part.groups]]
-            c = part.groups[g]
-            rows = []
-            scores = []
-            if not c.indexed
-                rows = c.rows
-                for h in c.hits
-                    s = 0.0
-                    for i in range[len[query]]
-                        if h.tf[i] gt 0
-                            s = s + weights[i] * _tf_norm[float[h.tf[i]], float[h.size], avgdl]
-                        else
-                            if h.matched[i]
-                                s = s + 1.0
-                    scores = push[scores, s]
-            else
-                ix = c.ix
-                per_term = []
-                bounds = []
-                group_bound = 0.0
-                for i in range[len[query]]
-                    runs = _runs_of[ix, query[i]]
-                    if not runs.ok
-                        return error[runs.reason, 'magpie']
-                    bound = 0.0
-                    if query[i].form lt 3
-                        for b in runs
-                            x = weights[i] * _tf_norm[float[b.max_tf], float[b.min_len], avgdl]
-                            if x gt bound
-                                bound = x
-                    else
-                        if len[runs] gt 0
-                            bound = 1.0
-                    per_term = push[per_term, runs]
-                    bounds = push[bounds, bound]
-                    group_bound = group_bound + bound
-                bar = _bar_of[kept, k]
-                first = _first_in[placed, g]
-                if not _beaten[group_bound, first, bar]
-                    acc = map[]
-                    for i in range[len[query]]
-                        for b in per_term[i]
-                            block_bound = 1.0
-                            if query[i].form lt 3
-                                block_bound = weights[i] * _tf_norm[float[b.max_tf], float[b.min_len], avgdl]
-                            --- (summed as a row's score is, term by term in
-                            --- the query's order: the block's bound taken
-                            --- from the group's by a difference came out a
-                            --- rounding under a row it holds)
-                            most = 0.0
-                            for j in range[len[bounds]]
-                                if j eq i
-                                    most = most + block_bound
-                                else
-                                    most = most + bounds[j]
-                            if not _beaten[most, first, bar]
-                                for j in range[len[b.rows]]
-                                    row = b.rows[j]
-                                    s = 1.0
-                                    if query[i].form lt 3
-                                        s = weights[i] * _tf_norm[float[b.tfs[j]], float[ix.lengths[row]], avgdl]
-                                    if row in acc
-                                        acc[row] = acc[row] + s
-                                    else
-                                        acc = set[acc, row, 0.0 + s]
-                    for row in keys[acc]
-                        rows = push[rows, row]
-                        scores = push[scores, acc[row]]
-            if len[rows] gt 0
-                positions = _held_positions[part]
-                if not part.held
-                    positions = _positions_of[readers['`fi`'], g, placed]
-                if not positions.ok
-                    return error[positions.reason, 'magpie']
-                kept = _offered[kept, k, fi, g, rows, scores, positions]
+        g = 0
+        for c in part.groups
+            if _may_meet[c]
+                got = _scores_of[c, query, weights, avgdl, _first_in[placed, g], _bar_of[kept, k]]
+                if not got.ok
+                    return error['batch: \'`part.path`\': `got.reason`', 'magpie']
+                if len[got.rows] gt 0
+                    positions = _held_positions[part]
+                    if not part.held
+                        positions = _positions_of[files[0], g, placed]
+                    if not positions.ok
+                        return error[positions.reason, 'magpie']
+                    kept = _offered[kept, k, fi, g, got.rows, got.scores, positions]
+            g = g + 1
+        fi = fi + 1
     if len[kept] eq 0
         return _empty_scored[shape, snippet gt 0]
     --- the rows of the k best read, best first, in the files' columns (a
     --- file written before the log's columns grew is missing the newer
-    --- ones' cells), each group read once, however many of them it holds
+    --- ones' cells), each group read once, however many of them it holds,
+    --- and only those kept of it
     ranked = _ranked[kept]
     fetched = map[]
-    sources = []
-    labels = slice[['x'], 0, 0]
+    firsts = []
+    asked_of = []
     which = []
     rows = []
     scores = []
     for s in ranked
-        part = parts[s.file]
         at = '`s.file`:`s.group`'
         if at not in fetched
-            fetched = set[fetched, at, len[sources]]
-            if part.held
-                sources = push[sources, part.rows]
-            else
-                got = _group_rows[readers['`s.file`'], s.group]
-                if not got.ok
-                    return error[got.reason, 'magpie']
-                sources = push[sources, got]
-            labels = push[labels, part.path]
-        which = push[which, fetched[at]]
-        rows = push[rows, s.row]
+            fetched = set[fetched, at, len[firsts]]
+            firsts = push[firsts, s]
+            asked_of = push[asked_of, slice[[0], 0, 0]]
+        i = fetched[at]
+        which = push[which, i]
+        rows = push[rows, len[asked_of[i]]]
+        asked_of[i] = push[asked_of[i], s.row]
         scores = push[scores, s.score]
+    sources = []
+    labels = slice[['x'], 0, 0]
+    for i in range[len[firsts]]
+        home = homes[firsts[i].file]
+        whole_g = home.rows
+        if not home.held
+            got = _group_rows[home.path, firsts[i].group]
+            if not got.ok
+                return error[got.reason, 'magpie']
+            whole_g = got
+        held = []
+        held = push[held, whole_g]
+        named = slice[['x'], 0, 0]
+        named = push[named, home.path]
+        none = []
+        for row in asked_of[i]
+            none = push[none, 0]
+        taken = fileformat.rows_at[held, named, none, asked_of[i], shape]
+        if not taken.ok
+            return error[taken.reason, 'magpie']
+        sources = push[sources, taken]
+        labels = push[labels, home.path]
     found = fileformat.rows_at[sources, labels, which, rows, shape]
     if not found.ok
         return error[found.reason, 'magpie']
     found.score = floats_column[scores, sys.bytes[0]]
     if snippet gt 0
-        snip_bytes = sys.bytes[0]
+        snips = slice[['x'], 0, 0]
         snip_ends = []
+        total = 0
         cell = found.`column`
         for i in range[len[scores]]
-            doc = sys.text[text_bytes_of[cell, i, i + 1], '']
-            snip_bytes = concat[snip_bytes, sys.bytes[snippet_of[doc, query, snippet, stems]]]
-            snip_ends = push[snip_ends, len[snip_bytes]]
-        found.snippet = text_column[snip_bytes, snip_ends, sys.bytes[0]]
+            shown = snippet_of[sys.text[text_bytes_of[cell, i, i + 1], ''], query, snippet, stems]
+            snips = push[snips, shown]
+            total = total + len[sys.bytes[shown]]
+            snip_ends = push[snip_ends, total]
+        found.snippet = text_column[sys.bytes[join[snips, '']], snip_ends, sys.bytes[0]]
     return found
 
 fn _fresh[dir]
@@ -927,8 +1147,8 @@ fn _image[f]
         out = concat[out, columnchunk.chunk[f.`name`, 0, n, false]]
     return slice[hash[out, 'sha256'], 0, 16]
 
---- the same rows, scores and snippets as the kernel's search, over a
---- batch (scanned) and a segment (indexed), for every query form
+--- the same rows and scores as the kernel's search, over a batch
+--- (scanned) and a segment (indexed), for every query form
 test search_is_the_kernels[]
     nothing = slice[['x'], 0, 0]
     dir = _fresh['target/crow_search_k']
@@ -953,15 +1173,15 @@ test search_is_the_kernels[]
     for q in queries
         images = ''
         for kk in [1, 3, 100]
-            for sn in [0, 6]
-                for st in [false, true]
-                    mine = search_rows[paths, 'note', q, kk, st, sn]
-                    images = '`images` `_image[mine]`'
+            for st in [false, true]
+                mine = search_rows[paths, 'note', q, kk, st, 0]
+                images = '`images` `_image[mine]`'
         seen = push[seen, slice[hash[sys.bytes[images], 'sha256'], 0, 16]]
-    --- (the kernel's rows for each query — twelve searches each, by k, the
-    --- snippet's words and stemming — recorded before it was deleted,
-    --- 2026-10-28)
-    assert[seen eq ['894242474a3a7067', '031adb8760b3f5c0', 'd56a80f8a501aa8d', 'ab96ef285d5867c8', '301bf679b3238b2b', 'f31a3920e4bf5d53', 'ec2ec2ae81e90133', 'c574469e515bd48c', 'f25d477064fd5b76']]
+    --- (the kernel's rows for each query, six searches each, by k and
+    --- stemming, recorded before it was deleted, 2026-10-28. Its snippets
+    --- are not ours since 2026-12-27: it had looked for the word as a piece
+    --- of the text)
+    assert[seen eq ['d2ccbef1bbe98721', '25489998f1302609', '2eb423551502d593', '2eb423551502d593', 'e8c387a9c4a6c296', 'cfff04f4f5584535', 'f8cf307fc2f49b3d', '4b320b2e8bf081a6', 'f241a3d55d7e7542']]
     shown = search_rows[paths, 'note', ['kitchen table', 'apples'], 4, false, 8]
     log[shown.id]
     log[shown.score]
@@ -986,3 +1206,70 @@ test search_is_the_kernels[]
     assert[by_id.reason eq 'batch: column \'id\' holds no text to search']
     unfound = search_rows[nothing, 'note', ['apples'], 3, false, 4]
     assert[_image[unfound] eq 'dd40ad4ba01e0ec1']
+
+--- the best k are the first k of them all, whatever k is: over a segment
+--- with its index and two batches read word by word, many texts of one
+--- score among them, for every form of a query
+test the_best_k_are_the_first_k_of_all[]
+    nothing = slice[['x'], 0, 0]
+    dir = _fresh['target/crow_search_heap']
+    heads = ['red', 'red apples', 'an apple', 'pears', 'red pears and apples', 'kitchen', 'the red kitchen table']
+    tails = ['x', 'y z', 'w v u', 't s r q']
+    kept = manifest.declare[dir, ['id'], nothing, nothing]
+    assert[kept.ok]
+    paths = nothing
+    at = 0
+    for n in [140, 1, 70]
+        ids = []
+        texts = nothing
+        for i in range[at, at + n]
+            ids = push[ids, i]
+            texts = push[texts, '`heads[i % 7]` `heads[i % 7]` `tails[i % 4]`']
+        f = frame.new[id = ids, note = texts]
+        made_at = merger.write_batch[dir, at, at, f, ['id'], ['note']]
+        assert[made_at.ok]
+        if at eq 0
+            made_at = merger.merge_files[dir, ['`dir`/000000000000.batch'], false]
+            assert[made_at.ok]
+        paths = push[paths, '`made_at`']
+        at = at + n
+    for q in [['red'], ['red', 'apples'], ['kitchen table', 'red'], ['app*'], ['aple~', 'pears']]
+        whole = search_rows[paths, 'note', q, 1000, false, 0]
+        most = len[whole]
+        assert[most gt 40]
+        for i in range[1, most]
+            assert[whole.score[i - 1] gt whole.score[i] or (whole.score[i - 1] eq whole.score[i] and whole._pos[i - 1] lt whole._pos[i])]
+        for k in [1, 2, 3, 6, 17, 40, most - 1, most, most + 1]
+            some = search_rows[paths, 'note', q, k, false, 0]
+            first = frame.head[whole, k]
+            assert[some.id eq first.id and some.score eq first.score and some.note eq first.note and some.columns eq whole.columns]
+
+--- a snippet is cut around what the query met: a word and no piece of a
+--- longer one, a phrase across a comma, a word met by its prefix, its
+--- edits or its stem, the first of them in the text; and the text's start
+--- where it meets none
+test a_snippet_shows_the_word_that_was_met[]
+    doc = 'A partial credit — “the state” of the ART, and running costs'
+    asks = [['art'], ['the state'], ['of the art and'], ['cred*'], ['stste~1'], ['runs'], ['costs', 'credit'], ['nowhere'], ['state of the ART']]
+    shown = slice[['x'], 0, 0]
+    for q in asks
+        shown = push[shown, snippet_of[doc, terms_of[q, true], 4, true]]
+    assert[shown eq ['…the ART, an…', '… — “the state” of…', '…te” of the ART, and run…', '…ial credit — “…', '…the state” of…', '…and running cos…', '…ial credit — “…', 'A pa…', '…the state” of the ART, an…']]
+    --- a letter that is longer or shorter in lower case moves nothing
+    assert[snippet_of['İİİİİİ KKKK apple pie', terms_of[['apple'], false], 2, false] eq '…K apple p…']
+    assert[snippet_of['apple', terms_of[['apple'], false], 2, false] eq 'apple']
+    assert[snippet_of['', terms_of[['apple'], false], 2, false] eq '' and snippet_of['—“”', terms_of[['a'], false], 1, false] eq '—…']
+    --- the log's own snippets, a batch and a merged file
+    dir = _fresh['target/crow_search_snippets']
+    none = slice[['x'], 0, 0]
+    made_at = manifest.declare[dir, ['id'], none, none]
+    a = merger.write_batch[dir, 0, 0, frame.new[id = [1, 2], note = ['a partial view of art', 'no such word']], ['id'], none]
+    b = merger.write_batch[dir, 1, 2, frame.new[id = [3], note = ['smart art']], ['id'], none]
+    made = merger.merge_files[dir, ['`dir`/000000000000.batch'], false]
+    assert[made_at.ok and a.ok and b.ok and made.ok]
+    paths = ['`dir`/000000000001.batch']
+    for f in ls[dir]
+        if ends[f, '.segment']
+            paths = push[paths, '`dir`/`f`']
+    got = search_rows[paths, 'note', ['art'], 10, false, 3]
+    assert[got.id eq [3, 1] and got.snippet eq ['…rt art', '…of art']]

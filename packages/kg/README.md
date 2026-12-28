@@ -41,10 +41,17 @@ answers its position; `retire[root, id, at = -1]` writes its tombstone.
 `link[root, src, rel, dst, weight = 1.0, origin = '', at = -1]` writes an
 edge forward and back and answers its position in `edges`;
 `unlink[root, src, rel, dst, at = -1]` its tombstone in both. `at` is
-the moment the fact holds from, in milliseconds since 1970, one before
-it a negative number; -1 is now. A write is a Magpie `put`:
+the moment the fact holds from, or its milliseconds since 1970, one
+before it a negative number; -1 is now. A write is a Magpie `put`:
 visible to the process at once, durable at the log's next flush (or at
 once with `sync[dir]` of the log).
+
+Each flush leaves a file, so the logs of a graph written for long are
+merged now and then, each by itself: `magpie.merge['people/edges', every
+= true]`, and `nodes`, `back` and `vectors` the same way. `every` keeps
+the older versions; a plain `merge` keeps the newest row of each node and
+edge alone, and a read as of an older position, `history` and `asof` find
+no other after it.
 
 `rule[root, f, at = -1]` applies a rule: `f` takes the edges as a frame
 and answers a frame of `src`, `rel`, `dst` — the edges it derives — which

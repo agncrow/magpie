@@ -217,12 +217,15 @@ fn _as_value[c]
     return c
 
 --- a value a program wrote as text, read as a column's kind (a moment as
---- its milliseconds)
+--- its milliseconds, or in ISO 8601)
 fn _parse[cells, value]
-    if cells eq 'int' or cells eq 'moment'
+    if cells eq 'moment'
+        ms = fileformat.moment_ms[value]
+        if not ms.ok
+            return error[ms.reason, 'magpie']
+        return Cell[1, wrap[ms], 0.0, '', 0, sys.bytes[0]]
+    if cells eq 'int'
         why = '\'`value`\' is no int'
-        if cells eq 'moment'
-            why = '\'`value`\' is no moment\'s milliseconds'
         n = int[trim[value]]
         if not n.ok
             return error[why, 'magpie']
@@ -454,27 +457,6 @@ fn summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto, waiting = []]
             --- (its rows are in the keys' order, and vectors have none: the
             --- sort had ended the program)
             return error['batch: column \'`b`\' holds vectors, which a summary has no order for: group by another column', 'magpie']
-    --- every path opened first, as the kernel opens them: a file's reader,
-    --- or the tail's pending rows read whole, one group of their own
-    readers = []
-    held = []
-    is_held = slice[[true], 0, 0]
-    slot = []
-    for p in paths
-        if sequencer.names_pending[p]
-            df = sequencer.rows_waiting[p, waiting]
-            if not df.ok
-                return error[df.reason, 'magpie']
-            is_held = push[is_held, true]
-            slot = push[slot, len[held]]
-            held = push[held, df]
-        else
-            r = fileformat.opened[p]
-            if not r.ok
-                return error[r.reason, 'magpie']
-            is_held = push[is_held, false]
-            slot = push[slot, len[readers]]
-            readers = push[readers, r]
     --- the columns a predicate names, each once, in the order first named
     pcols = slice[['x'], 0, 0]
     for c in on
@@ -485,40 +467,26 @@ fn summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto, waiting = []]
     totals = []
     for a in range[len[of]]
         totals = push[totals, []]
-    for at_path in range[len[paths]]
-        units = []
-        if is_held[at_path]
-            unit = _pending_unit[held[slot[at_path]], paths[at_path], _log_key[paths[at_path]], by, of, on, opw, equal, pcols, lo, hi, upto, shape]
+    --- (each file opened at its turn, and each group's partials merged
+    --- before the next group is read: the files had all been open at once,
+    --- and the partials of all of a file's groups held until the last, 3 GB
+    --- for a million keys)
+    for p in paths
+        files = []
+        groups = []
+        if sequencer.names_pending[p]
+            --- (the tail's pending rows, one group of their own)
+            groups = push[groups, 0]
+        else
+            src = _source_of[p, by, of, on, opw, equal, pcols, lo, hi, upto, shape]
+            if not src.ok
+                return error[src.reason, 'magpie']
+            files = push[files, src]
+            groups = src.chosen.groups
+        for g in groups
+            unit = _unit_at[files, g, p, waiting, by, of, on, opw, equal, pcols, lo, hi, upto, shape]
             if not unit.ok
                 return error[unit.reason, 'magpie']
-            units = push[units, unit]
-        else
-            r = readers[slot[at_path]]
-            keys0 = ''
-            if len[r.footer.key_names] gt 0
-                keys0 = r.footer.key_names[0]
-            chosen = _chosen[r, keys0, on, opw, equal, pcols, lo, hi, upto, shape]
-            if not chosen.ok
-                return error[chosen.reason, 'magpie']
-            if len[chosen.groups] gt 0
-                names = _unit_names[by, of, on, chosen.ranged, keys0]
-                cols = fileformat.held_of[r, names]
-                --- (the columns' entries read once for the file's groups)
-                ents = fileformat.entries_of[r, cols]
-                if not ents.ok
-                    return error[ents.reason, 'magpie']
-                for g in chosen.groups
-                    df = fileformat.group_by[r, g, cols, ents]
-                    if not df.ok
-                        return error[df.reason, 'magpie']
-                    fit = _fit_to[df, shape, names]
-                    if not fit.ok
-                        return error['magpie: \'`r.path`\': `fit.reason`', 'magpie']
-                    unit = _unit_rows[fit, keys0, chosen.ranged, chosen.low, chosen.high, by, of, on, opw, equal, pcols, upto]
-                    if not unit.ok
-                        return error[unit.reason, 'magpie']
-                    units = push[units, unit]
-        for unit in units
             for k in keys[unit]
                 part = unit[k]
                 if k in keys_seen
@@ -531,6 +499,47 @@ fn summary_of[paths, by, of, how, on, ops, equal, lo, hi, upto, waiting = []]
                     for a in range[len[of]]
                         totals[a] = push[totals[a], part.partials[a]]
     return _answer[kinds, paths[0], by, of, how, key_cells, totals]
+
+--- a file as a summary reads it: open, the log's first key, the groups to
+--- read with the first key's range, and the columns read of each, with
+--- their entries, read once for the groups
+struct Source [r, keys0, chosen, names, cols, ents]
+
+fn _source_of[p, by, of, on, opw, equal, pcols, lo, hi, upto, shape]
+    r = fileformat.opened[p]
+    if not r.ok
+        return error[r.reason, 'magpie']
+    keys0 = ''
+    if len[r.footer.key_names] gt 0
+        keys0 = r.footer.key_names[0]
+    chosen = _chosen[r, keys0, on, opw, equal, pcols, lo, hi, upto, shape]
+    if not chosen.ok
+        return error[chosen.reason, 'magpie']
+    names = _unit_names[by, of, on, chosen.ranged, keys0]
+    cols = fileformat.held_of[r, names]
+    if len[chosen.groups] eq 0
+        return Source[r, keys0, chosen, names, cols, []]
+    ents = fileformat.entries_of[r, cols]
+    if not ents.ok
+        return error[ents.reason, 'magpie']
+    return Source[r, keys0, chosen, names, cols, ents]
+
+--- one group of a file as partials by key text (`_unit_rows`), or the
+--- pending rows the path names, where `files` holds no file
+fn _unit_at[files, g, p, waiting, by, of, on, opw, equal, pcols, lo, hi, upto, shape]
+    if len[files] eq 0
+        df = sequencer.rows_waiting[p, waiting]
+        if not df.ok
+            return error[df.reason, 'magpie']
+        return _pending_unit[df, p, _log_key[p], by, of, on, opw, equal, pcols, lo, hi, upto, shape]
+    src = files[0]
+    df = fileformat.group_by[src.r, g, src.cols, src.ents]
+    if not df.ok
+        return error[df.reason, 'magpie']
+    fit = _fit_to[df, shape, src.names]
+    if not fit.ok
+        return error['magpie: \'`p`\': `fit.reason`', 'magpie']
+    return _unit_rows[fit, src.keys0, src.chosen.ranged, src.chosen.low, src.chosen.high, by, of, on, opw, equal, pcols, upto]
 
 --- the log's first key, for its pending rows (the manifest's keys, which
 --- the pending rows' file carries); none where the log has no keys
@@ -571,12 +580,13 @@ fn _kinds_of[shape]
 --- the log reads as floats widened (the rows as they are where they hold
 --- the columns in those kinds already)
 fn _fit_to[df, shape, names]
+    columns = df.columns
     held = slice[['x'], 0, 0]
     for n in names
-        if n in df.columns
+        if n in columns
             held = push[held, n]
     picked = df
-    if held ne df.columns
+    if held ne columns
         picked = frame.select[df, held]
     return fileformat.fitted[picked, fileformat.narrowed[shape, names]]
 

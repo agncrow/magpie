@@ -36,101 +36,139 @@ struct Built [blob, docs, words]
 --- and the postings blob
 struct Index [lengths, terms, dfs, offs, lens, blob]
 
---- a row's postings gathered as the index is built
-struct Gathered [row, positions]
+--- a group's texts read for their index: the lengths of the documents;
+--- each word's number, in the order they are first met, and how often it
+--- is met; and every word of every text as it comes: its number, its row
+--- and its place in the text
+struct Gathered [lengths, numbers, counts, which, rows, places, docs]
 
---- `built[col, from, to, stems]`: the index of rows `from` to `to`
+--- `gathered[col, from, to, stems]`: the words of rows `from` to `to`
 --- (excluded) of a text column, each cell a document (a missing cell is
---- none), the tokens stemmed where `stems` is true
-fn built[col, from, to, stems]
+--- none), stemmed where `stems` is true: what `encoded` makes the index
+--- of, and tells before it is made whether one is worth it
+fn gathered[col, from, to, stems]
     n = to - from
     present = present_of[col, from, to]
     cell_bytes = text_bytes_of[col, from, to]
     cuts = text_ends_of[col, from, to]
     lengths = []
-    by_term = map[]
-    ndocs = 0
-    total = 0
+    numbers = map[]
+    stemmed = map[]
+    counts = []
+    which = []
+    rows = []
+    places = []
+    docs = 0
     begin = 0
     for row in range[n]
         stop = cuts[row]
+        size = 0
         if _present[present, row]
             toks = terms[sys.text[slice[cell_bytes, begin, stop], '']]
-            ndocs = ndocs + 1
-            total = total + len[toks]
-            lengths = push[lengths, len[toks]]
-            here = map[]
-            for p in range[len[toks]]
+            docs = docs + 1
+            size = len[toks]
+            for p in range[size]
                 t = toks[p]
-                if stems
-                    t = stemmer.stem[t]
-                if t in here
-                    here[t] = push[here[t], p]
+                k = len[counts]
+                if t in numbers
+                    k = numbers[t]
                 else
-                    one = []
-                    one = push[one, p]
-                    here = set[here, t, one]
-            for t in keys[here]
-                if t in by_term
-                    --- (written at the key, the list grows where it lies:
-                    --- `set[by_term, t, push[by_term[t], …]]` had copied a
-                    --- common word's postings at every row)
-                    by_term[t] = push[by_term[t], Gathered[row, here[t]]]
-                else
-                    rows = []
-                    rows = push[rows, Gathered[row, here[t]]]
-                    by_term = set[by_term, t, rows]
-        else
-            lengths = push[lengths, 0]
+                    --- (a word stemmed the first time it is met alone)
+                    if stems
+                        w = stemmer.stem[t]
+                        if w in stemmed
+                            k = stemmed[w]
+                        else
+                            stemmed = set[stemmed, w, k]
+                    if k eq len[counts]
+                        counts = push[counts, 0]
+                    numbers = set[numbers, t, k]
+                counts[k] = counts[k] + 1
+                which = push[which, k]
+                rows = push[rows, row]
+                places = push[places, p]
+        lengths = push[lengths, size]
         begin = stop
-    out = pack[n, 4, little = true]
+    if stems
+        numbers = stemmed
+    return Gathered[lengths, numbers, counts, which, rows, places, docs]
+
+--- `encoded[g]`: the index of the texts gathered
+fn encoded[g]
+    out = pack[len[g.lengths], 4, little = true]
     longest = 0
-    for l in lengths
+    for l in g.lengths
         if l gt longest
             longest = l
     width = bitpack.width_of[longest]
     out = push[out, width]
-    out = concat[out, bitpack.packed[lengths, width]]
+    out = concat[out, bitpack.packed[g.lengths, width]]
+    --- the places of each word brought together, word after word, in the
+    --- order they were met, each with its row: `begins` where a word's are,
+    --- `next` where the next of them goes, and in the end where they stop.
+    --- (A list of rows for each word, each with a list of places, had been
+    --- grown in a map, and another map made for each text)
+    begins = []
+    next = []
+    by_row = []
+    by_place = []
+    for c in g.counts
+        begins = push[begins, len[by_row]]
+        next = push[next, len[by_row]]
+        for i in range[c]
+            by_row = push[by_row, 0]
+            by_place = push[by_place, 0]
+    for i in range[len[g.which]]
+        k = g.which[i]
+        by_row[next[k]] = g.rows[i]
+        by_place[next[k]] = g.places[i]
+        next[k] = next[k] + 1
     --- the postings blob first, so each term's offsets are known
     blob = sys.bytes[0]
-    dict = keys[by_term]
+    dict = keys[g.numbers]
     dfs = []
     offs = []
     lens = []
     for term in dict
-        gathered = by_term[term]
+        k = g.numbers[term]
         off = len[blob]
-        last_row = 0
-        count = len[gathered]
-        at = 0
-        while at lt count
-            stop = at + 128
-            if stop gt count
-                stop = count
-            blob = push[blob, stop - at]
-            max_tf = 0
-            min_len = 0
-            for i in range[at, stop]
-                g = gathered[i]
-                if len[g.positions] gt max_tf
-                    max_tf = len[g.positions]
-                l = lengths[g.row]
-                if i eq at or l lt min_len
-                    min_len = l
-            blob = concat[blob, pack[max_tf, 4, little = true]]
-            blob = concat[blob, pack[min_len, 4, little = true]]
-            for i in range[at, stop]
-                g = gathered[i]
-                blob = bitpack.put_var[blob, g.row - last_row]
-                last_row = g.row
-                blob = bitpack.put_var[blob, len[g.positions]]
-                blob = bitpack.put_var[blob, len[g.positions]]
+        rows = []
+        tfs = []
+        last = -1
+        for i in range[begins[k], next[k]]
+            if by_row[i] ne last
+                last = by_row[i]
+                rows = push[rows, last]
+                tfs = push[tfs, 0]
+            tfs[len[tfs] - 1] = tfs[len[tfs] - 1] + 1
+        --- a posting for each row, in blocks of 128
+        posted = 0
+        last = -1
+        last_p = 0
+        for i in range[begins[k], next[k]]
+            row = by_row[i]
+            if row ne last
+                if posted % 128 eq 0
+                    stop = min[posted + 128, len[rows]]
+                    max_tf = 0
+                    min_len = g.lengths[row]
+                    for j in range[posted, stop]
+                        if tfs[j] gt max_tf
+                            max_tf = tfs[j]
+                        if g.lengths[rows[j]] lt min_len
+                            min_len = g.lengths[rows[j]]
+                    blob = push[blob, stop - posted]
+                    blob = concat[blob, pack[max_tf, 4, little = true]]
+                    blob = concat[blob, pack[min_len, 4, little = true]]
+                blob = _put[blob, row - max[last, 0]]
+                blob = _put[blob, tfs[posted]]
+                blob = _put[blob, tfs[posted]]
+                last = row
                 last_p = 0
-                for p in g.positions
-                    blob = bitpack.put_var[blob, p - last_p]
-                    last_p = p
-            at = stop
-        dfs = push[dfs, count]
+                posted = posted + 1
+            blob = _put[blob, by_place[i] - last_p]
+            last_p = by_place[i]
+        dfs = push[dfs, len[rows]]
         offs = push[offs, off]
         lens = push[lens, len[blob] - off]
     out = bitpack.put_var[out, len[dict]]
@@ -141,7 +179,19 @@ fn built[col, from, to, stems]
         out = concat[out, pack[offs[i], 8, little = true]]
         out = concat[out, pack[lens[i], 4, little = true]]
     out = concat[out, blob]
-    return Built[out, ndocs, total]
+    return Built[out, g.docs, len[g.which]]
+
+--- a count written: a byte where it is under 128, which most are
+fn _put[out, n]
+    if n lt 128
+        return push[out, n]
+    return bitpack.put_var[out, n]
+
+--- `built[col, from, to, stems]`: the index of rows `from` to `to`
+--- (excluded) of a text column, each cell a document (a missing cell is
+--- none), the tokens stemmed where `stems` is true
+fn built[col, from, to, stems]
+    return encoded[gathered[col, from, to, stems]]
 
 --- whether cell `i` is present, by the bitmap
 fn _present[present, i]
@@ -170,35 +220,44 @@ fn parsed[data]
     lengths = bitpack.unpacked[data, 5, n, width]
     if not lengths.ok
         return error[lengths.reason, 'magpie']
-    at = 5 + count
-    nt = bitpack.read_var[data, at]
+    nt = bitpack.read_var[data, 5 + count]
     if not nt.ok
         return nt
     if nt[0] lt 0 or nt[0] gt total
         return error['an index of `nt[0]` words in `total` bytes', 'magpie']
-    at = nt[1]
+    --- (sums that wrap, of numbers far from where they would, keep a place
+    --- in 64 bits: a search reads a dictionary of every group)
+    words = wrapadd[nt[0], 0]
+    at = wrapadd[nt[1], 0]
     dict = []
     dfs = []
     offs = []
     lens = []
-    for i in range[nt[0]]
-        size = bitpack.read_var[data, at]
-        if not size.ok
-            return size
-        if size[0] lt 0 or size[0] gt total
-            return error['a word of `size[0]` bytes in `total`', 'magpie']
-        at = size[1]
-        if at + size[0] + 16 gt total
-            return error['the file ends `at + size[0] + 16 - total` bytes early', 'magpie']
-        term = sys.text[slice[data, at, at + size[0]]]
+    for i in range[words]
+        if at gte total
+            return error['a count is cut short', 'magpie']
+        --- (a word's length is one byte, unless it is of 128 or more)
+        size = byte[data, at]
+        at = wrapadd[at, 1]
+        if size gte 128
+            long = bitpack.read_var[data, wrapadd[at, -1]]
+            if not long.ok
+                return long
+            size = wrapadd[long[0], 0]
+            at = wrapadd[long[1], 0]
+        if size lt 0 or size gt total
+            return error['a word of `size` bytes in `total`', 'magpie']
+        stop = wrapadd[at, size]
+        if wrapadd[stop, 16] gt total
+            return error['the file ends `wrapadd[stop, 16] - total` bytes early', 'magpie']
+        term = sys.text[slice[data, at, stop]]
         if not term.ok
             return error['a name is no UTF-8', 'magpie']
         dict = push[dict, term]
-        at = at + size[0]
-        dfs = push[dfs, unpack[data, at, 4, little = true, signed = false]]
-        offs = push[offs, unpack[data, at + 4, 8, little = true]]
-        lens = push[lens, unpack[data, at + 12, 4, little = true, signed = false]]
-        at = at + 16
+        dfs = push[dfs, unpack[data, stop, 4, little = true, signed = false]]
+        offs = push[offs, unpack[data, wrapadd[stop, 4], 8, little = true]]
+        lens = push[lens, unpack[data, wrapadd[stop, 12], 4, little = true, signed = false]]
+        at = wrapadd[stop, 16]
     return Index[lengths, dict, dfs, offs, lens, slice[data, at, total]]
 
 --- `term_of[ix, word]`: the word's place in the dictionary, or -1
@@ -233,8 +292,9 @@ fn with_prefix[ix, prefix]
         i = i + 1
     return out
 
---- `levenshtein[a, b, most]`: the edit distance of two words, cut at
---- `most` (an answer past it is `most + 1`)
+--- `levenshtein[a, b, most]`: the edit distance of two words, no longer
+--- counted once it is past `most` (an answer past it says no more than
+--- that it is)
 fn levenshtein[a, b, most]
     ac = split[a, '']
     bc = split[b, '']
@@ -264,40 +324,94 @@ fn levenshtein[a, b, most]
         cur = swapped
     return prev[len[bc]]
 
+--- `pieces_of[word, edits]`: the word cut into `edits + 1` pieces, as even
+--- as its letters allow. An edit changes one of them at most, so a word
+--- within the edits of it holds one of them as it is
+fn pieces_of[word, edits]
+    n = len[word]
+    out = slice[['x'], 0, 0]
+    for i in range[edits + 1]
+        out = push[out, slice[word, int[n * i / (edits + 1)], int[n * (i + 1) / (edits + 1)]]]
+    return out
+
+--- `edits_to[word, pieces, other, edits]`: the edit distance of two words
+--- as `levenshtein` tells it, `pieces` the first one's (`pieces_of`): a
+--- pair past `edits` is told by the two lengths, or by the pieces, nearly
+--- always, and the distance counted for the few that are left
+fn edits_to[word, pieces, other, edits]
+    gap = len[other] - len[word]
+    if gap gt edits or gap lt 0 - edits
+        return edits + 1
+    for p in pieces
+        if p in other
+            return levenshtein[word, other, edits]
+    return edits + 1
+
 --- `within[ix, word, edits]`: the places of the terms within the edit
 --- distance of the word (at most 2, as Lucene's fuzzy query takes it),
 --- the nearest first and the word itself before any other
 fn within[ix, word, edits]
-    n = len[split[word, '']]
-    keyed = []
-    for i in range[len[ix.terms]]
-        t = ix.terms[i]
-        tn = len[split[t, '']]
-        gap = tn - n
-        if gap lt 0
-            gap = 0 - gap
-        if gap lte edits
-            d = levenshtein[word, t, edits]
-            if d lte edits
-                keyed = push[keyed, d * 16777216 + i]
-    keyed = sort[keyed]
+    pieces = pieces_of[word, edits]
+    near = []
+    dists = []
+    i = 0
+    for t in ix.terms
+        d = edits_to[word, pieces, t, edits]
+        if d lte edits
+            near = push[near, i]
+            dists = push[dists, d]
+        i = i + 1
     out = []
-    for k in keyed
-        out = push[out, bitand[k, 16777215]]
+    for e in range[edits + 1]
+        for j in range[len[near]]
+            if dists[j] eq e
+                out = push[out, near[j]]
     return out
+
+--- why a term's postings are not where the index says they lie, empty
+--- where they are
+fn _misplaced[ix, term]
+    off = ix.offs[term]
+    if off lt 0 or off gt len[ix.blob]
+        return 'the index postings lie outside the index'
+    if off + ix.lens[term] gt len[ix.blob]
+        return 'the index postings end early'
+    return ''
+
+--- `narrowed[ix, places]`: the index of the terms at the places named and
+--- no other, as they are in it: what a search keeps of a group's index
+--- from one pass over the log to the next. An error value of kind
+--- `'magpie'` where a term's postings are not where it says
+fn narrowed[ix, places]
+    dict = slice[['x'], 0, 0]
+    dfs = []
+    offs = []
+    lens = []
+    blob = sys.bytes[0]
+    last = -1
+    for i in sort[places]
+        if i ne last
+            why = _misplaced[ix, i]
+            if len[why] gt 0
+                return error[why, 'magpie']
+            dict = push[dict, ix.terms[i]]
+            dfs = push[dfs, ix.dfs[i]]
+            offs = push[offs, len[blob]]
+            lens = push[lens, ix.lens[i]]
+            blob = concat[blob, slice[ix.blob, ix.offs[i], ix.offs[i] + ix.lens[i]]]
+            last = i
+    return Index[ix.lengths, dict, dfs, offs, lens, blob]
 
 --- `blocks_of[ix, term]`: a term's postings, block by block; an error
 --- value of kind `'magpie'` where the blob ends early, or they name a row
 --- the group lacks or a place past a row's last word
 fn blocks_of[ix, term]
-    off = ix.offs[term]
-    if off lt 0 or off gt len[ix.blob]
-        return error['the index postings lie outside the index', 'magpie']
-    stop = off + ix.lens[term]
-    if stop gt len[ix.blob]
-        return error['the index postings end early', 'magpie']
+    why = _misplaced[ix, term]
+    if len[why] gt 0
+        return error[why, 'magpie']
+    stop = ix.offs[term] + ix.lens[term]
     df = ix.dfs[term]
-    at = off
+    at = ix.offs[term]
     blocks = []
     last_row = 0
     seen = 0
@@ -344,6 +458,82 @@ fn blocks_of[ix, term]
         seen = seen + count
         blocks = push[blocks, Block[max_tf, min_len, posts]]
     return blocks
+
+--- a term's rows and how often each holds it, block after block: where
+--- each block's end is among them, with its bounds
+struct Counted [rows, tfs, stops, max_tfs, min_lens]
+
+--- `counts_of[ix, term]`: a term's postings without their places, which a
+--- word's score does not ask for: the rows and the counts as two lists,
+--- and each block's end among them with its bounds. An error value of
+--- kind `'magpie'` as `blocks_of` answers, but for the places, which are
+--- passed over
+fn counts_of[ix, term]
+    why = _misplaced[ix, term]
+    if len[why] gt 0
+        return error[why, 'magpie']
+    short = 'the index postings end early'
+    --- (sums that wrap, of numbers far from where they would: the compiler
+    --- keeps them in 64 bits, and the lists they go into with them)
+    at = wrapadd[ix.offs[term], 0]
+    stop = wrapadd[at, ix.lens[term]]
+    n = len[ix.lengths]
+    df = ix.dfs[term]
+    rows = []
+    tfs = []
+    stops = []
+    max_tfs = []
+    min_lens = []
+    row = 0
+    while len[rows] lt df
+        if wrapadd[at, 9] gt stop
+            return error[short, 'magpie']
+        count = byte[ix.blob, at]
+        if count eq 0
+            return error[short, 'magpie']
+        max_tfs = push[max_tfs, unpack[ix.blob, wrapadd[at, 1], 4, little = true, signed = false]]
+        min_lens = push[min_lens, unpack[ix.blob, wrapadd[at, 5], 4, little = true, signed = false]]
+        at = wrapadd[at, 9]
+        for i in range[count]
+            --- (the row's distance, its count, and its count again)
+            step = 0
+            tf = 0
+            left = 0
+            for part in range[3]
+                v = 0
+                moved = 0
+                going = true
+                while going
+                    if at gte stop or moved gt 49
+                        return error[short, 'magpie']
+                    b = byte[ix.blob, at]
+                    at = wrapadd[at, 1]
+                    v = bitor[v, shift[bitand[b, 127], moved]]
+                    moved = moved + 7
+                    going = b gte 128
+                if part eq 0
+                    step = v
+                if part eq 1
+                    tf = v
+                if part eq 2
+                    left = v
+            row = wrapadd[row, step]
+            if row gte n
+                return error['the index posts a row its group lacks', 'magpie']
+            rows = push[rows, row]
+            tfs = push[tfs, tf]
+            --- (its places, a byte each or more, passed over)
+            if wrapadd[at, left] gt stop
+                return error[short, 'magpie']
+            for p in range[left]
+                going = true
+                while going
+                    if at gte stop
+                        return error[short, 'magpie']
+                    going = byte[ix.blob, at] gte 128
+                    at = wrapadd[at, 1]
+        stops = push[stops, len[rows]]
+    return Counted[rows, tfs, stops, max_tfs, min_lens]
 
 --- a short digest of bytes: what a recorded answer is held to
 fn _digest[b]
@@ -435,3 +625,94 @@ test edit_distance_is_cut_at_the_limit[]
     assert[levenshtein['kitchen', 'kitten', 2] eq 2]
     assert[levenshtein['kitchen', 'kittens', 2] eq 3]
     assert[levenshtein['kitchen', 'garden', 2] eq 3]
+
+--- a word is told near another, or not, as the edit distance alone tells
+--- it: every pair of words of three letters, the shortest and the longest
+--- beside each other
+test the_pieces_of_a_word_pass_over_none_near_it[]
+    assert[pieces_of['kitchen', 2] eq ['ki', 'tc', 'hen'] and pieces_of['ab', 2] eq ['', 'a', 'b'] and pieces_of['', 1] eq ['', '']]
+    letters = 'abé'
+    words = slice[['x'], 0, 0]
+    for i in range[45]
+        w = ''
+        k = i * 7919 + 13
+        for j in range[i % 8]
+            w = '`w``slice[letters, k % 3, k % 3 + 1]`'
+            k = int[k / 3]
+        words = push[words, w]
+    near = 0
+    for edits in [1, 2]
+        for a in words
+            pieces = pieces_of[a, edits]
+            for b in words
+                d = min[levenshtein[a, b, edits], edits + 1]
+                assert[min[edits_to[a, pieces, b, edits], edits + 1] eq d]
+                if d lte edits
+                    near = near + 1
+    assert[near gt 300]
+
+--- an index narrowed to some of its terms answers for them as the whole
+--- one does, and for no other; one whose postings lie elsewhere than it
+--- says is refused
+test a_narrowed_index_answers_for_its_terms[]
+    texts = slice[['x'], 0, 0]
+    for i in range[300]
+        texts = push[texts, 'word w`i % 7` w`i % 7` of `i % 50`']
+    df = frame.new[t = texts]
+    ix = parsed[built[df.t, 0, 300, false].blob]
+    places = []
+    for w in ['word', 'w3', '7', 'w3']
+        places = push[places, term_of[ix, w]]
+    few = narrowed[ix, places]
+    assert[few.terms eq ['7', 'w3', 'word'] and few.dfs eq [6, 43, 300] and few.lengths eq ix.lengths]
+    for w in few.terms
+        assert[blocks_of[few, term_of[few, w]] eq blocks_of[ix, term_of[ix, w]]]
+    assert[term_of[few, 'w4'] eq -1 and with_prefix[few, 'w'] eq [1, 2] and within[few, 'wrd', 1] eq [2]]
+    assert[len[narrowed[ix, slice[places, 0, 0]].terms] eq 0]
+    cut = Index[ix.lengths, ix.terms, ix.dfs, ix.offs, ix.lens, slice[ix.blob, 0, 20]]
+    assert['the index postings ' in narrowed[cut, places].reason]
+
+--- the counts alone are those of the postings, block for block, a delta
+--- and a count of more than a byte among them; and a blob cut short is
+--- refused
+test the_counts_of_a_term_are_its_postings[]
+    texts = slice[['x'], 0, 0]
+    for i in range[900]
+        said = 'other words of text `i`'
+        if i % 3 eq 0
+            said = 'word `i` and word again'
+        if i eq 450
+            said = repeat['word long ', 200]
+        if i eq 0 or i eq 899
+            said = 'rare'
+        texts = push[texts, said]
+    df = frame.new[t = texts]
+    ix = parsed[built[df.t, 0, 900, false].blob]
+    for w in ['word', 'rare', 'other', 'long', '450', '3']
+        t = term_of[ix, w]
+        got = counts_of[ix, t]
+        rows = []
+        tfs = []
+        stops = []
+        bounds = []
+        for b in blocks_of[ix, t]
+            for p in b.posts
+                rows = push[rows, p.row]
+                tfs = push[tfs, p.tf]
+            stops = push[stops, len[rows]]
+            bounds = push[bounds, b.max_tf * 100000 + b.min_len]
+        assert[got.rows eq rows and got.tfs eq tfs and got.stops eq stops and len[rows] eq ix.dfs[t]]
+        for i in range[len[stops]]
+            assert[got.max_tfs[i] * 100000 + got.min_lens[i] eq bounds[i]]
+    t = term_of[ix, 'word']
+    few = push[slice[[0], 0, 0], t]
+    alone = narrowed[ix, few]
+    for size in [0, 5, 9, 12, 200]
+        cut = Index[alone.lengths, alone.terms, alone.dfs, alone.offs, alone.lens, slice[alone.blob, 0, size]]
+        assert[counts_of[cut, 0].reason eq 'the index postings end early']
+        ended = []
+        ended = push[ended, size]
+        cut = Index[alone.lengths, alone.terms, alone.dfs, alone.offs, ended, alone.blob]
+        assert[counts_of[cut, 0].reason eq 'the index postings end early']
+    short = Index[slice[alone.lengths, 0, 300], alone.terms, alone.dfs, alone.offs, alone.lens, alone.blob]
+    assert[counts_of[short, 0].reason eq 'the index posts a row its group lacks']

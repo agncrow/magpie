@@ -59,6 +59,45 @@ misses nothing, also where the writing process was killed in between. A
 `commit` takes as `seen` the `_pos` of the row that was read, which it
 checks, or what `settled` answered before the read.
 
+A counter is read, and written one higher where nobody wrote it in
+between; who comes second reads again:
+
+```crow
+use magpie
+use frame
+
+fn counted[dir, id]
+    n = 0
+    while true
+        row = magpie.latest[dir, equal = [id]]
+        n = int[row.n[0]]
+        c = magpie.commit[dir, frame.new[id = [id], n = [n + 1]], seen = row._pos[0], columns = ['id'], equal = [id]]
+        if c.ok
+            return n + 1
+        if not starts[c.reason, 'conflict:']
+            return c
+
+gone = rm['ex_counter']
+made = mkdir['ex_counter']
+first = magpie.batch['ex_counter', frame.new[id = ['a', 'b'], n = [0, 7]], by = ['id']]
+log[counted['ex_counter', 'a']]
+log[counted['ex_counter', 'a']]
+log[counted['ex_counter', 'b']]
+log[magpie.latest['ex_counter'].n]
+gone = rm['ex_counter']
+```
+
+```text
+1
+2
+8
+[2, 8]
+```
+
+A cell read from a log is an int, a float or text only once the program
+reads it: `int[row.n[0]]` is the count as an int, where `row.n[0] + 1` is
+a float, which a column of ints refuses.
+
 `latest` of one key (`equal`) reads the newest row of a
 key from the image the sequencer keeps in memory, and a `commit` whose
 reads are the log's keys is decided against the sequencer's index in
